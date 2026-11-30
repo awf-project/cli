@@ -1,0 +1,42 @@
+name: project-documentation
+description: Maintain the cli guides and ADRs in the AWF Hugo portal
+version: "1.0.0"
+
+inputs:
+  - name: issue
+    type: string
+    required: true
+    validation:
+      pattern: "^([FBCD][0-9]{3}|[0-9]+)$"
+  - name: kind
+    type: string
+    required: true
+    validation:
+      enum: [guides, adr]
+  - name: feature_state
+    type: string
+    required: false
+    default: ""
+
+states:
+  initial: update_portal
+
+  update_portal:
+    type: call_workflow
+    workflow: hugo-product-documentation
+    inputs:
+      issue: "{{.inputs.issue}}"
+      kind: "{{.inputs.kind}}"
+      product: "cli"
+    on_success: done
+    on_failure: failed
+
+  done:
+    type: terminal
+    status: success
+    message: "Documentation task complete"
+
+  failed:
+    type: terminal
+    status: failure
+    message: "Documentation task failed"

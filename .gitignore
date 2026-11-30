@@ -67,3 +67,10 @@ examples/plugins/*/awf-plugin-*
 # Added by awf project-onboard
 .awf/storage/states/
 .awf/storage/logs/
+
+# Track the documentation override inside the locally ignored AWF directory.
+!/.awf/
+/.awf/*
+!/.awf/workflows/
+/.awf/workflows/*
+!/.awf/workflows/project-documentation.yaml
