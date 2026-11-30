@@ -1,43 +1,13 @@
-.PHONY: help build install dev test test-unit test-integration test-coverage test-race lint format vet clean tidy verify lint-arch lint-arch-map quality fix proto-gen
-
 .DEFAULT_GOAL := help
-
-# Help target
-help:
-	@echo "AWF - AI Workflow CLI"
-	@echo ""
-	@echo "Usage: make [target]"
-	@echo ""
-	@echo "Build:"
-	@echo "  build            Build binary to ./bin/awf"
-	@echo "  install          Build and install to /usr/local/bin"
-	@echo "  dev              Run without building"
-	@echo "  clean            Remove build artifacts"
-	@echo ""
-	@echo "Test:"
-	@echo "  test             Run fast tests (excludes real CLI calls)"
-	@echo "  test-unit        Run unit tests only"
-	@echo "  test-integration Run integration tests (real CLI calls - slow)"
-	@echo "  test-external    Run external tests (requires CLIs: claude, codex, gemini, opencode)"
-	@echo "  test-all         Run all tests including integration"
-	@echo "  test-coverage    Generate coverage report"
-	@echo "  test-race        Run tests with race detector"
-	@echo ""
-	@echo "Code Quality:"
-	@echo "  format              Format code with gofumpt"
-	@echo "  vet              Run go vet"
-	@echo "  lint             Run golangci-lint"
-	@echo "  quality          Run all quality checks (lint+fmt+vet+test)"
-	@echo "  fix              Auto-fix linter issues"
-	@echo "  lint-arch        Check architecture constraints (go-arch-lint)"
-	@echo "  lint-arch-map    Show component-to-package mapping"
-	@echo ""
-	@echo "Code Generation:"
-	@echo "  proto-gen        Regenerate protobuf Go code from proto/plugin/v1/plugin.proto"
-	@echo ""
-	@echo "Dependencies:"
-	@echo "  tidy             Tidy go modules"
-	@echo "  verify           Verify go modules"
+.PHONY: help
+.PHONY: build
+.PHONY: dev
+.PHONY: test test-all test-unit test-integration test-external test-race test-coverage
+.PHONY: quality format lint vet lint-arch lint-arch-map fix
+.PHONY: install
+.PHONY: tidy verify
+.PHONY: proto-gen
+.PHONY: clean
 
 # Build variables
 BINARY_NAME := awf
@@ -50,93 +20,98 @@ LDFLAGS := -ldflags "-X github.com/awf-project/cli/internal/interfaces/cli.Versi
 	-X github.com/awf-project/cli/internal/interfaces/cli.Commit=$(COMMIT) \
 	-X github.com/awf-project/cli/internal/interfaces/cli.BuildDate=$(BUILD_DATE)"
 
-# Build binary
-build:
+##@ General
+help: ## Show available targets
+	@printf '%s\n' 'AWF - AI Workflow CLI' 'Usage: make [target]'
+	@awk -F ':' ' \
+		/^##@ / { section = substr($$0, 5) } \
+		/^[[:alnum:]_-]+:.*## / { \
+			name[++count] = $$1; group[count] = section; \
+			sub(/^[^:]+:[^#]*## /, ""); description[count] = $$0; \
+			if (length(name[count]) > width) width = length(name[count]); \
+		} \
+		END { \
+			for (i = 1; i <= count; i++) { \
+				if (group[i] != group[i-1]) printf "\n%s\n", group[i]; \
+				printf "  %-*s  %s\n", width, name[i], description[i]; \
+			} \
+		}' $(MAKEFILE_LIST)
+
+##@ Build
+build: ## Build the binary in ./bin/awf
 	@mkdir -p $(BINARY_DIR)
 	go build $(LDFLAGS) -o $(BINARY_DIR)/$(BINARY_NAME) $(CMD_DIR)
 
-# Install to /usr/local/bin
-install: build
-	cp $(BINARY_DIR)/$(BINARY_NAME) /usr/local/bin/$(BINARY_NAME)
-
-# Run without building
-dev:
+##@ Development
+dev: ## Run without building
 	go run $(LDFLAGS) $(CMD_DIR)
 
-# All tests (fast - excludes integration tests with real CLI calls)
-test:
+##@ Tests
+test: ## Run fast tests (excludes real CLI calls)
 	go test -v ./...
 
-# Unit tests only (excludes integration and tests/integration)
-test-unit:
-	go test -v ./internal/... ./pkg/...
-
-# Integration tests (real CLI calls - slow)
-test-integration:
-	go test -v -tags=integration ./internal/infrastructure/agents/... ./tests/integration/...
-
-# External tests (requires external CLIs: claude, codex, gemini, opencode)
-test-external:
-	go test -v -tags=external ./...
-
-# All tests including integration (slow - requires CLI tools installed)
-test-all:
+test-all: ## Run all tests with the integration tag
 	go test -v -tags=integration ./...
 
-# Coverage report
-test-coverage:
+test-unit: ## Run unit tests
+	go test -v ./internal/... ./pkg/...
+
+test-integration: ## Run integration tests with real CLI calls
+	go test -v -tags=integration ./internal/infrastructure/agents/... ./tests/integration/...
+
+test-external: ## Run external tests (requires claude, codex, gemini and opencode)
+	go test -v -tags=external ./...
+
+test-race: ## Run tests with the race detector
+	go test -race ./...
+
+test-coverage: ## Generate coverage.html
 	go test -coverprofile=coverage.out ./...
 	go tool cover -html=coverage.out -o coverage.html
 	@echo "Coverage report: coverage.html"
 
-# Race detector
-test-race:
-	go test -race ./...
-
-# Lint with golangci-lint
-lint:
-	golangci-lint run
+##@ Code quality
+quality: lint format vet lint-arch test ## Run lint, format, vet, architecture checks and tests
+	@echo "All quality checks passed"
 
 # Use the installed formatter and the same gofumpt/goimports rules as lint.
 # Formatting must not depend on downloading a tool during workflow execution.
-format:
+format: ## Format code with golangci-lint (gofumpt and goimports)
 	golangci-lint fmt
 
-# Vet code
-vet:
+lint: ## Run golangci-lint
+	golangci-lint run
+
+vet: ## Run go vet
 	go vet ./...
 
-# Run all quality checks
-quality: lint format vet lint-arch test
-	@echo "All quality checks passed"
-
-# Auto-fix linter issues
-fix:
-	golangci-lint run --fix
-
-# Clean build artifacts
-clean:
-	rm -rf $(BINARY_DIR) coverage.out coverage.html
-
-# Tidy dependencies
-tidy:
-	go mod tidy
-
-# Verify module
-verify:
-	go mod verify
-
-# Architecture lint with go-arch-lint (replaces check-domain)
-lint-arch:
+lint-arch: ## Check architecture constraints
 	go-arch-lint check --project-path . --arch-file .go-arch-lint.yml
 
-# Show component-to-package mapping
-lint-arch-map:
+lint-arch-map: ## Show the component-to-package mapping
 	go-arch-lint mapping --project-path . --arch-file .go-arch-lint.yml
 
-# Regenerate protobuf Go code (requires protoc, protoc-gen-go, protoc-gen-go-grpc)
-proto-gen:
+fix: ## Apply automatic lint fixes
+	golangci-lint run --fix
+
+##@ Distribution
+install: build ## Install the binary to /usr/local/bin
+	cp $(BINARY_DIR)/$(BINARY_NAME) /usr/local/bin/$(BINARY_NAME)
+
+##@ Dependencies
+tidy: ## Tidy Go modules
+	go mod tidy
+
+verify: ## Verify Go modules
+	go mod verify
+
+##@ Code generation
+proto-gen: ## Regenerate Go code from proto/plugin/v1/plugin.proto
 	protoc \
 		--go_out=. --go_opt=paths=source_relative \
 		--go-grpc_out=. --go-grpc_opt=paths=source_relative \
 		proto/plugin/v1/plugin.proto
+
+##@ Maintenance
+clean: ## Remove build and coverage artifacts
+	rm -rf $(BINARY_DIR) coverage.out coverage.html

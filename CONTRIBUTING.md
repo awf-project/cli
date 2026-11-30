@@ -43,8 +43,8 @@ For guide and ADR changes, edit `content/cli/` in the shared AWF documentation r
 
 ```bash
 # Clone your fork
-git clone https://github.com/your-username/gustave.git
-cd gustave
+git clone https://github.com/your-username/cli.git
+cd cli
 
 # Install dependencies
 go mod download
@@ -96,7 +96,7 @@ All pull requests must pass code quality checks before merge. See [Code Quality 
    - 17 linters enforce Go best practices, security, and architecture rules
    - Use `make fix` to auto-fix issues where possible
 
-2. **Formatting**: `make fmt` must pass
+2. **Formatting**: Run `make format` before committing
    - Uses gofumpt (stricter than gofmt) for consistent formatting
 
 3. **Vetting**: `make vet` must pass
