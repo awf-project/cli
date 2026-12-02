@@ -10,6 +10,7 @@ import (
 
 	"github.com/awf-project/cli/internal/application"
 	"github.com/awf-project/cli/internal/domain/ports"
+	"github.com/awf-project/cli/internal/domain/workflow"
 	"github.com/awf-project/cli/internal/infrastructure/agents"
 	"github.com/awf-project/cli/internal/infrastructure/audit"
 	"github.com/awf-project/cli/internal/infrastructure/executor"
@@ -121,7 +122,17 @@ func runServe(cmd *cobra.Command, host string, port int) error {
 	if aliasErr != nil {
 		return fmt.Errorf("config error: %w", aliasErr)
 	}
-	setupOpts = append(setupOpts, application.WithAgentAliases(agentAliases))
+	// The server serves every installed pack from one shared execution service, so the pack
+	// loader is fixed here and the pack name travels per run (see Adapter.Run). Without it,
+	// call_workflow inside a pack fails with "pack workflow loader not configured".
+	setupOpts = append(setupOpts,
+		application.WithAgentAliases(agentAliases),
+		application.WithPackContext("", func(
+			ctx context.Context, targetPackName, targetWorkflow string,
+		) (*workflow.Workflow, string, error) {
+			return resolvePackWorkflow(ctx, targetPackName, targetWorkflow, xdg.LocalWorkflowPacksDir(), xdg.AWFWorkflowPacksDir())
+		}),
+	)
 
 	if pluginErr == nil && pluginResult != nil {
 		setupOpts = append(

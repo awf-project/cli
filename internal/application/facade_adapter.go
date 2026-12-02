@@ -339,13 +339,16 @@ func (a *Adapter) Run(ctx context.Context, req ports.RunRequest) (ports.RunSessi
 	}
 	id := uuid.New().String()
 	rec := a.recorderForRun(id)
+	// The identifier carries the pack ("demo/main"); pass it to the run so call_workflow and
+	// pack-scoped path resolution know which pack the workflow belongs to.
+	packName, _ := SplitCallWorkflowName(req.Identifier)
 	// A nil workflow (no resolver configured) is a no-op success — preserves the
 	// historical newSession behavior used by registry/Status tests.
 	sess, err := a.newSession(ctx, id, rec, func(execCtx context.Context) error {
 		if wf == nil {
 			return nil
 		}
-		_, err := a.executionSvc.RunWithWorkflowAndRunID(a.routeExec(execCtx, rec), wf, req.Inputs, id)
+		_, err := a.executionSvc.RunWithWorkflowInPackAndRunID(a.routeExec(execCtx, rec), wf, req.Inputs, id, packName)
 		return err
 	})
 	if err != nil {
