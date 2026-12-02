@@ -287,7 +287,7 @@ func runWorkflow(cmd *cobra.Command, cfg *Config, workflowName string, inputFlag
 	// Load workflow once for input collection check and later execution
 	if packName != "" {
 		// Pack workflow: resolve from installed pack
-		wf, _, err = resolvePackWorkflow(ctx, packName, workflowBase, xdg.LocalWorkflowPacksDir(), xdg.AWFWorkflowPacksDir())
+		wf, _, err = resolvePackWorkflow(ctx, packName, workflowBase, workflowPackSearchDirs()...)
 	} else {
 		// Local workflow: use regular repository
 		wf, err = repo.Load(ctx, workflowName)
@@ -361,7 +361,7 @@ func runWorkflow(cmd *cobra.Command, cfg *Config, workflowName string, inputFlag
 	}
 
 	packResolver := func(ctx context.Context, targetPackName, targetWorkflow string) (*workflow.Workflow, string, error) {
-		return resolvePackWorkflow(ctx, targetPackName, targetWorkflow, xdg.LocalWorkflowPacksDir(), xdg.AWFWorkflowPacksDir())
+		return resolvePackWorkflow(ctx, targetPackName, targetWorkflow, workflowPackSearchDirs()...)
 	}
 
 	// Build the F099 MCP tool proxy CLIExecutor for subprocess lifecycle management.
@@ -950,7 +950,7 @@ func runSingleStep(
 	// Parse namespace to set up pack context if applicable
 	packName, _ := parseWorkflowNamespace(workflowName)
 	packResolver := func(ctx context.Context, targetPackName, targetWorkflow string) (*workflow.Workflow, string, error) {
-		return resolvePackWorkflow(ctx, targetPackName, targetWorkflow, xdg.LocalWorkflowPacksDir(), xdg.AWFWorkflowPacksDir())
+		return resolvePackWorkflow(ctx, targetPackName, targetWorkflow, workflowPackSearchDirs()...)
 	}
 
 	templatePaths := []string{

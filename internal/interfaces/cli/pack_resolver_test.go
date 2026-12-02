@@ -738,3 +738,16 @@ func TestBuildPackAWFPaths_DifferentPackNames(t *testing.T) {
 		})
 	}
 }
+
+// TestResolvePackDir_SearchesEveryDiscoveryDir guards issue #464's follow-up: the loader must
+// search the same directories discovery lists, or a pack found by the API cannot be loaded.
+func TestResolvePackDir_SearchesEveryDiscoveryDir(t *testing.T) {
+	first := t.TempDir()
+	third := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(third, "late-pack"), 0o755))
+
+	resolved, err := resolvePackDir("late-pack", first, t.TempDir(), third)
+
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Join(third, "late-pack"), resolved)
+}

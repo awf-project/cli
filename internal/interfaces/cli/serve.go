@@ -130,7 +130,7 @@ func runServe(cmd *cobra.Command, host string, port int) error {
 		application.WithPackContext("", func(
 			ctx context.Context, targetPackName, targetWorkflow string,
 		) (*workflow.Workflow, string, error) {
-			return resolvePackWorkflow(ctx, targetPackName, targetWorkflow, xdg.LocalWorkflowPacksDir(), xdg.AWFWorkflowPacksDir())
+			return resolvePackWorkflow(ctx, targetPackName, targetWorkflow, workflowPackSearchDirs()...)
 		}),
 	)
 
