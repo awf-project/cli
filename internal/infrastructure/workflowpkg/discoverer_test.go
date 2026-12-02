@@ -503,3 +503,50 @@ states:
 		assert.Equal(t, wantOrder, names, "run %d: workflows within pack must be in alphabetical order", i)
 	}
 }
+
+// writeSplitInstallation creates one installation of a pack called "split" that
+// exports the given workflows. Each helper echoes marker so a test can tell the
+// two installations apart.
+func writeSplitInstallation(t *testing.T, root, marker string, workflows ...string) string {
+	t.Helper()
+	packDir := filepath.Join(root, "split")
+	require.NoError(t, os.MkdirAll(filepath.Join(packDir, "workflows"), 0o755))
+
+	manifest := "name: split\nversion: \"1.0.0\"\nawf_version: \">=0.5.0\"\nworkflows:\n"
+	for _, name := range workflows {
+		manifest += "  - " + name + "\n"
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(packDir, "manifest.yaml"), []byte(manifest), 0o644))
+
+	for _, name := range workflows {
+		body := "name: " + name + "\nversion: \"1.0.0\"\nstates:\n  initial: start\n  start:\n    type: terminal\n    message: " + marker + "-" + name + "\n"
+		require.NoError(t, os.WriteFile(filepath.Join(packDir, "workflows", name+".yaml"), []byte(body), 0o644))
+	}
+	stateJSON := `{"name":"split","enabled":true,"source_data":{"repository":"owner/split","version":"1.0.0"}}`
+	require.NoError(t, os.WriteFile(filepath.Join(packDir, "state.json"), []byte(stateJSON), 0o644))
+	return packDir
+}
+
+// TestLoadWorkflowWithDir_PicksInstallationThatDeclaresWorkflow covers the two
+// installations that share a pack name: the first copy declares only helper, the
+// second declares main and helper. Loading main must select the second copy and
+// report its directory, so a bare helper call from main then loads from the same
+// copy instead of falling back to the first one.
+func TestLoadWorkflowWithDir_PicksInstallationThatDeclaresWorkflow(t *testing.T) {
+	configRoot := t.TempDir()
+	dataRoot := t.TempDir()
+	writeSplitInstallation(t, configRoot, "CONFIG_HELPER", "helper")
+	dataDir := writeSplitInstallation(t, dataRoot, "DATA_HELPER", "main", "helper")
+
+	adapter := workflowpkg.NewPackDiscovererAdapter([]string{configRoot, dataRoot})
+
+	wf, dir, err := adapter.LoadWorkflowWithDir(context.Background(), "split", "main")
+	require.NoError(t, err)
+	require.NotNil(t, wf)
+	assert.Equal(t, dataDir, dir, "main lives only in the data installation, so it must be selected")
+
+	child, err := adapter.LoadWorkflowFromDir(context.Background(), dir, "helper")
+	require.NoError(t, err)
+	require.NotNil(t, child)
+	assert.Contains(t, child.Steps["start"].Message, "DATA_HELPER", "bare helper must come from the same data installation as main")
+}

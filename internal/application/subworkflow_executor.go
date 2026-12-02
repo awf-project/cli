@@ -69,7 +69,15 @@ func (s *ExecutionService) executeCallWorkflowStep(
 
 	// Route namespaced references through the pack workflow loader.
 	packName, workflowTarget := SplitCallWorkflowName(config.Workflow)
+	// Bare and same-pack calls stay in the parent's installation, including after resume.
+	// A different explicit pack resolves against its own installations.
+	var pinnedDir string
+	if packName == "" || packName == execCtx.PackName {
+		pinnedDir = execCtx.PackDir
+	}
+	loadCtx := WithPackDir(ctx, pinnedDir)
 	var effectivePack string
+	var effectivePackDir string
 	// Execute the loaded workflow directly; reloading it by name would miss pack workflows.
 	var subWf *workflow.Workflow
 	var loadErr error
@@ -79,16 +87,17 @@ func (s *ExecutionService) executeCallWorkflowStep(
 		if s.packWorkflowLoader == nil {
 			return "", fmt.Errorf("step %s: pack workflow loader not configured for namespaced call %q", step.Name, config.Workflow)
 		}
-		if subWf, _, loadErr = s.packWorkflowLoader(ctx, packName, workflowTarget); loadErr != nil {
+		if subWf, effectivePackDir, loadErr = s.packWorkflowLoader(loadCtx, packName, workflowTarget); loadErr != nil {
 			return "", fmt.Errorf("step %s: load sub-workflow %q: %w", step.Name, config.Workflow, loadErr)
 		}
 		effectivePack = packName
 	case execCtx.PackName != "" && s.packWorkflowLoader != nil:
-		// Unnamespaced within a pack context: try current pack first, fall back to standard.
-		if subWf, _, loadErr = s.packWorkflowLoader(ctx, execCtx.PackName, workflowTarget); loadErr != nil {
+		// A missing bare child falls back to the repository.
+		if subWf, effectivePackDir, loadErr = s.packWorkflowLoader(loadCtx, execCtx.PackName, workflowTarget); loadErr != nil {
 			if subWf, loadErr = s.workflowSvc.GetWorkflow(ctx, config.Workflow); loadErr != nil {
 				return "", fmt.Errorf("step %s: load sub-workflow %q: %w", step.Name, config.Workflow, loadErr)
 			}
+			effectivePackDir = ""
 		} else {
 			effectivePack = execCtx.PackName
 		}
@@ -161,7 +170,7 @@ func (s *ExecutionService) executeCallWorkflowStep(
 	s.logger.Info("executing sub-workflow", "step", step.Name, "workflow", config.Workflow)
 	s.emitTranscriptCallWorkflowStarted(ctx, execCtx, step, childRunID)
 	subCtx = withRecorder(subCtx, childRecorder)
-	subResult, execErr := s.runWithCallStackAndWorkflow(subCtx, config.Workflow, subWf, subInputs, callStack, childRunID, execCtx.WorkflowID, effectivePack)
+	subResult, execErr := s.runWithCallStackAndWorkflow(WithPackDir(subCtx, effectivePackDir), config.Workflow, subWf, subInputs, callStack, childRunID, execCtx.WorkflowID, effectivePack)
 	s.emitTranscriptCallWorkflowCompleted(ctx, execCtx, step, childRunID, execErr)
 
 	// Create sub-workflow result for tracking

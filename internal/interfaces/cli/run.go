@@ -25,7 +25,6 @@ import (
 	"github.com/awf-project/cli/internal/infrastructure/roles"
 	"github.com/awf-project/cli/internal/infrastructure/store"
 	infraTranscript "github.com/awf-project/cli/internal/infrastructure/transcript"
-	"github.com/awf-project/cli/internal/infrastructure/workflowpkg"
 	"github.com/awf-project/cli/internal/infrastructure/xdg"
 	"github.com/awf-project/cli/internal/interfaces/cli/ui"
 	"github.com/awf-project/cli/internal/interfaces/notifierwiring"
@@ -287,7 +286,7 @@ func runWorkflow(cmd *cobra.Command, cfg *Config, workflowName string, inputFlag
 	// Load workflow once for input collection check and later execution
 	if packName != "" {
 		// Pack workflow: resolve from installed pack
-		wf, _, err = resolvePackWorkflow(ctx, packName, workflowBase, xdg.LocalWorkflowPacksDir(), xdg.AWFWorkflowPacksDir())
+		wf, err = newPackDiscoverer().LoadWorkflow(ctx, packName, workflowBase)
 	} else {
 		// Local workflow: use regular repository
 		wf, err = repo.Load(ctx, workflowName)
@@ -360,9 +359,7 @@ func runWorkflow(cmd *cobra.Command, cfg *Config, workflowName string, inputFlag
 		filepath.Join(cfg.StoragePath, "templates"),
 	}
 
-	packResolver := func(ctx context.Context, targetPackName, targetWorkflow string) (*workflow.Workflow, string, error) {
-		return resolvePackWorkflow(ctx, targetPackName, targetWorkflow, xdg.LocalWorkflowPacksDir(), xdg.AWFWorkflowPacksDir())
-	}
+	packResolver := newPackResolver(newPackDiscoverer())
 
 	// Build the F099 MCP tool proxy CLIExecutor for subprocess lifecycle management.
 	// The ProviderFactory itself is built inside ExecutionSetup.Build so it can capture
@@ -949,9 +946,7 @@ func runSingleStep(
 
 	// Parse namespace to set up pack context if applicable
 	packName, _ := parseWorkflowNamespace(workflowName)
-	packResolver := func(ctx context.Context, targetPackName, targetWorkflow string) (*workflow.Workflow, string, error) {
-		return resolvePackWorkflow(ctx, targetPackName, targetWorkflow, xdg.LocalWorkflowPacksDir(), xdg.AWFWorkflowPacksDir())
-	}
+	packResolver := newPackResolver(newPackDiscoverer())
 
 	templatePaths := []string{
 		".awf/templates",
@@ -1179,7 +1174,7 @@ func buildRunCapableFacade(
 	if facadeRecorder == nil {
 		facadeRecorder = infraTranscript.NewNopRecorder()
 	}
-	discoverer := workflowpkg.NewPackDiscovererAdapter(workflowPackSearchDirs())
+	discoverer := newPackDiscoverer()
 	resolver := application.NewResolver(discoverer, repo)
 	historySvc := application.NewHistoryService(historyStore, logger)
 	adapter := application.NewAdapter(

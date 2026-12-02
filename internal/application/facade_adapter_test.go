@@ -682,7 +682,7 @@ func TestAdapterPublishesQueuedAssistantBeforeInputRequest(t *testing.T) {
 
 	close(recorder.ch)
 	close(releaseExecution)
-	for range session.Events() {
+	for range session.Events() { //nolint:revive // draining lets the session goroutine exit; the block is intentionally empty
 	}
 }
 
