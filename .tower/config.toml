@@ -1,6 +1,4 @@
 # Shared Tower settings for the AWF Go module.
-[extensions]
-disabled = []
 
 # Avoid rebuilding the AST index after every short gap between agent calls.
 [daemon]
@@ -11,12 +9,46 @@ idle_timeout_secs = 300
 
 [lsp.go]
 command = "gopls"
-args = []
 extensions = ["go"]
+
+# Tower supplies a file, but Go type checking needs the enclosing package.
+[lint.go]
+command = "sh"
+args = ["-c", 'exec golangci-lint run --output.text.colors=false --output.text.print-issued-lines=false "./$(dirname -- "$1")"', "tower-lint"]
+extensions = ["go"]
+format = "generic-regex"
+regex = '^(?P<file>.+?):(?P<line>\d+):(?P<col>\d+): (?P<message>.+)$'
+source = "golangci-lint"
+target = "append"
+
+[debug.go]
+command = "gdb"
+args = ["-nx", "-q", "-i=dap"]
+extensions = ["go"]
+adapter_type = "gdb"
+idle_ttl_secs = 300
+
+[debug.record]
+backend = "rr"
+ttl_secs = 86400
+
+[semantic_context]
+enabled = true
+
+[semantic_context.embedding]
+base_url = "http://127.0.0.1:50000/v1"
+
+[shell]
+enabled = true
+timeout_secs = 600
+
+[[shell.commands]]
+name = "make"
+# Tower appends caller arguments. Accept exactly one project target.
+argv = ["sh", "-c", 'test "$#" -eq 1 || exit 2; case "$1" in help|build|lint|test) exec make "$1";; *) exit 2;; esac', "tower-make"]
 
 # Keep the existing change-driven formatting, using the project's gofumpt and
 # goimports configuration without downloading a second formatter toolchain.
 [formatter.tools.golangci]
 argv = ["golangci-lint", "fmt", "--stdin"]
 extensions = ["go"]
-
