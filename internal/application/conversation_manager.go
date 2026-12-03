@@ -225,6 +225,14 @@ func (m *ConversationManager) ExecuteConversation(
 	// and inject output_format so baseCLIProvider can route display filtering
 	// identically between executeAgentStep and conversation mode (F082).
 	options := cloneAndInjectOutputFormat(mergeAliasOptions(aliasOptions, step.Agent.Options), step.Agent.OutputFormat)
+	// Same rule as a single-turn agent step: `dir` is where the agent works.
+	if step.Dir != "" {
+		workingDir, dirErr := m.resolver.Resolve(step.Dir, intCtx)
+		if dirErr != nil {
+			return nil, fmt.Errorf("step %s: resolve dir: %w", step.Name, dirErr)
+		}
+		options[workflow.WorkingDirKey] = resolveCommandAWFPaths(workingDir, workflowDir, intCtx.AWF)
+	}
 	if composedPrompt != "" {
 		if _, exists := options["system_prompt"]; exists {
 			m.logger.Warn("options.system_prompt overridden by composed role+system_prompt", "step", step.Name)

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Agent steps accept the step-level `dir` field: the provider's CLI now runs in
+  that directory, so a tool that resolves its project from the working directory
+  sees the checkout. opencode loads the repository's `AGENTS.md` and the skills
+  under `.opencode/skills`, `.agents/skills` and `.claude/skills` instead of the
+  service directory. The value is interpolated like any other step field.
+
 ## [0.12.1] - 2026-11-23
 
 ## [0.12.0] - 2026-11-23

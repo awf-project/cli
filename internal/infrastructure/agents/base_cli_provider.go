@@ -65,7 +65,7 @@ func runProviderPreflight(ctx context.Context, executor ports.CLIExecutor, provi
 	if err != nil {
 		return
 	}
-	stdout, stderr, err = runCLIWithProviderEnv(ctx, executor, provider, env, io.Discard, io.Discard, args...)
+	stdout, stderr, err = runCLIWithProviderEnv(ctx, executor, provider, "", env, io.Discard, io.Discard, args...)
 	if contextErr := ctx.Err(); contextErr != nil {
 		return stdout, stderr, errors.Join(err, contextErr)
 	}
@@ -73,7 +73,7 @@ func runProviderPreflight(ctx context.Context, executor ports.CLIExecutor, provi
 }
 
 type cliEnvExecutor interface {
-	RunWithEnv(ctx context.Context, name string, env map[string]string, stdoutW, stderrW io.Writer, args ...string) (stdout, stderr []byte, err error)
+	RunWithEnv(ctx context.Context, name, workingDir string, env map[string]string, stdoutW, stderrW io.Writer, args ...string) (stdout, stderr []byte, err error)
 }
 
 func resolvedExecutable() string {
@@ -114,16 +114,16 @@ func cliProviderEnv(options map[string]any) (map[string]string, error) {
 	return env, nil
 }
 
-func runCLIWithProviderEnv(ctx context.Context, executor ports.CLIExecutor, binary string, env map[string]string, stdout, stderr io.Writer, args ...string) (stdoutBytes, stderrBytes []byte, err error) {
-	if len(env) == 0 {
+func runCLIWithProviderEnv(ctx context.Context, executor ports.CLIExecutor, binary, workingDir string, env map[string]string, stdout, stderr io.Writer, args ...string) (stdoutBytes, stderrBytes []byte, err error) {
+	if workingDir == "" && len(env) == 0 {
 		return executor.Run(ctx, binary, stdout, stderr, args...)
 	}
 	envExec, ok := executor.(cliEnvExecutor)
 	if !ok {
-		err = fmt.Errorf("CLI executor does not support provider environment overrides")
+		err = fmt.Errorf("CLI executor does not support provider environment overrides or working directories")
 		return
 	}
-	return envExec.RunWithEnv(ctx, binary, env, stdout, stderr, args...)
+	return envExec.RunWithEnv(ctx, binary, workingDir, env, stdout, stderr, args...)
 }
 
 type fallbackTokenizer struct{}
@@ -291,7 +291,8 @@ func (b *baseCLIProvider) execute(ctx context.Context, prompt string, options ma
 	if envErr != nil {
 		return nil, "", envErr
 	}
-	stdoutBytes, stderrBytes, err := runCLIWithProviderEnv(ctx, b.executor, b.binary, env, wrappedStdout, stderr, args...)
+	workingDir, _ := getStringOption(options, workflow.WorkingDirKey)
+	stdoutBytes, stderrBytes, err := runCLIWithProviderEnv(ctx, b.executor, b.binary, workingDir, env, wrappedStdout, stderr, args...)
 	completedAt := time.Now()
 	if filter != nil {
 		_ = filter.Flush()
@@ -408,7 +409,8 @@ func (b *baseCLIProvider) executeConversation(ctx context.Context, state *workfl
 	if envErr != nil {
 		return nil, "", envErr
 	}
-	stdoutBytes, stderrBytes, err := runCLIWithProviderEnv(ctx, b.executor, b.binary, env, wrappedStdout, stderr, args...)
+	workingDir, _ := getStringOption(options, workflow.WorkingDirKey)
+	stdoutBytes, stderrBytes, err := runCLIWithProviderEnv(ctx, b.executor, b.binary, workingDir, env, wrappedStdout, stderr, args...)
 	completedAt := time.Now()
 	if filter != nil {
 		_ = filter.Flush()
