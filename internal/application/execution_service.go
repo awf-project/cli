@@ -2987,6 +2987,18 @@ func (s *ExecutionService) executeAgentStep(
 	}
 	opts = cloneAndInjectOutputFormat(opts, step.Agent.OutputFormat)
 
+	// The step's `dir` is the directory the agent works in, not only a shell cwd:
+	// CLI providers run their child process there, so a tool that resolves its
+	// project from the working directory (opencode reads AGENTS.md and the skills
+	// under .opencode/skills) sees the checkout instead of the service directory.
+	if step.Dir != "" {
+		workingDir, dirErr := s.resolver.Resolve(step.Dir, intCtx)
+		if dirErr != nil {
+			return "", fmt.Errorf("step %s: resolve dir: %w", step.Name, dirErr)
+		}
+		opts[workflow.WorkingDirKey] = resolveCommandAWFPaths(workingDir, wf.SourceDir, intCtx.AWF)
+	}
+
 	composedPrompt, roleErr := s.buildRoleAwareSystemPrompt(stepCtx, step, wf.SourceDir, intCtx)
 	if roleErr != nil {
 		return "", fmt.Errorf("step %s: resolve role: %w", step.Name, roleErr)

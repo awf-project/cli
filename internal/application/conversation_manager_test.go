@@ -11,6 +11,7 @@ import (
 	"github.com/awf-project/cli/internal/domain/workflow"
 	"github.com/awf-project/cli/pkg/interpolation"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // mockAgentProvider for conversation testing
@@ -598,4 +599,48 @@ func TestConversationManager_ExecuteConversation_Error_ContinueFromNoConversatio
 	// Assert
 	assert.Error(t, err)
 	assert.Nil(t, result)
+}
+
+// Conversation mode follows the same rule as a single-turn step: `dir` is where
+// the agent works.
+func TestConversationManager_ExecuteConversation_DirIsTheWorkingDir(t *testing.T) {
+	checkout := t.TempDir()
+
+	var captured map[string]any
+	provider := newMockAgentProvider("claude")
+	provider.conversationFunc = func(ctx context.Context, state *workflow.ConversationState, prompt string, options map[string]any, stdout, stderr io.Writer) (*workflow.ConversationResult, error) {
+		captured = options
+		result := workflow.NewConversationResult("claude")
+		result.State = state
+		state.AddTurn(workflow.NewTurn(workflow.TurnRoleAssistant, "done"))
+		return result, nil
+	}
+	registry := newMockAgentRegistry()
+	_ = registry.Register(provider)
+
+	manager := application.NewConversationManager(&mockLogger{}, newMockResolver(), registry)
+	manager.SetUserInputReader(newMockUserInputReader("")) // end the conversation at once
+
+	step := &workflow.Step{
+		Name: "chat",
+		Type: workflow.StepTypeAgent,
+		Dir:  checkout,
+		Agent: &workflow.AgentConfig{
+			Provider: "claude",
+			Prompt:   "Hello",
+		},
+	}
+	execCtx := workflow.NewExecutionContext("test-id", "test-workflow")
+	execCtx.States = make(map[string]workflow.StepState)
+	buildContext := func(*workflow.ExecutionContext) *interpolation.Context {
+		return interpolation.NewContext()
+	}
+
+	_, err := manager.ExecuteConversation(
+		context.Background(), step, &workflow.ConversationConfig{}, execCtx,
+		buildContext, "", io.Discard, io.Discard,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, captured)
+	assert.Equal(t, checkout, captured[workflow.WorkingDirKey])
 }
