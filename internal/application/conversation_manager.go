@@ -226,19 +226,10 @@ func (m *ConversationManager) ExecuteConversation(
 	// identically between executeAgentStep and conversation mode (F082).
 	options := cloneAndInjectOutputFormat(mergeAliasOptions(aliasOptions, step.Agent.Options), step.Agent.OutputFormat)
 	// Same rule as a single-turn agent step: `dir` is where the agent works.
-	if step.Dir != "" {
-		workingDir, dirErr := m.resolver.Resolve(step.Dir, intCtx)
-		if dirErr != nil {
-			return nil, fmt.Errorf("step %s: resolve dir: %w", step.Name, dirErr)
-		}
-		options[workflow.WorkingDirKey] = resolveCommandAWFPaths(workingDir, workflowDir, intCtx.AWF)
+	if dirErr := m.setWorkingDir(step, intCtx, workflowDir, options); dirErr != nil {
+		return nil, dirErr
 	}
-	if composedPrompt != "" {
-		if _, exists := options["system_prompt"]; exists {
-			m.logger.Warn("options.system_prompt overridden by composed role+system_prompt", "step", step.Name)
-		}
-		options["system_prompt"] = composedPrompt
-	}
+	m.applySystemPrompt(step, composedPrompt, options)
 
 	// F099: Start MCP tool proxy for the conversation if configured. The proxy lives for
 	// the full lifetime of the multi-turn loop; cleanup runs after the loop exits.
@@ -335,4 +326,39 @@ func (m *ConversationManager) ExecuteConversation(
 	result := workflow.NewConversationResult(provider.Name())
 	result.State = state
 	return result, nil
+}
+
+// setWorkingDir records the step's resolved `dir` as the directory the agent
+// works in, the same rule a single-turn agent step applies.
+func (m *ConversationManager) setWorkingDir(
+	step *workflow.Step,
+	intCtx *interpolation.Context,
+	workflowDir string,
+	options map[string]any,
+) error {
+	if step.Dir == "" {
+		return nil
+	}
+	workingDir, err := m.resolver.Resolve(step.Dir, intCtx)
+	if err != nil {
+		return fmt.Errorf("step %s: resolve dir: %w", step.Name, err)
+	}
+	options[workflow.WorkingDirKey] = resolveCommandAWFPaths(workingDir, workflowDir, intCtx.AWF)
+	return nil
+}
+
+// applySystemPrompt sets the composed role+system_prompt on the agent options,
+// warning when the step already set one that this override discards.
+func (m *ConversationManager) applySystemPrompt(
+	step *workflow.Step,
+	composedPrompt string,
+	options map[string]any,
+) {
+	if composedPrompt == "" {
+		return
+	}
+	if _, exists := options["system_prompt"]; exists {
+		m.logger.Warn("options.system_prompt overridden by composed role+system_prompt", "step", step.Name)
+	}
+	options["system_prompt"] = composedPrompt
 }

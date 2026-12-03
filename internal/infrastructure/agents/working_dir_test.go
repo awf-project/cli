@@ -18,7 +18,7 @@ func (r *recordingExecutor) Run(context.Context, string, io.Writer, io.Writer, .
 	return []byte(nil), nil, nil
 }
 
-func (r *recordingExecutor) RunWithEnv(_ context.Context, _ string, workingDir string, _ map[string]string, _ io.Writer, _ io.Writer, _ ...string) ([]byte, []byte, error) {
+func (r *recordingExecutor) RunWithEnv(_ context.Context, _, workingDir string, _ map[string]string, _, _ io.Writer, _ ...string) ([]byte, []byte, error) {
 	r.dir = workingDir
 	return []byte(nil), nil, nil
 }
