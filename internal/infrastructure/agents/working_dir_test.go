@@ -27,19 +27,39 @@ func (r *recordingExecutor) Start(context.Context, string, ...string) (ports.CLI
 	return nil, nil
 }
 
-// The step's resolved working directory reaches the child process, so a provider
-// that resolves its project from the working directory (opencode) sees the
-// checkout and its skills.
-func TestOpenCodeProvider_ExecuteRunsInTheStepWorkingDir(t *testing.T) {
-	recorder := &recordingExecutor{}
-	provider := NewOpenCodeProviderWithOptions(WithOpenCodeExecutor(recorder))
-
-	options := map[string]any{workflow.WorkingDirKey: "/checkout"}
-	if _, err := provider.Execute(context.Background(), "review this", options, io.Discard, io.Discard); err != nil {
-		t.Fatalf("execute: %v", err)
+// The step's resolved working directory reaches the child process of every CLI
+// provider, so a tool that resolves its project from the working directory
+// (claude, opencode) sees the checkout, its instructions and its skills.
+func TestCLIProviders_ExecuteRunInTheStepWorkingDir(t *testing.T) {
+	providers := map[string]func(ports.CLIExecutor) ports.AgentProvider{
+		"claude": func(e ports.CLIExecutor) ports.AgentProvider {
+			return NewClaudeProviderWithOptions(WithClaudeExecutor(e))
+		},
+		"opencode": func(e ports.CLIExecutor) ports.AgentProvider {
+			return NewOpenCodeProviderWithOptions(WithOpenCodeExecutor(e))
+		},
+		"codex": func(e ports.CLIExecutor) ports.AgentProvider {
+			return NewCodexProviderWithOptions(WithCodexExecutor(e))
+		},
+		"gemini": func(e ports.CLIExecutor) ports.AgentProvider {
+			return NewGeminiProviderWithOptions(WithGeminiExecutor(e))
+		},
+		"copilot": func(e ports.CLIExecutor) ports.AgentProvider {
+			return NewCopilotProviderWithOptions(WithCopilotExecutor(e))
+		},
+		"vibe": func(e ports.CLIExecutor) ports.AgentProvider {
+			return NewMistralVibeProviderWithOptions(WithMistralVibeExecutor(e))
+		},
 	}
-
-	if recorder.dir != "/checkout" {
-		t.Fatalf("child working directory %q, want %q", recorder.dir, "/checkout")
+	for name, build := range providers {
+		t.Run(name, func(t *testing.T) {
+			recorder := &recordingExecutor{}
+			options := map[string]any{workflow.WorkingDirKey: "/checkout"}
+			// The CLI output is empty, so a provider may report an error after the run; only the directory matters.
+			_, _ = build(recorder).Execute(context.Background(), "review this", options, io.Discard, io.Discard)
+			if recorder.dir != "/checkout" {
+				t.Fatalf("child working directory %q, want %q", recorder.dir, "/checkout")
+			}
+		})
 	}
 }

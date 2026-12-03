@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sees the checkout. opencode loads the repository's `AGENTS.md` and the skills
   under `.opencode/skills`, `.agents/skills` and `.claude/skills` instead of the
   service directory. The value is interpolated like any other step field.
+  `requires.agent_plugins` is still checked once, against the directory awf
+  runs in, since `dir` can depend on the output of an earlier step.
 
 ## [0.12.1] - 2026-11-23
 
