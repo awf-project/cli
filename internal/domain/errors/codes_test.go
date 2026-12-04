@@ -1124,3 +1124,32 @@ func TestErrorCode_USER_ACP_Parsing(t *testing.T) {
 		})
 	}
 }
+
+func TestDelegationErrorCodesAreStable(t *testing.T) {
+	tests := []struct {
+		name string
+		code errors.ErrorCode
+		want string
+	}{
+		{name: "invalid request", code: errors.ErrorCodeExecutionPluginDelegationInvalidRequest, want: "EXECUTION.PLUGIN.DELEGATION_INVALID_REQUEST"},
+		{name: "scope invalid", code: errors.ErrorCodeExecutionPluginDelegationScopeInvalid, want: "EXECUTION.PLUGIN.DELEGATION_SCOPE_INVALID"},
+		{name: "target missing", code: errors.ErrorCodeExecutionPluginDelegationTargetMissing, want: "EXECUTION.PLUGIN.DELEGATION_TARGET_MISSING"},
+		{name: "operation unknown", code: errors.ErrorCodeExecutionPluginDelegationOperationUnknown, want: "EXECUTION.PLUGIN.DELEGATION_OPERATION_UNKNOWN"},
+		{name: "denied", code: errors.ErrorCodeExecutionPluginDelegationDenied, want: "EXECUTION.PLUGIN.DELEGATION_DENIED"},
+		{name: "cycle", code: errors.ErrorCodeExecutionPluginDelegationCycle, want: "EXECUTION.PLUGIN.DELEGATION_CYCLE"},
+		{name: "canceled", code: errors.ErrorCodeExecutionPluginDelegationCanceled, want: "EXECUTION.PLUGIN.DELEGATION_CANCELED"},
+		{name: "deadline exceeded", code: errors.ErrorCodeExecutionPluginDelegationDeadlineExceeded, want: "EXECUTION.PLUGIN.DELEGATION_DEADLINE_EXCEEDED"},
+		{name: "target unavailable", code: errors.ErrorCodeExecutionPluginDelegationTargetUnavailable, want: "EXECUTION.PLUGIN.DELEGATION_TARGET_UNAVAILABLE"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, string(tt.code))
+			assert.Equal(t, "EXECUTION", tt.code.Category())
+			assert.True(t, tt.code.IsValid())
+			assert.Equal(t, 3, tt.code.ExitCode())
+		})
+	}
+
+	assert.Equal(t, "EXECUTION.PLUGIN.DISABLED", string(errors.ErrorCodeExecutionPluginDisabled))
+}

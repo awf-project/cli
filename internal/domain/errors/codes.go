@@ -77,6 +77,16 @@ const (
 	// ErrorCodeExecutionPluginDisabled indicates an operation references a disabled plugin.
 	ErrorCodeExecutionPluginDisabled ErrorCode = "EXECUTION.PLUGIN.DISABLED"
 
+	ErrorCodeExecutionPluginDelegationInvalidRequest    ErrorCode = "EXECUTION.PLUGIN.DELEGATION_INVALID_REQUEST"
+	ErrorCodeExecutionPluginDelegationScopeInvalid      ErrorCode = "EXECUTION.PLUGIN.DELEGATION_SCOPE_INVALID"
+	ErrorCodeExecutionPluginDelegationTargetMissing     ErrorCode = "EXECUTION.PLUGIN.DELEGATION_TARGET_MISSING"
+	ErrorCodeExecutionPluginDelegationOperationUnknown  ErrorCode = "EXECUTION.PLUGIN.DELEGATION_OPERATION_UNKNOWN"
+	ErrorCodeExecutionPluginDelegationDenied            ErrorCode = "EXECUTION.PLUGIN.DELEGATION_DENIED"
+	ErrorCodeExecutionPluginDelegationCycle             ErrorCode = "EXECUTION.PLUGIN.DELEGATION_CYCLE"
+	ErrorCodeExecutionPluginDelegationCanceled          ErrorCode = "EXECUTION.PLUGIN.DELEGATION_CANCELED"
+	ErrorCodeExecutionPluginDelegationDeadlineExceeded  ErrorCode = "EXECUTION.PLUGIN.DELEGATION_DEADLINE_EXCEEDED"
+	ErrorCodeExecutionPluginDelegationTargetUnavailable ErrorCode = "EXECUTION.PLUGIN.DELEGATION_TARGET_UNAVAILABLE"
+
 	// ErrorCodeExecutionEventDeliveryFailed indicates event delivery to a subscriber failed.
 	ErrorCodeExecutionEventDeliveryFailed ErrorCode = "EXECUTION.EVENT.DELIVERY_FAILED"
 

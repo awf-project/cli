@@ -85,3 +85,33 @@
 {"ts":1793292077,"op":"retractall","clause":"arch_convention('conv_cancellation_terminalization', _, _, _, _, _)"}
 {"ts":1793292077,"op":"assert","clause":"arch_convention('conv_cancellation_terminalization', 'terminal workflow persistence and audit', 'use a cancellation-detached context only for terminal checkpoint, history, and audit finalization after execution has ended', 'bug_393_b021_optional_execution_timeouts_impose_')"}
 {"ts":1794741751,"op":"assert","clause":"arch_convention(conv_validation_facade_lifecycle, 'CLI validation plugin lifecycle', 'select and initialize the plugin-aware facade once in root PersistentPreRunE after flag parsing; validation execution consumes that facade and must not start or own a second plugin lifecycle', 'feature_354')"}
+{"ts":1796376048,"op":"retractall","clause":"arch_component(_,_,_,'feature_f112_operation_delegation_between_plugins')"}
+{"ts":1796376049,"op":"retractall","clause":"arch_port(_,_,'feature_f112_operation_delegation_between_plugins')"}
+{"ts":1796376049,"op":"retractall","clause":"arch_decision(_,_,_,_,'feature_f112_operation_delegation_between_plugins')"}
+{"ts":1796376050,"op":"retractall","clause":"arch_convention(_,_,_,'feature_f112_operation_delegation_between_plugins')"}
+{"ts":1796376050,"op":"retractall","clause":"arch_adr(_,_,'feature_f112_operation_delegation_between_plugins')"}
+{"ts":1796376051,"op":"retractall","clause":"arch_feature('feature_f112_operation_delegation_between_plugins',_,_)"}
+{"ts":1796376052,"op":"retractall","clause":"arch_component('application', _, _, _)"}
+{"ts":1796376052,"op":"assert","clause":"arch_component('application', application, '', 'feature_f112_operation_delegation_between_plugins')"}
+{"ts":1796376052,"op":"retractall","clause":"arch_component('errors', _, _, _)"}
+{"ts":1796376052,"op":"assert","clause":"arch_component('errors', domain, '', 'feature_f112_operation_delegation_between_plugins')"}
+{"ts":1796376053,"op":"retractall","clause":"arch_component('pluginmodel', _, _, _)"}
+{"ts":1796376053,"op":"assert","clause":"arch_component('pluginmodel', domain, '', 'feature_f112_operation_delegation_between_plugins')"}
+{"ts":1796376053,"op":"retractall","clause":"arch_component('ports', _, _, _)"}
+{"ts":1796376053,"op":"assert","clause":"arch_component('ports', domain, '', 'feature_f112_operation_delegation_between_plugins')"}
+{"ts":1796376054,"op":"retractall","clause":"arch_port('plugin_delegation', _, _)"}
+{"ts":1796376054,"op":"assert","clause":"arch_port('plugin_delegation', domain, 'feature_f112_operation_delegation_between_plugins')"}
+{"ts":1796376054,"op":"retractall","clause":"arch_component('pluginmgr', _, _, _)"}
+{"ts":1796376054,"op":"assert","clause":"arch_component('pluginmgr', infrastructure, '', 'feature_f112_operation_delegation_between_plugins')"}
+{"ts":1796376055,"op":"retractall","clause":"arch_decision('dec_delegation_caller_identity', _, _, _, _)"}
+{"ts":1796376055,"op":"assert","clause":"arch_decision('dec_delegation_caller_identity', 'plugin delegation identity', 'bind the caller to its broker connection and never accept caller identity in the delegation request', 'a plugin must not be able to impersonate another caller or use workflow aliases to bypass authorization and cycle checks', 'feature_f112_operation_delegation_between_plugins')"}
+{"ts":1796376056,"op":"retractall","clause":"arch_decision('dec_delegation_host_owned_chain', _, _, _, _, _)"}
+{"ts":1796376056,"op":"assert","clause":"arch_decision('dec_delegation_host_owned_chain', 'plugin delegation provenance', 'keep immutable delegation chains in a host-owned scope registry and transport only opaque scope IDs', 'plugins cannot forge or discard ancestors, while sibling delegations remain isolated and direct or indirect cycles can be rejected reliably', 'feature_f112_operation_delegation_between_plugins')"}
+{"ts":1796376056,"op":"retractall","clause":"arch_decision('dec_delegation_exact_permissions', _, _, _, _, _)"}
+{"ts":1796376056,"op":"assert","clause":"arch_decision('dec_delegation_exact_permissions', 'plugin delegation authorization', 'require the delegation capability and an exact manifest allow rule, with omitted or empty rules denying all delegation', 'explicit qualified targets are auditable without introducing wildcard semantics or granting unrestricted cross-plugin access', 'feature_f112_operation_delegation_between_plugins')"}
+{"ts":1796376057,"op":"retractall","clause":"arch_decision('dec_delegation_result_semantics', _, _, _, _, _, _, _)"}
+{"ts":1796376057,"op":"assert","clause":"arch_decision('dec_delegation_result_semantics', 'plugin delegation failure model', 'preserve target business failures as structured operation results and reserve typed delegation errors for host routing, authorization, lifecycle, and transport failures', 'callers need to distinguish a target-reported business outcome from an inability to route or authorize the call', 'feature_f112_operation_delegation_between_plugins')"}
+{"ts":1796376057,"op":"retractall","clause":"arch_convention('conv_delegation_authorization_order', _, _, _, _, _, _, _)"}
+{"ts":1796376057,"op":"assert","clause":"arch_convention('conv_delegation_authorization_order', 'plugin delegation execution', 'validate scope and target state, reject cycles, and authorize the exact caller rule before looking up or invoking the target operation', 'denied callers must not be able to probe target operation availability, and invalid calls must cause no target side effects', 'feature_f112_operation_delegation_between_plugins')"}
+{"ts":1796376058,"op":"retractall","clause":"arch_convention('conv_delegation_protocol_compatibility', _, _, _, _)"}
+{"ts":1796376058,"op":"assert","clause":"arch_convention('conv_delegation_protocol_compatibility', 'plugin host protocol', 'extend the shared broker and optional SDK host client additively while preserving the established broker service ID and legacy plugin behavior', 'delegation must coexist with event callbacks and allow existing plugins that do not opt in to continue loading unchanged', 'feature_f112_operation_delegation_between_plugins')"}

@@ -18,12 +18,32 @@ type SystemResult struct {
 	Cleanup    func()
 }
 
+// systemStartup preserves the public initialization path while allowing the
+// composition-root ordering to be observed without mutable package test hooks.
+type systemStartup func(context.Context, *application.PluginService, *RPCPluginManager) error
+
 // InitSystem initializes the plugin infrastructure from the given directories.
 // pluginDirs may be nil or empty — returns a stub service with graceful degradation.
 // stateStorePath: directory for persisting plugin enable/disable state.
 // hostVersion: AWF CLI version for plugin compatibility checks (e.g. "0.8.0").
 // logger may be nil; log calls are skipped when it is nil.
 func InitSystem(ctx context.Context, pluginDirs []string, stateStorePath, hostVersion string, logger ports.Logger) (*SystemResult, error) {
+	return initSystem(ctx, pluginDirs, stateStorePath, hostVersion, logger, func(
+		startupCtx context.Context,
+		service *application.PluginService,
+		_ *RPCPluginManager,
+	) error {
+		return service.StartupEnabledPlugins(startupCtx)
+	})
+}
+
+func initSystem(
+	ctx context.Context,
+	pluginDirs []string,
+	stateStorePath, hostVersion string,
+	logger ports.Logger,
+	startup systemStartup,
+) (*SystemResult, error) {
 	stateStore := NewJSONPluginStateStore(stateStorePath)
 	if err := stateStore.Load(ctx); err != nil {
 		if logger != nil {
@@ -53,8 +73,16 @@ func InitSystem(ctx context.Context, pluginDirs []string, stateStorePath, hostVe
 	manager.SetEventBus(eventBus)
 
 	service := application.NewPluginService(manager, stateStore, logger)
+	delegator := application.NewPluginOperationDelegator(
+		manager,
+		manager,
+		manager,
+		service,
+		logger,
+	)
+	manager.SetOperationDelegator(delegator)
 
-	if err := service.StartupEnabledPlugins(ctx); err != nil {
+	if err := startup(ctx, service, manager); err != nil {
 		if logger != nil {
 			logger.Warn("some plugins failed to start", "error", err)
 		}
@@ -77,7 +105,7 @@ func InitSystem(ctx context.Context, pluginDirs []string, stateStorePath, hostVe
 
 	return &SystemResult{
 		Service:    service,
-		Manager:    manager,
+		Manager:    delegator,
 		RPCManager: manager,
 		StateStore: stateStore,
 		EventBus:   eventBus,

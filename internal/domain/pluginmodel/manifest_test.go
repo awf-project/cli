@@ -13,7 +13,8 @@ func TestValidCapabilities_ContainsExpectedValues(t *testing.T) {
 	assert.Contains(t, pluginmodel.ValidCapabilities, pluginmodel.CapabilityStepTypes)
 	assert.Contains(t, pluginmodel.ValidCapabilities, pluginmodel.CapabilityValidators)
 	assert.Contains(t, pluginmodel.ValidCapabilities, pluginmodel.CapabilityEvents)
-	assert.Len(t, pluginmodel.ValidCapabilities, 4)
+	assert.Contains(t, pluginmodel.ValidCapabilities, pluginmodel.CapabilityDelegation)
+	assert.Len(t, pluginmodel.ValidCapabilities, 5)
 }
 
 func TestCapabilityConstants_Values(t *testing.T) {

@@ -19,10 +19,13 @@ import (
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	domainerrors "github.com/awf-project/cli/internal/domain/errors"
 	"github.com/awf-project/cli/internal/domain/pluginmodel"
 	"github.com/awf-project/cli/internal/domain/ports"
+	"github.com/awf-project/cli/pkg/plugin/sdk"
 	pluginv1 "github.com/awf-project/cli/proto/plugin/v1"
 )
 
@@ -2960,7 +2963,7 @@ func TestStartBrokerHostService_NoOpWhenBrokerNil(t *testing.T) {
 	}
 
 	// Should be no-op when broker is nil
-	manager.startBrokerHostService(conn)
+	manager.startBrokerHostService("caller", conn)
 	// If this doesn't panic, the no-op logic works
 }
 
@@ -2975,7 +2978,7 @@ func TestStartBrokerHostService_NoOpWhenEventBusNil(t *testing.T) {
 	}
 
 	// Should be no-op when eventBus is nil
-	manager.startBrokerHostService(conn)
+	manager.startBrokerHostService("caller", conn)
 	// If this doesn't panic, the no-op logic works
 }
 
@@ -3010,5 +3013,493 @@ func TestManifestLookup_ReturnsThreadSafeFunction(t *testing.T) {
 	_, found = lookup("non-existent")
 	if found {
 		t.Error("manifestLookup() function returned true for non-existent plugin")
+	}
+}
+
+type delegationOperationServiceClient struct {
+	mu           sync.Mutex
+	listFunc     func(context.Context, *pluginv1.ListOperationsRequest) (*pluginv1.ListOperationsResponse, error)
+	executeFunc  func(context.Context, *pluginv1.ExecuteRequest) (*pluginv1.ExecuteResponse, error)
+	listCalls    int
+	executeCalls int
+	lastListCtx  context.Context
+	lastExecute  *pluginv1.ExecuteRequest
+}
+
+func (c *delegationOperationServiceClient) ListOperations(
+	ctx context.Context,
+	request *pluginv1.ListOperationsRequest,
+	_ ...grpc.CallOption,
+) (*pluginv1.ListOperationsResponse, error) {
+	c.mu.Lock()
+	c.listCalls++
+	c.lastListCtx = ctx
+	listFunc := c.listFunc
+	c.mu.Unlock()
+	if listFunc == nil {
+		return &pluginv1.ListOperationsResponse{}, nil
+	}
+	return listFunc(ctx, request)
+}
+
+func (*delegationOperationServiceClient) GetOperation(
+	context.Context,
+	*pluginv1.GetOperationRequest,
+	...grpc.CallOption,
+) (*pluginv1.GetOperationResponse, error) {
+	return &pluginv1.GetOperationResponse{}, nil
+}
+
+func (c *delegationOperationServiceClient) Execute(
+	ctx context.Context,
+	request *pluginv1.ExecuteRequest,
+	_ ...grpc.CallOption,
+) (*pluginv1.ExecuteResponse, error) {
+	c.mu.Lock()
+	c.executeCalls++
+	c.lastExecute = request
+	executeFunc := c.executeFunc
+	c.mu.Unlock()
+	if executeFunc == nil {
+		return &pluginv1.ExecuteResponse{Success: true}, nil
+	}
+	return executeFunc(ctx, request)
+}
+
+func (*delegationOperationServiceClient) Shutdown(
+	context.Context,
+	*pluginv1.ShutdownRequest,
+	...grpc.CallOption,
+) (*pluginv1.ShutdownResponse, error) {
+	return &pluginv1.ShutdownResponse{}, nil
+}
+
+func (c *delegationOperationServiceClient) counts() (int, int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.listCalls, c.executeCalls
+}
+
+func (c *delegationOperationServiceClient) executeRequest() *pluginv1.ExecuteRequest {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastExecute
+}
+
+func (c *delegationOperationServiceClient) listContext() context.Context {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastListCtx
+}
+
+func TestRPCPluginManagerChecksDelegatedOperationOnTargetWithCallerContext(t *testing.T) {
+	type contextKey string
+	const markerKey contextKey = "caller-context"
+
+	t.Run("selects only the exact target and matches nested operation names", func(t *testing.T) {
+		selected := &delegationOperationServiceClient{listFunc: func(
+			ctx context.Context,
+			_ *pluginv1.ListOperationsRequest,
+		) (*pluginv1.ListOperationsResponse, error) {
+			assert.Equal(t, "caller-value", ctx.Value(markerKey))
+			return &pluginv1.ListOperationsResponse{Operations: []*pluginv1.OperationSchema{
+				{Name: "plain"},
+				{Name: "nested.operation"},
+			}}, nil
+		}}
+		other := &delegationOperationServiceClient{listFunc: func(
+			context.Context,
+			*pluginv1.ListOperationsRequest,
+		) (*pluginv1.ListOperationsResponse, error) {
+			return &pluginv1.ListOperationsResponse{Operations: []*pluginv1.OperationSchema{{Name: "nested.operation"}}}, nil
+		}}
+		manager := NewRPCPluginManager(nil)
+		manager.connections["selected"] = &pluginConnection{operation: selected}
+		manager.connections["other"] = &pluginConnection{operation: other}
+		ctx := context.WithValue(context.Background(), markerKey, "caller-value")
+
+		found, err := manager.HasOperation(ctx, pluginmodel.QualifiedOperation{
+			Plugin:    "selected",
+			Operation: "nested.operation",
+		})
+
+		require.NoError(t, err)
+		assert.True(t, found)
+		assert.True(t, ctx == selected.listContext(), "HasOperation must pass the caller context directly")
+		selectedLists, selectedExecutes := selected.counts()
+		otherLists, otherExecutes := other.counts()
+		assert.Equal(t, 1, selectedLists)
+		assert.Zero(t, selectedExecutes)
+		assert.Zero(t, otherLists)
+		assert.Zero(t, otherExecutes)
+	})
+
+	tests := []struct {
+		name       string
+		connection *pluginConnection
+		response   *pluginv1.ListOperationsResponse
+		err        error
+		want       bool
+		wantErr    bool
+	}{
+		{
+			name:       "valid empty list",
+			connection: &pluginConnection{},
+			response:   &pluginv1.ListOperationsResponse{},
+		},
+		{
+			name:       "valid absent operation",
+			connection: &pluginConnection{},
+			response: &pluginv1.ListOperationsResponse{Operations: []*pluginv1.OperationSchema{
+				{Name: "different"},
+			}},
+		},
+		{name: "missing connection", wantErr: true},
+		{name: "missing client", connection: &pluginConnection{}, wantErr: true},
+		{name: "nil response", connection: &pluginConnection{}, wantErr: true},
+		{
+			name:       "nil operation entry",
+			connection: &pluginConnection{},
+			response:   &pluginv1.ListOperationsResponse{Operations: []*pluginv1.OperationSchema{nil}},
+			wantErr:    true,
+		},
+		{
+			name:       "blank operation entry",
+			connection: &pluginConnection{},
+			response:   &pluginv1.ListOperationsResponse{Operations: []*pluginv1.OperationSchema{{Name: ""}}},
+			wantErr:    true,
+		},
+		{
+			name:       "matching operation before malformed entry",
+			connection: &pluginConnection{},
+			response: &pluginv1.ListOperationsResponse{Operations: []*pluginv1.OperationSchema{
+				{Name: "wanted"},
+				nil,
+			}},
+			wantErr: true,
+		},
+		{
+			name:       "transport error",
+			connection: &pluginConnection{},
+			err:        errors.New("list transport sentinel"),
+			wantErr:    true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			manager := NewRPCPluginManager(nil)
+			var client *delegationOperationServiceClient
+			if tt.connection != nil {
+				manager.connections["selected"] = tt.connection
+			}
+			if tt.connection != nil && tt.name != "missing client" {
+				client = &delegationOperationServiceClient{listFunc: func(
+					context.Context,
+					*pluginv1.ListOperationsRequest,
+				) (*pluginv1.ListOperationsResponse, error) {
+					return tt.response, tt.err
+				}}
+				tt.connection.operation = client
+			}
+
+			found, err := manager.HasOperation(context.Background(), pluginmodel.QualifiedOperation{
+				Plugin:    "selected",
+				Operation: "wanted",
+			})
+
+			assert.Equal(t, tt.want, found)
+			if tt.wantErr {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+			}
+			if client != nil {
+				listCalls, executeCalls := client.counts()
+				assert.Equal(t, 1, listCalls)
+				assert.Zero(t, executeCalls)
+			}
+		})
+	}
+
+	t.Run("preserves cancellation sentinel and grpc status", func(t *testing.T) {
+		entered := make(chan struct{})
+		client := &delegationOperationServiceClient{listFunc: func(
+			ctx context.Context,
+			_ *pluginv1.ListOperationsRequest,
+		) (*pluginv1.ListOperationsResponse, error) {
+			close(entered)
+			<-ctx.Done()
+			return nil, status.FromContextError(ctx.Err()).Err()
+		}}
+		manager := NewRPCPluginManager(nil)
+		manager.connections["selected"] = &pluginConnection{operation: client}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		result := make(chan error, 1)
+		go func() {
+			_, err := manager.HasOperation(ctx, pluginmodel.QualifiedOperation{Plugin: "selected", Operation: "wanted"})
+			result <- err
+		}()
+		select {
+		case <-entered:
+			cancel()
+		case err := <-result:
+			t.Fatalf("HasOperation() returned before calling the selected target: %v", err)
+		case <-time.After(time.Second):
+			t.Fatal("selected target was not called")
+		}
+
+		err := <-result
+		require.Error(t, err)
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Equal(t, codes.Canceled, status.Code(err))
+		assert.True(t, ctx == client.listContext(), "HasOperation must not wrap a cancelled caller context")
+		listCalls, executeCalls := client.counts()
+		assert.Equal(t, 1, listCalls)
+		assert.Zero(t, executeCalls)
+	})
+
+	t.Run("preserves deadline sentinel and grpc status", func(t *testing.T) {
+		entered := make(chan struct{})
+		client := &delegationOperationServiceClient{listFunc: func(
+			ctx context.Context,
+			_ *pluginv1.ListOperationsRequest,
+		) (*pluginv1.ListOperationsResponse, error) {
+			close(entered)
+			<-ctx.Done()
+			return nil, status.FromContextError(ctx.Err()).Err()
+		}}
+		manager := NewRPCPluginManager(nil)
+		manager.connections["selected"] = &pluginConnection{operation: client}
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		result := make(chan error, 1)
+		go func() {
+			_, err := manager.HasOperation(ctx, pluginmodel.QualifiedOperation{Plugin: "selected", Operation: "wanted"})
+			result <- err
+		}()
+		select {
+		case <-entered:
+		case err := <-result:
+			t.Fatalf("HasOperation() returned before calling the selected target: %v", err)
+		case <-time.After(time.Second):
+			t.Fatal("selected target was not called")
+		}
+		err := <-result
+
+		require.Error(t, err)
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
+		assert.True(t, ctx == client.listContext(), "HasOperation must not wrap a deadline caller context")
+		listCalls, executeCalls := client.counts()
+		assert.Equal(t, 1, listCalls)
+		assert.Zero(t, executeCalls)
+	})
+}
+
+func TestRPCPluginManagerPropagatesDelegationScopeAcrossExecuteRPC(t *testing.T) {
+	type contextKey string
+	const markerKey contextKey = "execute-context"
+	client := &delegationOperationServiceClient{executeFunc: func(
+		ctx context.Context,
+		request *pluginv1.ExecuteRequest,
+	) (*pluginv1.ExecuteResponse, error) {
+		assert.Equal(t, "caller-context-value", ctx.Value(markerKey))
+		_, hasDeadline := ctx.Deadline()
+		assert.False(t, hasDeadline)
+		return &pluginv1.ExecuteResponse{Success: true, Data: map[string][]byte{
+			"output": []byte(`"done"`),
+		}}, nil
+	}}
+	manager := NewRPCPluginManager(nil)
+	manager.connections["target"] = &pluginConnection{operation: client}
+	ctx := context.WithValue(context.Background(), markerKey, "caller-context-value")
+	ctx = pluginmodel.WithDelegationScope(ctx, pluginmodel.DelegationScopeID("opaque-scope-id"))
+
+	result, err := manager.Execute(ctx, "target.nested.operation", map[string]any{"input": "value"})
+
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	assert.True(t, result.Success)
+	request := client.executeRequest()
+	require.NotNil(t, request)
+	assert.Equal(t, "nested.operation", request.Operation)
+	assert.Equal(t, "opaque-scope-id", request.DelegationScopeId)
+	listCalls, executeCalls := client.counts()
+	assert.Zero(t, listCalls)
+	assert.Equal(t, 1, executeCalls)
+}
+
+func TestRPCPluginManagerCategorizesDelegatedTargetDisconnect(t *testing.T) {
+	transportErr := status.Error(codes.Unavailable, "private-disconnect-cause-sentinel")
+	client := &delegationOperationServiceClient{executeFunc: func(
+		context.Context,
+		*pluginv1.ExecuteRequest,
+	) (*pluginv1.ExecuteResponse, error) {
+		return nil, transportErr
+	}}
+	manager := NewRPCPluginManager(nil)
+	manager.connections["target"] = &pluginConnection{operation: client}
+	ctx := pluginmodel.WithDelegationScope(context.Background(), pluginmodel.DelegationScopeID("scope"))
+
+	result, err := manager.Execute(ctx, "target.operation", nil)
+
+	assert.Nil(t, result)
+	require.Error(t, err)
+	var structured *domainerrors.StructuredError
+	require.ErrorAs(t, err, &structured)
+	assert.Equal(t, domainerrors.ErrorCodeExecutionPluginDelegationTargetUnavailable, structured.Code)
+	assert.NotContains(t, structured.Message, "private-disconnect-cause-sentinel")
+	assert.ErrorIs(t, err, transportErr)
+	_, executeCalls := client.counts()
+	assert.Equal(t, 1, executeCalls)
+}
+
+type delegationBrokerCapturePlugin struct {
+	goplugin.NetRPCUnsupportedPlugin
+	serverBroker *goplugin.GRPCBroker
+	clientBroker *goplugin.GRPCBroker
+}
+
+func (p *delegationBrokerCapturePlugin) GRPCServer(broker *goplugin.GRPCBroker, _ *grpc.Server) error {
+	p.serverBroker = broker
+	return nil
+}
+
+func (p *delegationBrokerCapturePlugin) GRPCClient(
+	_ context.Context,
+	broker *goplugin.GRPCBroker,
+	_ *grpc.ClientConn,
+) (any, error) {
+	p.clientBroker = broker
+	return struct{}{}, nil
+}
+
+func TestRPCPluginManagerRetainsHostEventServiceOnSharedBroker(t *testing.T) {
+	t.Run("Init binds the resolved manifest name before registering the host service", func(t *testing.T) {
+		manager := NewRPCPluginManager(NewFileSystemLoader(NewManifestParser()))
+		manager.SetPluginsDir(fixturesPath)
+		require.NoError(t, manager.Load(context.Background(), "valid-simple"))
+		info, found := manager.Get("valid-simple")
+		require.True(t, found)
+		require.NotNil(t, info.Manifest)
+
+		var caller string
+		var brokerConnection *pluginConnection
+		manager.brokerHostService = func(gotCaller string, conn *pluginConnection) {
+			caller = gotCaller
+			brokerConnection = conn
+		}
+
+		require.NoError(t, manager.Init(context.Background(), "valid-simple", nil))
+		t.Cleanup(func() { require.NoError(t, manager.Shutdown(context.Background(), "valid-simple")) })
+		assert.Equal(t, info.Manifest.Name, caller)
+		assert.NotNil(t, brokerConnection)
+		assert.NotNil(t, brokerConnection.broker)
+	})
+
+	tests := []struct {
+		name               string
+		configureEvents    bool
+		configureDelegator bool
+	}{
+		{name: "event and operation services share broker one", configureEvents: true, configureDelegator: true},
+		{name: "event-only callback remains available", configureEvents: true},
+		{name: "delegation-only callback is available", configureDelegator: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			capture := &delegationBrokerCapturePlugin{}
+			brokerClient, _ := goplugin.TestPluginGRPCConn(
+				t,
+				false,
+				map[string]goplugin.Plugin{"capture": capture},
+			)
+			t.Cleanup(func() {
+				require.NoError(t, brokerClient.Close())
+			})
+			_, err := brokerClient.Dispense("capture")
+			require.NoError(t, err)
+			require.NotNil(t, capture.serverBroker)
+			require.NotNil(t, capture.clientBroker)
+
+			manager := NewRPCPluginManager(nil)
+			var bus *EventBus
+			if tt.configureEvents {
+				bus = NewEventBus(&testLogger{})
+				t.Cleanup(func() { require.NoError(t, bus.Close()) })
+				manager.SetEventBus(bus)
+				manager.plugins["caller"] = &pluginmodel.PluginInfo{Manifest: &pluginmodel.Manifest{
+					Name:         "caller",
+					Capabilities: []string{pluginmodel.CapabilityEvents},
+					Events:       pluginmodel.ManifestEvents{Emit: []string{"probe.ready"}},
+				}}
+			}
+			delegator := &recordingHostOperationDelegator{result: &pluginmodel.OperationResult{
+				Success: true,
+				Outputs: map[string]any{"output": "delegated"},
+			}}
+			if tt.configureDelegator {
+				manager.SetOperationDelegator(delegator)
+			}
+
+			connection := &pluginConnection{broker: capture.clientBroker}
+			starter, ok := any(manager).(interface {
+				startBrokerHostService(string, *pluginConnection)
+			})
+			require.True(t, ok, "broker host service must require a constructor-bound caller")
+			starter.startBrokerHostService("caller", connection)
+
+			type dialResult struct {
+				connection *grpc.ClientConn
+				err        error
+			}
+			dialed := make(chan dialResult, 1)
+			go func() {
+				connection, dialErr := capture.serverBroker.Dial(sdk.HostEventServiceID)
+				dialed <- dialResult{connection: connection, err: dialErr}
+			}()
+			var sharedConnection *grpc.ClientConn
+			select {
+			case result := <-dialed:
+				require.NoError(t, result.err)
+				sharedConnection = result.connection
+			case <-time.After(2 * time.Second):
+				t.Fatal("shared broker service did not accept a connection")
+			}
+			require.NotNil(t, sharedConnection)
+			t.Cleanup(func() { require.NoError(t, sharedConnection.Close()) })
+
+			if tt.configureEvents {
+				eventResponse, emitErr := pluginv1.NewHostEventServiceClient(sharedConnection).Emit(
+					context.Background(),
+					&pluginv1.EmitRequest{EventType: "probe.ready", SourcePlugin: "caller"},
+				)
+				require.NoError(t, emitErr)
+				require.NotNil(t, eventResponse)
+				assert.True(t, eventResponse.Success)
+			}
+
+			if tt.configureDelegator {
+				operationResponse, delegateErr := pluginv1.NewHostOperationServiceClient(sharedConnection).DelegateOperation(
+					context.Background(),
+					&pluginv1.DelegateOperationRequest{
+						QualifiedOperation: "target.operation",
+						DelegationScopeId:  "scope",
+					},
+				)
+				require.NoError(t, delegateErr)
+				require.NotNil(t, operationResponse)
+				require.NotNil(t, operationResponse.Result)
+				assert.True(t, operationResponse.Result.Success)
+				assert.Equal(t, "delegated", operationResponse.Result.Output)
+				calls, caller, _, publishes := delegator.snapshot()
+				assert.Equal(t, 1, calls)
+				assert.Equal(t, "caller", caller)
+				assert.Zero(t, publishes)
+			}
+		})
 	}
 }

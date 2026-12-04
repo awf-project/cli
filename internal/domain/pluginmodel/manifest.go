@@ -17,6 +17,7 @@ const (
 	CapabilityStepTypes  = "step_types"
 	CapabilityValidators = "validators"
 	CapabilityEvents     = "events"
+	CapabilityDelegation = "delegation"
 )
 
 var ValidCapabilities = []string{
@@ -24,6 +25,7 @@ var ValidCapabilities = []string{
 	CapabilityStepTypes,
 	CapabilityValidators,
 	CapabilityEvents,
+	CapabilityDelegation,
 }
 
 const (
@@ -43,6 +45,10 @@ type ManifestEvents struct {
 	Emit      []string `yaml:"emit"`
 }
 
+type ManifestDelegation struct {
+	Allow []QualifiedOperation
+}
+
 type Manifest struct {
 	Name         string
 	Version      string
@@ -54,6 +60,7 @@ type Manifest struct {
 	Capabilities []string
 	Config       map[string]ConfigField
 	Events       ManifestEvents `yaml:"events"`
+	Delegation   ManifestDelegation
 }
 
 type ConfigField struct {
@@ -83,6 +90,14 @@ func (m *Manifest) Validate() error {
 	for _, cap := range m.Capabilities {
 		if !slices.Contains(ValidCapabilities, cap) {
 			return fmt.Errorf("invalid capability %q: must be one of %v", cap, ValidCapabilities)
+		}
+	}
+	if len(m.Delegation.Allow) > 0 && !m.HasCapability(CapabilityDelegation) {
+		return errors.New("delegation allow rules require the delegation capability")
+	}
+	for _, rule := range m.Delegation.Allow {
+		if err := validateQualifiedOperation(rule); err != nil {
+			return errors.New("invalid delegation allow rule")
 		}
 	}
 
@@ -144,4 +159,12 @@ func (m *Manifest) HasCapability(capability string) bool {
 		}
 	}
 	return false
+}
+
+func (m *Manifest) AllowsDelegation(operation QualifiedOperation) bool {
+	if !m.HasCapability(CapabilityDelegation) {
+		return false
+	}
+
+	return slices.Contains(m.Delegation.Allow, operation)
 }

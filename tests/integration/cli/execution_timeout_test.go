@@ -663,7 +663,8 @@ func testRootPluginDeadline(t *testing.T, scenario rootDeadlineScenario) {
 	if scenario.wantErr == nil {
 		step, ok := state.GetStepState("work")
 		require.True(t, ok)
-		assert.Empty(t, step.Output, "plugin output must not be persisted")
+		assert.Equal(t, "plugin-completed", step.Output, "plugin output must remain available for resume")
+		assert.Empty(t, step.DisplayOutput)
 	}
 }
 
@@ -737,11 +738,19 @@ func TestRunCommand_ParentCancellationStopsActiveWork(t *testing.T) {
 	assert.Equal(t, state.WorkflowID, records[0].WorkflowID)
 	assert.Equal(t, 3, records[0].ExitCode)
 	assert.Contains(t, records[0].ErrorMessage, context.Canceled.Error())
+	// Resume reads private checkpoint values. Public diagnostics must omit them.
+	stateInfo, err := os.Stat(filepath.Join(env.storageDir, "states", state.WorkflowID+".json"))
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o600), stateInfo.Mode().Perm())
+	assert.Equal(t, "PRIVATE_PARENT_INPUT", state.Inputs["credential"])
 	stateBytes, err := json.Marshal(state)
+	require.NoError(t, err)
+	assertConfidentialValuesAbsent(t, string(stateBytes), "PRIVATE_PARENT_PROMPT")
+	historyBytes, err := json.Marshal(records)
 	require.NoError(t, err)
 	auditBytes, err := os.ReadFile(auditPath)
 	require.NoError(t, err)
-	assertConfidentialValuesAbsent(t, string(stateBytes)+string(auditBytes)+fmt.Sprint(records)+result.output+fmt.Sprint(result.err), "PRIVATE_PARENT_INPUT", "PRIVATE_PARENT_OUTPUT", "PRIVATE_PARENT_ENV_VALUE", "PRIVATE_PARENT_PROMPT")
+	assertConfidentialValuesAbsent(t, string(auditBytes)+string(historyBytes)+result.output+fmt.Sprint(result.err), "PRIVATE_PARENT_INPUT", "PRIVATE_PARENT_OUTPUT", "PRIVATE_PARENT_ENV_VALUE", "PRIVATE_PARENT_PROMPT")
 }
 
 func observeRootCommandExecutor(t *testing.T, env *rootCommandTestEnvironment) <-chan context.Context {
