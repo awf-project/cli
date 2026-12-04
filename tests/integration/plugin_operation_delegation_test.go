@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -20,6 +21,8 @@ import (
 	"time"
 
 	domainerrors "github.com/awf-project/cli/internal/domain/errors"
+	"github.com/awf-project/cli/internal/domain/workflow"
+	"github.com/awf-project/cli/internal/infrastructure/store"
 	"github.com/awf-project/cli/internal/interfaces/cli"
 	"github.com/awf-project/cli/pkg/plugin/sdk"
 	pluginv1 "github.com/awf-project/cli/proto/plugin/v1"
@@ -235,9 +238,11 @@ type delegationFixture struct {
 }
 
 type delegationManifest struct {
-	role        delegationFixtureRole
-	allow       []string
-	description string
+	binaryPath   string
+	manifestPath string
+	role         delegationFixtureRole
+	allow        []string
+	description  string
 }
 
 type delegationPluginState struct {
@@ -292,6 +297,11 @@ func (c delegationReplyFailureCodec) Marshal(value any) (mem.BufferSlice, error)
 	return nil, err
 }
 
+const (
+	delegationFixtureRoleTracker     delegationFixtureRole = "tracker"
+	delegationFixtureRoleTrackerFake delegationFixtureRole = "tracker-jira"
+)
+
 func TestMain(m *testing.M) {
 	if handshakeValue := os.Getenv(delegationFixtureHandshakeValueEnv); handshakeValue != "" {
 		sdk.Handshake.MagicCookieValue = handshakeValue
@@ -305,6 +315,8 @@ func TestMain(m *testing.M) {
 			delegationFixtureRoleAdapterA,
 			delegationFixtureRoleAdapterB,
 			delegationFixtureRoleObserver:
+			plugin = newDelegationFixturePlugin(role)
+		case delegationFixtureRoleTrackerFake:
 			plugin = newDelegationFixturePlugin(role)
 		case delegationFixtureRoleLegacy:
 			plugin = newLegacyDelegationFixturePlugin()
@@ -386,6 +398,14 @@ func (f *delegationFixture) install(manifest delegationManifest) {
 	f.t.Helper()
 	dir := filepath.Join(f.paths.Plugins, string(manifest.role))
 	require.NoError(f.t, os.MkdirAll(dir, 0o700))
+	if manifest.binaryPath != "" {
+		destination := filepath.Join(dir, "awf-plugin-"+string(manifest.role))
+		copyDelegationFixtureExecutable(f.t, manifest.binaryPath, destination)
+		source, err := os.ReadFile(manifest.manifestPath)
+		require.NoError(f.t, err)
+		require.NoError(f.t, os.WriteFile(filepath.Join(dir, "plugin.yaml"), source, 0o600))
+		return
+	}
 	executable, err := os.Executable()
 	require.NoError(f.t, err)
 	copyDelegationFixtureExecutable(f.t, executable, filepath.Join(dir, "awf-plugin-"+string(manifest.role)))
@@ -487,16 +507,20 @@ func (f *delegationFixture) execute(
 	inputs []string,
 ) delegationCommandResult {
 	f.t.Helper()
+	args := []string{"run", workflowName}
+	for _, input := range inputs {
+		args = append(args, "--input", input)
+	}
+	return f.executeCommand(ctx, storagePath, args...)
+}
+
+func (f *delegationFixture) executeCommand(ctx context.Context, storagePath string, args ...string) delegationCommandResult {
+	f.t.Helper()
 	cmd := cli.NewRootCommand()
 	var stdout, stderr bytes.Buffer
 	cmd.SetOut(&stdout)
 	cmd.SetErr(&stderr)
-	args := make([]string, 0, 6+2*len(inputs))
-	args = append(args, "--storage", storagePath, "--no-color", "--verbose", "run", workflowName)
-	for _, input := range inputs {
-		args = append(args, "--input", input)
-	}
-	cmd.SetArgs(args)
+	cmd.SetArgs(append([]string{"--storage", storagePath, "--no-color", "--verbose"}, args...))
 	commandErr := cmd.ExecuteContext(ctx)
 	result := delegationCommandResult{
 		Stdout:     stdout.String(),
@@ -701,6 +725,8 @@ func (p *delegationFixturePlugin) Operations() []string {
 		AtUnixNano: time.Now().UnixNano(),
 	})
 	switch p.role {
+	case delegationFixtureRoleTrackerFake:
+		return []string{"get_issue", "create_issue", "update_issue", "transition", "add_comment", "search"}
 	case delegationFixtureRoleCaller:
 		return []string{"start", "capture"}
 	case delegationFixtureRoleTarget:
@@ -720,6 +746,52 @@ func (p *delegationFixturePlugin) HandleOperation(
 	inputs map[string]any,
 ) (*sdk.OperationResult, error) {
 	switch {
+	case p.role == delegationFixtureRoleTrackerFake && (name == "update_issue" || name == "transition" || name == "add_comment"):
+		if err := p.record(delegationEventExecute, name, inputs); err != nil {
+			return nil, err
+		}
+		outputs := map[string]any{"id": "124", "key": "TEST-28"}
+		switch name {
+		case "transition":
+			outputs["status"] = "done"
+		case "add_comment":
+			outputs = map[string]any{"comment_id": "comment-28"}
+		}
+		return sdk.NewSuccessResult("done", outputs), nil
+	case p.role == delegationFixtureRoleTrackerFake && name == "search":
+		if err := p.record(delegationEventExecute, name, inputs); err != nil {
+			return nil, err
+		}
+		return sdk.NewSuccessResult("found", map[string]any{
+			"total": 1,
+			"issues": []any{map[string]any{
+				"id": "124", "key": "TEST-28", "title": "Release blocker",
+				"status": "done", "description": "", "assignee": "",
+				"url": "https://tracker.invalid/TEST-28", "adapter_only": "search-fixture-marker",
+			}},
+		}), nil
+	case p.role == delegationFixtureRoleTrackerFake && name == "create_issue":
+		if err := p.record(delegationEventExecute, name, inputs); err != nil {
+			return nil, err
+		}
+		return sdk.NewSuccessResult("created", map[string]any{
+			"id": "124", "key": "TEST-28", "url": "https://tracker.invalid/TEST-28",
+			"adapter_only": "fixture-marker",
+		}), nil
+	case p.role == delegationFixtureRoleTrackerFake && name == "get_issue":
+		if err := p.record(delegationEventExecute, name, inputs); err != nil {
+			return nil, err
+		}
+		if inputs["key"] == "MALFORMED-27" {
+			return sdk.NewSuccessResult("found", map[string]any{
+				"id": "123", "key": "MALFORMED-27",
+			}), nil
+		}
+		return sdk.NewSuccessResult("found", map[string]any{
+			"id": "123", "key": "TEST-27", "title": "Test issue",
+			"status": "open", "description": "", "assignee": "",
+			"url": "https://tracker.invalid/TEST-27", "adapter_only": "fixture-marker",
+		}), nil
 	case p.role == delegationFixtureRoleCaller && name == "start":
 		return p.callDelegatedOperation(ctx, inputs)
 	case p.role == delegationFixtureRoleCaller && name == "capture":
@@ -1112,6 +1184,474 @@ func waitForDelegationFixtureRelease(
 		<-released
 		return ctx.Err()
 	}
+}
+
+func TestWorkflowTrackerReportsUnavailableAdapter(t *testing.T) {
+	binary := filepath.Join(t.TempDir(), "awf-plugin-tracker")
+	build := exec.CommandContext(t.Context(), "go", "build", "-o", binary, "./examples/plugins/awf-plugin-tracker")
+	build.Dir = filepath.Join("..", "..")
+	output, err := build.CombinedOutput()
+	require.NoError(t, err, string(output))
+
+	for _, installed := range []bool{false, true} {
+		scenario := "missing"
+		if installed {
+			scenario = "disabled"
+		}
+		t.Run(scenario, func(t *testing.T) {
+			manifests := []delegationManifest{{
+				role:         delegationFixtureRoleTracker,
+				binaryPath:   binary,
+				manifestPath: filepath.Join("..", "..", "examples", "plugins", "awf-plugin-tracker", "plugin.yaml"),
+			}}
+			states := map[delegationFixtureRole]delegationPluginState{
+				delegationFixtureRoleTracker: {Enabled: true, Config: map[string]any{"backend": "jira"}},
+			}
+			if installed {
+				manifests = append(manifests, delegationManifest{role: delegationFixtureRoleTrackerFake})
+				states[delegationFixtureRoleTrackerFake] = delegationPluginState{Enabled: false}
+			}
+			fixture := prepareDelegationFixture(t, manifests)
+			const workflowName = "tracker-unavailable-adapter"
+			fixture.writeWorkflow(workflowName, `name: tracker-unavailable-adapter
+version: "1.0.0"
+states:
+  initial: get
+  get:
+    type: operation
+    operation: tracker.get_issue
+    inputs:
+      key: TEST-27
+    on_success: done
+  done:
+    type: terminal
+    status: success
+`)
+			storage := fixture.newStorage(workflowName)
+			fixture.writePluginState(storage, states)
+
+			result := fixture.execute(t.Context(), storage, workflowName, nil)
+			require.Error(t, result.Err)
+			diagnostic := result.Err.Error() + "\n" + result.Stdout + "\n" + result.Stderr
+			assert.Contains(t, diagnostic, "tracker adapter unavailable for tracker-jira.get_issue")
+			assert.Zero(t, countDelegationRecords(result.Records, func(record delegationFixtureRecord) bool {
+				return record.Role == delegationFixtureRoleTrackerFake &&
+					record.Event == delegationEventExecute
+			}))
+		})
+	}
+}
+
+func TestWorkflowTrackerGuideExample(t *testing.T) {
+	binary := filepath.Join(t.TempDir(), "awf-plugin-tracker")
+	build := exec.CommandContext(t.Context(), "go", "build", "-o", binary, "./examples/plugins/awf-plugin-tracker")
+	build.Dir = filepath.Join("..", "..")
+	output, err := build.CombinedOutput()
+	require.NoError(t, err, string(output))
+
+	guide, err := os.ReadFile(filepath.Join("..", "..", "docs", "plugins", "tracker.md"))
+	require.NoError(t, err)
+	_, example, found := strings.Cut(string(guide), "\x60\x60\x60yaml\n")
+	require.True(t, found, "the guide must contain a YAML workflow example")
+	workflow, _, found := strings.Cut(example, "\n\x60\x60\x60")
+	require.True(t, found, "the YAML example must have a closing fence")
+
+	fixture := prepareDelegationFixture(t, []delegationManifest{
+		{
+			role:         delegationFixtureRoleTracker,
+			binaryPath:   binary,
+			manifestPath: filepath.Join("..", "..", "examples", "plugins", "awf-plugin-tracker", "plugin.yaml"),
+		},
+		{role: delegationFixtureRoleCaller},
+		{role: delegationFixtureRoleTrackerFake},
+	})
+	const name = "create-tracker-issue"
+	fixture.writeWorkflow(name, workflow+"\n")
+	storage := fixture.newStorage(name)
+	fixture.writePluginState(storage, map[delegationFixtureRole]delegationPluginState{
+		delegationFixtureRoleTracker:     {Enabled: true},
+		delegationFixtureRoleTrackerFake: {Enabled: true},
+	})
+
+	result := fixture.execute(t.Context(), storage, name, nil)
+	require.NoError(t, result.Err, result.Stdout+"\n"+result.Stderr)
+	call := requireDelegationRecord(t, result.Records, func(record delegationFixtureRecord) bool {
+		return record.Role == delegationFixtureRoleTrackerFake &&
+			record.Event == delegationEventExecute && record.Operation == "create_issue"
+	})
+	assert.Equal(t, map[string]any{
+		"project":     "PLATFORM",
+		"title":       "Investigate missing export",
+		"description": "The export completed without creating a file.",
+	}, call.Inputs)
+}
+
+func TestWorkflowTrackerSingleStepAndResume(t *testing.T) {
+	for _, mode := range []string{"single-step", "resume"} {
+		t.Run(mode, func(t *testing.T) {
+			binary := filepath.Join(t.TempDir(), "awf-plugin-tracker")
+			build := exec.CommandContext(t.Context(), "go", "build", "-o", binary, "./examples/plugins/awf-plugin-tracker")
+			build.Dir = filepath.Join("..", "..")
+			output, err := build.CombinedOutput()
+			require.NoError(t, err, string(output))
+
+			fixture := prepareDelegationFixture(t, []delegationManifest{
+				{
+					role:         delegationFixtureRoleTracker,
+					binaryPath:   binary,
+					manifestPath: filepath.Join("..", "..", "examples", "plugins", "awf-plugin-tracker", "plugin.yaml"),
+				},
+				{role: delegationFixtureRoleCaller},
+				{role: delegationFixtureRoleTrackerFake},
+			})
+			const workflowName = "tracker-cli-compatibility"
+			fixture.writeWorkflow(workflowName, `name: tracker-cli-compatibility
+version: "1.0.0"
+states:
+  initial: operation
+  operation:
+    type: operation
+    operation: tracker.create_issue
+    inputs:
+      title: Release blocker
+    on_success: done
+  done:
+    type: terminal
+    status: success
+`)
+			storage := fixture.newStorage(mode)
+			fixture.writePluginState(storage, map[delegationFixtureRole]delegationPluginState{
+				delegationFixtureRoleTracker:     {Enabled: true, Config: map[string]any{"backend": "jira"}},
+				delegationFixtureRoleTrackerFake: {Enabled: true},
+			})
+
+			args := []string{"run", workflowName, "--step=operation", "--output=buffered"}
+			const workflowID = "tracker-resume-checkpoint"
+			stateStore := store.NewJSONStore(filepath.Join(storage, "states"))
+			if mode == "resume" {
+				saved := workflow.NewExecutionContext(workflowID, workflowName)
+				saved.CurrentStep = "operation"
+				saved.SetStatus(workflow.StatusFailed)
+				require.NoError(t, stateStore.Save(t.Context(), saved))
+				args = []string{"resume", workflowID}
+			}
+
+			result := fixture.executeCommand(t.Context(), storage, args...)
+			require.NoError(t, result.Err, result.Stdout+"\n"+result.Stderr)
+			isCreate := func(record delegationFixtureRecord) bool {
+				return record.Role == delegationFixtureRoleTrackerFake &&
+					record.Event == delegationEventExecute && record.Operation == "create_issue"
+			}
+			require.Equal(t, 1, countDelegationRecords(result.Records, isCreate))
+			call := requireDelegationRecord(t, result.Records, isCreate)
+			assert.Equal(t, map[string]any{"title": "Release blocker"}, call.Inputs)
+
+			if mode == "resume" {
+				saved, err := stateStore.Load(t.Context(), workflowID)
+				require.NoError(t, err)
+				assert.Equal(t, workflow.StatusCompleted, saved.Status)
+			} else {
+				assert.Contains(t, result.Stdout, "124")
+				assert.Contains(t, result.Stdout, "TEST-28")
+				assert.Contains(t, result.Stdout, "https://tracker.invalid/TEST-28")
+				assert.NotContains(t, result.Stdout, "fixture-marker")
+			}
+		})
+	}
+}
+
+func TestWorkflowTrackerValidationModes(t *testing.T) {
+	binary := filepath.Join(t.TempDir(), "awf-plugin-tracker")
+	build := exec.CommandContext(t.Context(), "go", "build", "-o", binary, "./examples/plugins/awf-plugin-tracker")
+	build.Dir = filepath.Join("..", "..")
+	output, err := build.CombinedOutput()
+	require.NoError(t, err, string(output))
+
+	fixture := prepareDelegationFixture(t, []delegationManifest{
+		{
+			role:         delegationFixtureRoleTracker,
+			binaryPath:   binary,
+			manifestPath: filepath.Join("..", "..", "examples", "plugins", "awf-plugin-tracker", "plugin.yaml"),
+		},
+		{role: delegationFixtureRoleCaller},
+		{role: delegationFixtureRoleTrackerFake},
+	})
+	const workflowName = "tracker-validation"
+	fixture.writeWorkflow(workflowName, `name: tracker-validation
+version: "1.0.0"
+states:
+  initial: operation
+  operation:
+    type: operation
+    operation: tracker.create_issue
+    inputs:
+      title: Release blocker
+    on_success: done
+  done:
+    type: terminal
+    status: success
+`)
+	storage := fixture.newStorage(workflowName)
+	fixture.writePluginState(storage, map[delegationFixtureRole]delegationPluginState{
+		delegationFixtureRoleTracker:     {Enabled: true, Config: map[string]any{"backend": "jira"}},
+		delegationFixtureRoleTrackerFake: {Enabled: true},
+	})
+
+	validate := func(flags ...string) (string, error) {
+		cmd, cleanup := cli.NewRootCommandAutoFacade()
+		defer cleanup()
+		var output bytes.Buffer
+		cmd.SetOut(&output)
+		cmd.SetErr(&output)
+		cmd.SetArgs(append([]string{"--storage", storage, "--no-color", "validate", workflowName}, flags...))
+		err := cmd.ExecuteContext(t.Context())
+		return output.String(), err
+	}
+
+	skipOutput, skipErr := validate("--skip-plugins")
+	require.ErrorContains(t, skipErr, `operation "tracker.create_issue" not found`, skipOutput)
+	require.Empty(t, fixture.coordinator.snapshot(), "skip-plugins must not start the adapter fixture")
+
+	validationOutput, validationErr := validate()
+	require.NoError(t, validationErr, validationOutput)
+	assert.Contains(t, validationOutput, "is valid")
+	assert.Zero(t, countDelegationRecords(fixture.coordinator.snapshot(), func(record delegationFixtureRecord) bool {
+		return record.Role == delegationFixtureRoleTrackerFake && record.Event == delegationEventExecute
+	}))
+}
+
+func TestWorkflowTrackerMutationsDelegateToAdapter(t *testing.T) {
+	binary := filepath.Join(t.TempDir(), "awf-plugin-tracker")
+	build := exec.CommandContext(t.Context(), "go", "build", "-o", binary, "./examples/plugins/awf-plugin-tracker")
+	build.Dir = filepath.Join("..", "..")
+	output, err := build.CombinedOutput()
+	require.NoError(t, err, string(output))
+
+	fixture := prepareDelegationFixture(t, []delegationManifest{
+		{
+			role:         delegationFixtureRoleTracker,
+			binaryPath:   binary,
+			manifestPath: filepath.Join("..", "..", "examples", "plugins", "awf-plugin-tracker", "plugin.yaml"),
+		},
+		{role: delegationFixtureRoleCaller},
+		{role: delegationFixtureRoleTrackerFake},
+	})
+	const name = "tracker-delegated-create"
+	fixture.writeWorkflow(name, `name: tracker-delegated-create
+version: "1.0.0"
+states:
+  initial: create
+  create:
+    type: operation
+    operation: tracker.create_issue
+    inputs:
+      title: Release blocker
+      labels: [test]
+    on_success: update
+  update:
+    type: operation
+    operation: tracker.update_issue
+    inputs:
+      id: "{{states.create.Response.id}}"
+      description: Updated from the workflow
+    on_success: transition
+  transition:
+    type: operation
+    operation: tracker.transition
+    inputs:
+      key: "{{states.update.Response.key}}"
+      transition: done
+    on_success: comment
+  comment:
+    type: operation
+    operation: tracker.add_comment
+    inputs:
+      key: "{{states.transition.Response.key}}"
+      body: Verified by the workflow
+    on_success: search
+  search:
+    type: operation
+    operation: tracker.search
+    inputs:
+      query: "{{states.transition.Response.key}}"
+      max_results: 1
+    on_success: consume
+  consume:
+    type: operation
+    operation: caller.capture
+    inputs:
+      id: "{{states.create.Response.id}}"
+      key: "{{states.create.Response.key}}"
+      url: "{{states.create.Response.url}}"
+      response_text: "{{states.create.Response}}"
+      status: "{{states.transition.Response.status}}"
+      comment_id: "{{states.comment.Response.comment_id}}"
+      search_total: "{{states.search.Response.total}}"
+      search_response: "{{states.search.Response}}"
+    on_success: done
+  done:
+    type: terminal
+    status: success
+`)
+	storage := fixture.newStorage(name)
+	fixture.writePluginState(storage, map[delegationFixtureRole]delegationPluginState{
+		delegationFixtureRoleTracker:     {Enabled: true, Config: map[string]any{"backend": "jira"}},
+		delegationFixtureRoleTrackerFake: {Enabled: true},
+	})
+	result := fixture.execute(context.Background(), storage, name, nil)
+	require.NoError(t, result.Err, result.Stdout+"\n"+result.Stderr)
+	adapter := requireDelegationRecord(t, result.Records, func(record delegationFixtureRecord) bool {
+		return record.Role == delegationFixtureRoleTrackerFake &&
+			record.Event == delegationEventExecute && record.Operation == "create_issue"
+	})
+	assert.Equal(t, map[string]any{"title": "Release blocker", "labels": []any{"test"}}, adapter.Inputs)
+	consumer := requireDelegationRecord(t, result.Records, func(record delegationFixtureRecord) bool {
+		return record.Role == delegationFixtureRoleCaller && record.Event == delegationEventCapture
+	})
+	assert.Equal(t, "124", consumer.Inputs["id"])
+	assert.Equal(t, "TEST-28", consumer.Inputs["key"])
+	assert.Equal(t, "https://tracker.invalid/TEST-28", consumer.Inputs["url"])
+	assert.NotContains(t, consumer.Inputs["response_text"], "fixture-marker")
+	assert.Equal(t, "done", consumer.Inputs["status"])
+	assert.Equal(t, "comment-28", consumer.Inputs["comment_id"])
+	assert.Equal(t, "1", consumer.Inputs["search_total"])
+	searchResponse, ok := consumer.Inputs["search_response"].(string)
+	require.True(t, ok, "the workflow must receive the search response")
+	assert.Contains(t, searchResponse, "issues:[map[")
+	assert.Contains(t, searchResponse, "key:TEST-28")
+	assert.NotContains(t, consumer.Inputs["search_response"], "search-fixture-marker")
+
+	expectedInputs := map[string]map[string]any{
+		"search":       {"query": "TEST-28", "max_results": float64(1)},
+		"update_issue": {"id": "124", "description": "Updated from the workflow"},
+		"transition":   {"key": "TEST-28", "transition": "done"},
+		"add_comment":  {"key": "TEST-28", "body": "Verified by the workflow"},
+	}
+	for operation, inputs := range expectedInputs {
+		call := requireDelegationRecord(t, result.Records, func(record delegationFixtureRecord) bool {
+			return record.Role == delegationFixtureRoleTrackerFake &&
+				record.Event == delegationEventExecute && record.Operation == operation
+		})
+		assert.Equal(t, inputs, call.Inputs, operation)
+	}
+}
+
+func TestWorkflowTrackerGetIssueDelegatesToAdapter(t *testing.T) {
+	t.Run("configured backend", func(t *testing.T) {
+		runTrackerGetIssueDelegation(t, "jira", "", "TEST-27", "")
+	})
+	t.Run("workflow override", func(t *testing.T) {
+		runTrackerGetIssueDelegation(t, "other", "jira", "TEST-27", "")
+	})
+	t.Run("missing identity", func(t *testing.T) {
+		runTrackerGetIssueDelegation(t, "jira", "", "", "id or key is required")
+	})
+	t.Run("malformed adapter response", func(t *testing.T) {
+		runTrackerGetIssueDelegation(t, "jira", "", "MALFORMED-27", "malformed tracker adapter result")
+	})
+}
+
+func runTrackerGetIssueDelegation(t *testing.T, defaultBackend, override, inputKey, wantError string) {
+	t.Helper()
+	binary := filepath.Join(t.TempDir(), "awf-plugin-tracker")
+	build := exec.CommandContext(t.Context(), "go", "build", "-o", binary, "./examples/plugins/awf-plugin-tracker")
+	build.Dir = filepath.Join("..", "..")
+	output, err := build.CombinedOutput()
+	require.NoError(t, err, string(output))
+
+	fixture := prepareDelegationFixture(t, []delegationManifest{
+		{
+			role:         delegationFixtureRoleTracker,
+			binaryPath:   binary,
+			manifestPath: filepath.Join("..", "..", "examples", "plugins", "awf-plugin-tracker", "plugin.yaml"),
+		},
+		{role: delegationFixtureRoleCaller},
+		{role: delegationFixtureRoleTrackerFake},
+	})
+	const name = "tracker-delegated-get"
+	workflow := `name: tracker-delegated-get
+version: "1.0.0"
+states:
+  initial: get
+  get:
+    type: operation
+    operation: tracker.get_issue
+    inputs:
+      key: TEST-27
+    on_success: consume
+  consume:
+    type: operation
+    operation: caller.capture
+    inputs:
+      issue:
+        id: "{{states.get.Response.id}}"
+        key: "{{states.get.Response.key}}"
+        title: "{{states.get.Response.title}}"
+        status: "{{states.get.Response.status}}"
+        description: "{{states.get.Response.description}}"
+        assignee: "{{states.get.Response.assignee}}"
+        url: "{{states.get.Response.url}}"
+      response_text: "{{states.get.Response}}"
+    on_success: done
+  done:
+    type: terminal
+    status: success
+`
+	if override != "" {
+		workflow = strings.Replace(workflow, "      key: TEST-27\n",
+			"      key: TEST-27\n      backend: "+override+"\n", 1)
+	}
+	if inputKey != "TEST-27" {
+		workflow = strings.Replace(workflow, "      key: TEST-27\n",
+			"      key: '"+inputKey+"'\n", 1)
+	}
+	fixture.writeWorkflow(name, workflow)
+	storage := fixture.newStorage(name)
+	fixture.writePluginState(storage, map[delegationFixtureRole]delegationPluginState{
+		delegationFixtureRoleTracker: {
+			Enabled: true,
+			Config:  map[string]any{"backend": defaultBackend},
+		},
+		delegationFixtureRoleTrackerFake: {Enabled: true},
+	})
+
+	result := fixture.execute(context.Background(), storage, name, nil)
+	if wantError != "" {
+		require.Error(t, result.Err)
+		assert.Contains(t, result.Err.Error()+"\n"+result.Stdout+"\n"+result.Stderr, wantError)
+		calls := countDelegationRecords(result.Records, func(record delegationFixtureRecord) bool {
+			return record.Role == delegationFixtureRoleTrackerFake &&
+				record.Event == delegationEventExecute && record.Operation == "get_issue"
+		})
+		if inputKey == "" {
+			assert.Zero(t, calls)
+		} else {
+			assert.Equal(t, 1, calls)
+		}
+		assert.Zero(t, countDelegationRecords(result.Records, func(record delegationFixtureRecord) bool {
+			return record.Role == delegationFixtureRoleCaller && record.Event == delegationEventCapture
+		}))
+		return
+	}
+	require.NoError(t, result.Err, result.Stdout+"\n"+result.Stderr)
+
+	adapter := requireDelegationRecord(t, result.Records, func(record delegationFixtureRecord) bool {
+		return record.Role == delegationFixtureRoleTrackerFake &&
+			record.Event == delegationEventExecute && record.Operation == "get_issue"
+	})
+	assert.Equal(t, map[string]any{"key": "TEST-27"}, adapter.Inputs)
+
+	consumer := requireDelegationRecord(t, result.Records, func(record delegationFixtureRecord) bool {
+		return record.Role == delegationFixtureRoleCaller && record.Event == delegationEventCapture
+	})
+	assert.Equal(t, map[string]any{
+		"id": "123", "key": "TEST-27", "title": "Test issue",
+		"status": "open", "description": "", "assignee": "",
+		"url": "https://tracker.invalid/TEST-27",
+	}, consumer.Inputs["issue"])
+	assert.NotContains(t, consumer.Inputs["response_text"], "adapter_only")
+	assert.NotContains(t, consumer.Inputs["response_text"], "fixture-marker")
+	assert.NotEqual(t, adapter.PID, consumer.PID)
 }
 
 func TestWorkflowUsesStructuredOutputFromDelegatedPluginOperation(t *testing.T) {
