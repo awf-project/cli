@@ -95,6 +95,10 @@ type pluginConnection struct {
 	processCancel context.CancelFunc   // cancels the long-lived process context on Shutdown
 }
 
+// brokerHostServiceStarter is a per-manager seam for observing the caller
+// selected by Init without changing the production broker registration path.
+type brokerHostServiceStarter func(caller string, conn *pluginConnection)
+
 // clientPlugin implements goplugin.GRPCPlugin for the host side.
 // GRPCClient() is called by go-plugin when the host calls Dispense(); it creates the gRPC stubs.
 // GRPCServer() is never called on the host (only on the plugin binary side).
@@ -138,16 +142,18 @@ var (
 // RPCPluginManager implements PluginManager using HashiCorp go-plugin for RPC.
 // It manages plugin lifecycle: discovery, loading, initialization, and shutdown.
 type RPCPluginManager struct {
-	mu            sync.RWMutex
-	plugins       map[string]*pluginmodel.PluginInfo // plugin name -> info
-	connections   map[string]*pluginConnection       // active connections, protected by mu (NFR-004)
-	loader        *FileSystemLoader                  // for plugin discovery
-	pluginsDirs   []string                           // directories to discover plugins from
-	hostVersion   string                             // current AWF version for plugin compatibility checks
-	eventBus      *EventBus                          // optional; nil means no event wiring
-	streamManager *StreamManager                     // optional; nil falls back to unary event delivery
-	stateStore    *JSONPluginStateStore              // optional; nil means no checksum verification
-	zapLogger     *zap.Logger                        // optional; nil falls back to zap.NewNop()
+	mu                 sync.RWMutex
+	plugins            map[string]*pluginmodel.PluginInfo // plugin name -> info
+	connections        map[string]*pluginConnection       // active connections, protected by mu (NFR-004)
+	loader             *FileSystemLoader                  // for plugin discovery
+	pluginsDirs        []string                           // directories to discover plugins from
+	hostVersion        string                             // current AWF version for plugin compatibility checks
+	eventBus           *EventBus                          // optional; nil means no event wiring
+	operationDelegator ports.PluginOperationDelegator
+	brokerHostService  brokerHostServiceStarter
+	streamManager      *StreamManager        // optional; nil falls back to unary event delivery
+	stateStore         *JSONPluginStateStore // optional; nil means no checksum verification
+	zapLogger          *zap.Logger           // optional; nil falls back to zap.NewNop()
 }
 
 // NewRPCPluginManager creates a new RPCPluginManager.
@@ -158,6 +164,12 @@ func NewRPCPluginManager(loader *FileSystemLoader) *RPCPluginManager {
 		loader:      loader,
 		hostVersion: "999.0.0",
 	}
+}
+
+func (m *RPCPluginManager) SetOperationDelegator(delegator ports.PluginOperationDelegator) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.operationDelegator = delegator
 }
 
 // connectWithTimeout establishes a gRPC connection to a plugin process with a 5s hard timeout (NFR-002).
@@ -174,7 +186,8 @@ func (m *RPCPluginManager) connectWithTimeoutAndCancel(
 	processCancel context.CancelFunc,
 ) (*pluginConnection, error) {
 	if client == nil {
-		return nil, nil
+		var connection *pluginConnection
+		return connection, nil
 	}
 
 	// Buffered channel for result (capacity 1 so goroutine can send without blocking)
@@ -397,17 +410,34 @@ func (m *RPCPluginManager) Init(ctx context.Context, name string, config map[str
 		return err
 	}
 
-	conn, _, err := m.startPluginProcess(ctx, name, binaryPath, config, checksumBytes)
+	conn, err := m.startPluginProcess(ctx, name, binaryPath, checksumBytes)
 	if err != nil {
 		return err
 	}
 
-	// Store connection and update status
+	// Store the connection before registering callbacks so reverse RPCs during
+	// plugin initialization can use the live broker. Snapshot the caller and
+	// starter under the manager lock, then serve outside it.
+	m.mu.Lock()
+	m.connections[name] = conn
+	caller := info.Manifest.Name
+	starter := m.startBrokerHostService
+	if m.brokerHostService != nil {
+		starter = m.brokerHostService
+	}
+	m.mu.Unlock()
+	starter(caller, conn)
+	if err := m.sendInitRPC(ctx, name, conn, config); err != nil {
+		m.mu.Lock()
+		if m.connections[name] == conn {
+			delete(m.connections, name)
+		}
+		m.mu.Unlock()
+		return err
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
-
-	m.connections[name] = conn
-	m.startBrokerHostService(conn)
 	if pluginInfo, found := m.plugins[name]; found {
 		pluginInfo.Status = pluginmodel.StatusRunning
 		pluginInfo.Operations = m.queryOperationNames(ctx, name, conn)
@@ -419,29 +449,38 @@ func (m *RPCPluginManager) Init(ctx context.Context, name string, config map[str
 }
 
 // resolvePluginBinary validates plugin state and resolves the binary path.
-func (m *RPCPluginManager) resolvePluginBinary(name string) (string, *pluginmodel.PluginInfo, error) {
+func (m *RPCPluginManager) resolvePluginBinary(
+	name string,
+) (binaryPath string, info *pluginmodel.PluginInfo, resolveErr error) {
 	m.mu.Lock()
-	info, found := m.plugins[name]
+	var found bool
+	info, found = m.plugins[name]
 	if !found {
 		m.mu.Unlock()
-		return "", nil, NewRPCManagerError("init", name, "plugin not loaded")
+		resolveErr = NewRPCManagerError("init", name, "plugin not loaded")
+		return binaryPath, info, resolveErr
 	}
 
 	if info.Status == pluginmodel.StatusRunning {
 		m.mu.Unlock()
-		return "", nil, nil // Already initialized — caller checks for empty path
+		info = nil
+		return binaryPath, info, resolveErr // Already initialized; caller checks for an empty path.
 	}
 
 	if info.Status != pluginmodel.StatusLoaded && info.Status != pluginmodel.StatusDiscovered {
 		m.mu.Unlock()
-		return "", nil, NewRPCManagerError("init", name, fmt.Sprintf("cannot initialize plugin in state %q", info.Status))
+		resolveErr = NewRPCManagerError("init", name, fmt.Sprintf("cannot initialize plugin in state %q", info.Status))
+		info = nil
+		return binaryPath, info, resolveErr
 	}
 
 	pluginPath := info.Path
 	m.mu.Unlock()
 
 	if pluginPath == "" {
-		return "", nil, NewRPCManagerError("init", name, "plugin path not set")
+		resolveErr = NewRPCManagerError("init", name, "plugin path not set")
+		info = nil
+		return binaryPath, info, resolveErr
 	}
 
 	// Convention: binary is awf-plugin-<dirName> inside the plugin directory.
@@ -450,24 +489,33 @@ func (m *RPCPluginManager) resolvePluginBinary(name string) (string, *pluginmode
 	if strings.HasPrefix(dirName, "awf-plugin-") {
 		binName = dirName
 	}
-	binaryPath := filepath.Join(pluginPath, binName)
+	resolvedPath := filepath.Join(pluginPath, binName)
 
-	binaryInfo, err := os.Stat(binaryPath)
+	binaryInfo, err := os.Stat(resolvedPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return "", nil, WrapRPCManagerError("init", name, fmt.Errorf("plugin binary not found at %s", binaryPath))
+			resolveErr = WrapRPCManagerError("init", name, fmt.Errorf("plugin binary not found at %s", resolvedPath))
+			info = nil
+			return binaryPath, info, resolveErr
 		}
-		return "", nil, WrapRPCManagerError("init", name, err)
+		resolveErr = WrapRPCManagerError("init", name, err)
+		info = nil
+		return binaryPath, info, resolveErr
 	}
 
 	if binaryInfo.IsDir() {
-		return "", nil, NewRPCManagerError("init", name, fmt.Sprintf("plugin binary path is a directory, not executable: %s", binaryPath))
+		resolveErr = NewRPCManagerError("init", name, fmt.Sprintf("plugin binary path is a directory, not executable: %s", resolvedPath))
+		info = nil
+		return binaryPath, info, resolveErr
 	}
 	if binaryInfo.Mode()&0o111 == 0 {
-		return "", nil, NewRPCManagerError("init", name, fmt.Sprintf("plugin binary is not executable: %s (run: chmod +x %s)", binaryPath, binaryPath))
+		resolveErr = NewRPCManagerError("init", name, fmt.Sprintf("plugin binary is not executable: %s (run: chmod +x %s)", resolvedPath, resolvedPath))
+		info = nil
+		return binaryPath, info, resolveErr
 	}
 
-	return binaryPath, info, nil
+	binaryPath = resolvedPath
+	return binaryPath, info, resolveErr
 }
 
 // checkVersionCompatibility validates manifest presence and AWF version constraints.
@@ -500,10 +548,14 @@ func (m *RPCPluginManager) checkVersionCompatibility(name string, info *pluginmo
 }
 
 // startPluginProcess creates a go-plugin client, establishes gRPC connection,
-// verifies the plugin via GetInfo, and calls Init RPC.
-// Returns the connection and processCancel (caller must store or invoke on error).
+// verifies the plugin via GetInfo, and returns the live connection. Init is sent
+// only after the caller has registered the reverse-RPC broker services.
 // checksumBytes, when non-nil, enables go-plugin SecureConfig verification (redundant layer after Init checksum check).
-func (m *RPCPluginManager) startPluginProcess(ctx context.Context, name, binaryPath string, config map[string]any, checksumBytes []byte) (*pluginConnection, context.CancelFunc, error) {
+func (m *RPCPluginManager) startPluginProcess(
+	ctx context.Context,
+	name, binaryPath string,
+	checksumBytes []byte,
+) (*pluginConnection, error) {
 	processCtx, processCancel := context.WithCancel(context.Background())
 
 	zapLog := m.zapLogger
@@ -533,39 +585,40 @@ func (m *RPCPluginManager) startPluginProcess(ctx context.Context, name, binaryP
 	conn, err := m.connectWithTimeoutAndCancel(ctx, client, processCancel)
 	if err != nil {
 		processCancel()
-		return nil, nil, WrapRPCManagerError("init", name, fmt.Errorf("failed to establish gRPC connection: %w", err))
+		return nil, WrapRPCManagerError("init", name, fmt.Errorf("failed to establish gRPC connection: %w", err))
 	}
 
 	if conn == nil {
 		processCancel()
 		client.Kill()
-		return nil, nil, NewRPCManagerError("init", name, "connection is nil after connectWithTimeout")
+		return nil, NewRPCManagerError("init", name, "connection is nil after connectWithTimeout")
 	}
 
 	infoResp, err := conn.plugin.GetInfo(ctx, &pluginv1.GetInfoRequest{})
 	if err != nil {
 		processCancel()
 		client.Kill()
-		return nil, nil, WrapRPCManagerError("init", name, fmt.Errorf("GetInfo RPC failed: %w", err))
+		return nil, WrapRPCManagerError("init", name, fmt.Errorf("GetInfo RPC failed: %w", err))
 	}
 
 	if infoResp == nil {
 		processCancel()
 		client.Kill()
-		return nil, nil, NewRPCManagerError("init", name, "GetInfo RPC returned nil response")
-	}
-
-	if err := m.sendInitRPC(ctx, name, conn, client, processCancel, config); err != nil {
-		return nil, nil, err
+		return nil, NewRPCManagerError("init", name, "GetInfo RPC returned nil response")
 	}
 
 	conn.processCancel = processCancel
 
-	return conn, processCancel, nil
+	return conn, nil
 }
 
 // sendInitRPC encodes config and calls the Init RPC. Cleans up on failure.
-func (m *RPCPluginManager) sendInitRPC(ctx context.Context, name string, conn *pluginConnection, client *goplugin.Client, processCancel context.CancelFunc, config map[string]any) error {
+func (m *RPCPluginManager) sendInitRPC(
+	ctx context.Context,
+	name string,
+	conn *pluginConnection,
+	config map[string]any,
+) error {
 	initRequest := &pluginv1.InitRequest{
 		Config: make(map[string][]byte),
 	}
@@ -573,8 +626,8 @@ func (m *RPCPluginManager) sendInitRPC(ctx context.Context, name string, conn *p
 	for key, val := range config {
 		encoded, encErr := json.Marshal(val)
 		if encErr != nil {
-			processCancel()
-			client.Kill()
+			conn.processCancel()
+			conn.client.Kill()
 			return WrapRPCManagerError("init", name, fmt.Errorf("failed to encode config: %w", encErr))
 		}
 		initRequest.Config[key] = encoded
@@ -582,8 +635,8 @@ func (m *RPCPluginManager) sendInitRPC(ctx context.Context, name string, conn *p
 
 	_, err := conn.plugin.Init(ctx, initRequest)
 	if err != nil {
-		processCancel()
-		client.Kill()
+		conn.processCancel()
+		conn.client.Kill()
 		return WrapRPCManagerError("init", name, fmt.Errorf("Init RPC failed: %w", err))
 	}
 
@@ -830,6 +883,7 @@ func (m *RPCPluginManager) Execute(ctx context.Context, name string, inputs map[
 	}
 
 	pluginID, opName := splitOperationName(name)
+	delegationScopeID, delegated := pluginmodel.DelegationScopeFromContext(ctx)
 
 	encInputs := make(map[string][]byte, len(inputs))
 	for key, val := range inputs {
@@ -839,6 +893,15 @@ func (m *RPCPluginManager) Execute(ctx context.Context, name string, inputs map[
 		}
 		encInputs[key] = data
 	}
+	operationName := name
+	if pluginID != "" {
+		operationName = opName
+	}
+	req := &pluginv1.ExecuteRequest{
+		Operation:         operationName,
+		Inputs:            encInputs,
+		DelegationScopeId: string(delegationScopeID),
+	}
 
 	// If prefixed, route directly to the target plugin.
 	if pluginID != "" {
@@ -846,16 +909,22 @@ func (m *RPCPluginManager) Execute(ctx context.Context, name string, inputs map[
 		if !found || conn.operation == nil {
 			return nil, NewRPCManagerError("execute", name, "plugin not connected")
 		}
-		req := &pluginv1.ExecuteRequest{Operation: opName, Inputs: encInputs}
 		resp, err := conn.operation.Execute(ctx, req)
 		if err != nil {
+			if delegated {
+				return nil, domainerrors.NewExecutionError(
+					domainerrors.ErrorCodeExecutionPluginDelegationTargetUnavailable,
+					delegationTargetUnavailableMessage,
+					nil,
+					err,
+				)
+			}
 			return nil, WrapRPCManagerError("execute", name, err)
 		}
 		return convertExecuteResponse(pluginID, resp), nil
 	}
 
 	// Unprefixed: search all plugins (fallback).
-	req := &pluginv1.ExecuteRequest{Operation: name, Inputs: encInputs}
 	var lastErr error
 	for pid, conn := range conns {
 		if conn.operation == nil {
@@ -880,6 +949,49 @@ func (m *RPCPluginManager) Execute(ctx context.Context, name string, inputs map[
 		return nil, lastErr
 	}
 	return nil, NewRPCManagerError("execute", name, "operation not found")
+}
+
+func (m *RPCPluginManager) HasOperation(
+	ctx context.Context,
+	op pluginmodel.QualifiedOperation,
+) (bool, error) {
+	m.mu.RLock()
+	conn, found := m.connections[op.Plugin]
+	var client pluginv1.OperationServiceClient
+	if found && conn != nil {
+		client = conn.operation
+	}
+	m.mu.RUnlock()
+
+	if !found || conn == nil {
+		return false, NewRPCManagerError("lookup", op.String(), "plugin not connected")
+	}
+	if client == nil {
+		return false, NewRPCManagerError("lookup", op.String(), "operation client is unavailable")
+	}
+
+	response, err := client.ListOperations(ctx, &pluginv1.ListOperationsRequest{})
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return false, fmt.Errorf("list delegated operation: %w: %w", ctxErr, err)
+		}
+		return false, WrapRPCManagerError("lookup", op.String(), err)
+	}
+	if response == nil {
+		return false, NewRPCManagerError("lookup", op.String(), "operation list response is nil")
+	}
+
+	foundOperation := false
+	for _, operation := range response.Operations {
+		if operation == nil || strings.TrimSpace(operation.Name) == "" {
+			return false, NewRPCManagerError("lookup", op.String(), "operation list contains a malformed entry")
+		}
+		if operation.Name == op.Operation {
+			foundOperation = true
+		}
+	}
+
+	return foundOperation, nil
 }
 
 // validatorClients returns validator adapters for all connected plugins that declare the validators capability.
@@ -936,8 +1048,8 @@ func (m *RPCPluginManager) stepTypeClient(logger ports.Logger) []*grpcStepTypeAd
 		}
 
 		// Init already queried these names under its bounded discovery context.
-		// Copy the result into the execution adapter; a fresh empty cache makes
-		// every plugin type unreachable despite successful discovery.
+		// Copy the result into the execution adapter; a fresh empty cache would
+		// hide every plugin type despite successful discovery.
 		adapter := newGRPCStepTypeAdapter(conn.stepType, pluginName, 0, logger)
 		for _, name := range info.StepTypes {
 			adapter.cache[name] = true
@@ -1001,20 +1113,42 @@ func (m *RPCPluginManager) manifestLookup() manifestLookupFn {
 	}
 }
 
-// startBrokerHostService serves HostEventService on the plugin's broker.
-// No-op when conn.broker is nil or m.eventBus is nil.
-func (m *RPCPluginManager) startBrokerHostService(conn *pluginConnection) {
-	if conn.broker == nil || m.eventBus == nil {
+// startBrokerHostService serves the configured event and operation callbacks on
+// the plugin's existing broker. Each callback remains independently optional.
+func (m *RPCPluginManager) startBrokerHostService(caller string, conn *pluginConnection) {
+	if conn == nil || conn.broker == nil {
 		return
 	}
+
+	m.mu.RLock()
+	eventBus := m.eventBus
+	delegator := m.operationDelegator
 	zapLog := m.zapLogger
+	m.mu.RUnlock()
+	if eventBus == nil && delegator == nil {
+		return
+	}
 	if zapLog == nil {
 		zapLog = zap.NewNop()
 	}
-	svc := newHostEventService(m.eventBus, m.manifestLookup(), zapToPortsLogger{zapLog})
+	logger := zapToPortsLogger{zapLog}
+	var eventService *hostEventService
+	if eventBus != nil {
+		eventService = newHostEventService(eventBus, m.manifestLookup(), logger)
+	}
+	var operationService *hostOperationService
+	if delegator != nil {
+		operationService = newHostOperationService(caller, delegator, logger)
+	}
+
 	go conn.broker.AcceptAndServe(sdk.HostEventServiceID, func(opts []grpc.ServerOption) *grpc.Server {
 		s := grpc.NewServer(opts...)
-		pluginv1.RegisterHostEventServiceServer(s, svc)
+		if eventService != nil {
+			pluginv1.RegisterHostEventServiceServer(s, eventService)
+		}
+		if operationService != nil {
+			pluginv1.RegisterHostOperationServiceServer(s, operationService)
+		}
 		return s
 	})
 }
@@ -1057,13 +1191,14 @@ func (m *RPCPluginManager) SetZapLogger(zapLogger *zap.Logger) {
 // Returns (nil, nil) when no state store is configured or no checksum is stored for the plugin.
 // Returns (checksumBytes, nil) on a hash match; returns (nil, error) on mismatch.
 func (m *RPCPluginManager) verifyChecksum(pluginName, binaryPath string) ([]byte, error) {
+	var checksum []byte
 	if m.stateStore == nil {
-		return nil, nil
+		return checksum, nil
 	}
 
 	hexHash, _, exists := m.stateStore.GetChecksum(pluginName)
 	if !exists {
-		return nil, nil
+		return checksum, nil
 	}
 
 	realPath, err := filepath.EvalSymlinks(binaryPath)
@@ -1135,6 +1270,7 @@ func splitOperationName(name string) (pluginName, opName string) {
 
 // compile-time checks that RPCPluginManager implements PluginManager and OperationProvider
 var (
-	_ ports.PluginManager     = (*RPCPluginManager)(nil)
-	_ ports.OperationProvider = (*RPCPluginManager)(nil)
+	_ ports.PluginManager         = (*RPCPluginManager)(nil)
+	_ ports.OperationProvider     = (*RPCPluginManager)(nil)
+	_ ports.PluginOperationLookup = (*RPCPluginManager)(nil)
 )

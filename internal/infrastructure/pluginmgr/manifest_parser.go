@@ -1,6 +1,7 @@
 package pluginmgr
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -49,10 +50,80 @@ func WrapManifestParseError(file string, cause error) *ManifestParseError {
 	}
 }
 
+type redactedManifestCause struct {
+	cause error
+}
+
+func (e *redactedManifestCause) Error() string {
+	return "invalid plugin manifest"
+}
+
+func (e *redactedManifestCause) Unwrap() error {
+	return e.cause
+}
+
+type manifestMappingError struct {
+	field   string
+	message string
+	cause   error
+}
+
+func (e *manifestMappingError) Error() string {
+	return e.message
+}
+
+func (e *manifestMappingError) Unwrap() error {
+	return e.cause
+}
+
+type delegationYAMLDecodeError struct {
+	field string
+	cause error
+}
+
+func (e *delegationYAMLDecodeError) Error() string {
+	return "invalid delegation field"
+}
+
+func (e *delegationYAMLDecodeError) Unwrap() error {
+	return e.cause
+}
+
+func newRedactedManifestParseError(source, field, message string, cause error) *ManifestParseError {
+	return &ManifestParseError{
+		File:    source,
+		Field:   field,
+		Message: message,
+		Cause:   &redactedManifestCause{cause: cause},
+	}
+}
+
 // yamlEvents is the YAML representation of the events section in a plugin manifest.
 type yamlEvents struct {
 	Subscribe []string `yaml:"subscribe"`
 	Emit      []string `yaml:"emit"`
+}
+
+type yamlDelegation struct {
+	Allow []string `yaml:"allow"`
+}
+
+func (d *yamlDelegation) UnmarshalYAML(node *yaml.Node) error {
+	type plainDelegation yamlDelegation
+
+	var decoded plainDelegation
+	if err := node.Decode(&decoded); err != nil {
+		field := "delegation.allow"
+		if node.Kind != yaml.MappingNode {
+			field = "delegation"
+		}
+
+		return &delegationYAMLDecodeError{field: field, cause: err}
+	}
+
+	*d = yamlDelegation(decoded)
+
+	return nil
 }
 
 // yamlManifest is the YAML representation of a plugin manifest.
@@ -67,6 +138,7 @@ type yamlManifest struct {
 	Capabilities []string                   `yaml:"capabilities"`
 	Config       map[string]yamlConfigField `yaml:"config"`
 	Events       yamlEvents                 `yaml:"events"`
+	Delegation   *yamlDelegation            `yaml:"delegation"`
 }
 
 // yamlConfigField is the YAML representation of a plugin configuration field.
@@ -94,12 +166,7 @@ func (p *ManifestParser) ParseFile(path string) (*pluginmodel.Manifest, error) {
 	}
 	defer file.Close()
 
-	manifest, err := p.parse(file, path)
-	if err != nil {
-		return nil, err
-	}
-
-	return manifest, nil
+	return p.parse(file, path)
 }
 
 // Parse reads and parses a plugin manifest from an io.Reader.
@@ -109,9 +176,9 @@ func (p *ManifestParser) Parse(r io.Reader) (*pluginmodel.Manifest, error) {
 
 // parse is the internal implementation that parses from a reader with a source identifier.
 func (p *ManifestParser) parse(r io.Reader, source string) (*pluginmodel.Manifest, error) {
-	data, err := io.ReadAll(r)
-	if err != nil {
-		return nil, WrapManifestParseError(source, err)
+	data, readErr := io.ReadAll(r)
+	if readErr != nil {
+		return nil, WrapManifestParseError(source, readErr)
 	}
 
 	if len(data) == 0 {
@@ -119,16 +186,41 @@ func (p *ManifestParser) parse(r io.Reader, source string) (*pluginmodel.Manifes
 	}
 
 	var yamlM yamlManifest
-	if err := yaml.Unmarshal(data, &yamlM); err != nil {
-		return nil, WrapManifestParseError(source, err)
+	if decodeErr := yaml.Unmarshal(data, &yamlM); decodeErr != nil {
+		var delegationErr *delegationYAMLDecodeError
+		if errors.As(decodeErr, &delegationErr) {
+			return nil, newRedactedManifestParseError(
+				source,
+				delegationErr.field,
+				"invalid delegation field type",
+				delegationErr.cause,
+			)
+		}
+
+		return nil, WrapManifestParseError(source, decodeErr)
 	}
 
 	// Validate required fields
-	if err := validateYAMLManifest(&yamlM, source); err != nil {
-		return nil, err
+	if validationErr := validateYAMLManifest(&yamlM, source); validationErr != nil {
+		return nil, validationErr
 	}
 
-	return mapToDomain(&yamlM), nil
+	manifest, conversionErr := mapToDomain(&yamlM)
+	if conversionErr == nil {
+		return manifest, nil
+	}
+
+	var mappingErr *manifestMappingError
+	if errors.As(conversionErr, &mappingErr) {
+		return nil, newRedactedManifestParseError(
+			source,
+			mappingErr.field,
+			mappingErr.message,
+			mappingErr.cause,
+		)
+	}
+
+	return nil, WrapManifestParseError(source, conversionErr)
 }
 
 // validateYAMLManifest checks that all required fields are present.
@@ -146,7 +238,7 @@ func validateYAMLManifest(m *yamlManifest, source string) error {
 }
 
 // mapToDomain converts a yamlManifest to a domain Manifest.
-func mapToDomain(m *yamlManifest) *pluginmodel.Manifest {
+func mapToDomain(m *yamlManifest) (*pluginmodel.Manifest, error) {
 	manifest := &pluginmodel.Manifest{
 		Name:         m.Name,
 		Version:      m.Version,
@@ -175,6 +267,39 @@ func mapToDomain(m *yamlManifest) *pluginmodel.Manifest {
 		Subscribe: m.Events.Subscribe,
 		Emit:      m.Events.Emit,
 	}
+	if m.Delegation != nil {
+		manifest.Delegation.Allow = make([]pluginmodel.QualifiedOperation, 0, len(m.Delegation.Allow))
+		for i, rawRule := range m.Delegation.Allow {
+			rule, err := pluginmodel.ParseQualifiedOperation(rawRule)
+			if err != nil {
+				return nil, &manifestMappingError{
+					field:   fmt.Sprintf("delegation.allow[%d]", i),
+					message: "invalid delegation allow rule",
+					cause:   err,
+				}
+			}
 
-	return manifest
+			manifest.Delegation.Allow = append(manifest.Delegation.Allow, rule)
+		}
+	}
+
+	if m.Delegation != nil || manifest.HasCapability(pluginmodel.CapabilityDelegation) {
+		if err := manifest.Validate(); err != nil {
+			field := "manifest"
+			message := "invalid plugin manifest"
+			if len(manifest.Delegation.Allow) > 0 &&
+				!manifest.HasCapability(pluginmodel.CapabilityDelegation) {
+				field = "delegation.allow"
+				message = "delegation capability required"
+			}
+
+			return nil, &manifestMappingError{
+				field:   field,
+				message: message,
+				cause:   err,
+			}
+		}
+	}
+
+	return manifest, nil
 }

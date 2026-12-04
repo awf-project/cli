@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"sync"
 
 	goplugin "github.com/hashicorp/go-plugin"
 	"google.golang.org/grpc"
@@ -15,7 +16,9 @@ import (
 // pluginServiceServer implements pluginv1.PluginServiceServer by delegating to the SDK Plugin.
 type pluginServiceServer struct {
 	pluginv1.UnimplementedPluginServiceServer
-	impl Plugin
+	impl               Plugin
+	initializeHostOnce sync.Once
+	initializeHost     func()
 }
 
 // GetInfo returns information about the plugin.
@@ -40,6 +43,9 @@ func (s *pluginServiceServer) Init(ctx context.Context, req *pluginv1.InitReques
 		}
 		config[k] = val
 	}
+	if s.initializeHost != nil {
+		s.initializeHostOnce.Do(s.initializeHost)
+	}
 
 	if err := s.impl.Init(ctx, config); err != nil {
 		return nil, fmt.Errorf("plugin init failed: %w", err)
@@ -62,6 +68,20 @@ func (s *pluginServiceServer) Shutdown(ctx context.Context, req *pluginv1.Shutdo
 type operationServiceServer struct {
 	pluginv1.UnimplementedOperationServiceServer
 	impl Plugin
+}
+
+type delegationScopeContextKey struct{}
+
+func withDelegationScope(ctx context.Context, scope string) context.Context {
+	return context.WithValue(ctx, delegationScopeContextKey{}, scope)
+}
+
+func delegationScopeFromContext(ctx context.Context) (string, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	scope, ok := ctx.Value(delegationScopeContextKey{}).(string)
+	return scope, ok
 }
 
 // ListOperations returns the list of operations supported by the plugin.
@@ -191,8 +211,8 @@ func (s *operationServiceServer) Execute(ctx context.Context, req *pluginv1.Exec
 		inputs[key] = val
 	}
 
-	// Call the operation handler
-	result, opErr := provider.HandleOperation(ctx, req.Operation, inputs)
+	operationCtx := withDelegationScope(ctx, req.GetDelegationScopeId())
+	result, opErr := provider.HandleOperation(operationCtx, req.Operation, inputs)
 	if opErr != nil {
 		return &pluginv1.ExecuteResponse{
 			Success: false,
@@ -238,15 +258,22 @@ func (b *GRPCPluginBridge) GRPCServer(broker *goplugin.GRPCBroker, s *grpc.Serve
 		return fmt.Errorf("gRPC bridge not properly initialized")
 	}
 
-	pluginv1.RegisterPluginServiceServer(s, &pluginServiceServer{impl: b.impl})
+	pluginServer := &pluginServiceServer{impl: b.impl}
+	if brokerAware, ok := b.impl.(BrokerAwarePlugin); ok {
+		if broker == nil {
+			brokerAware.SetHostClient(nil)
+		} else {
+			pluginServer.initializeHost = func() {
+				brokerAware.SetHostClient(NewHostClient(broker, b.impl.Name()))
+			}
+		}
+	}
+
+	pluginv1.RegisterPluginServiceServer(s, pluginServer)
 	pluginv1.RegisterOperationServiceServer(s, &operationServiceServer{impl: b.impl})
 	pluginv1.RegisterValidatorServiceServer(s, &validatorServiceServer{impl: b.impl})
 	pluginv1.RegisterStepTypeServiceServer(s, &stepTypeServiceServer{impl: b.impl})
 	pluginv1.RegisterEventServiceServer(s, &eventServiceServer{impl: b.impl})
-
-	if ba, ok := b.impl.(BrokerAwarePlugin); ok {
-		ba.SetHostClient(NewHostClient(broker, b.impl.Name()))
-	}
 
 	return nil
 }

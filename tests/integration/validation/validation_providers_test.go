@@ -45,6 +45,12 @@ func newMockCodexProvider(output string) *agents.CodexProvider {
 	return agents.NewCodexProviderWithOptions(agents.WithCodexExecutor(mockExec))
 }
 
+func newMockGeminiProvider() *agents.GeminiProvider {
+	mockExec := mocks.NewMockCLIExecutor()
+	mockExec.SetOutput([]byte(`{"type":"message","role":"assistant","content":"Gemini fixture response"}`), nil)
+	return agents.NewGeminiProviderWithOptions(agents.WithGeminiExecutor(mockExec))
+}
+
 func assertConversationAdvanced(t *testing.T, before, after *workflow.ConversationState, prompt string) {
 	t.Helper()
 
@@ -175,10 +181,7 @@ func TestCodexProvider_ExecuteConversation_WithTypeCheckedOptions(t *testing.T) 
 }
 
 func TestGeminiProvider_ExecuteConversation_WithTypeCheckedOptions(t *testing.T) {
-	provider := agents.NewGeminiProvider()
-	if err := provider.Validate(); err != nil {
-		t.Skip("Gemini CLI not installed, skipping")
-	}
+	provider := newMockGeminiProvider()
 
 	tests := []struct {
 		name    string
@@ -214,16 +217,12 @@ func TestGeminiProvider_ExecuteConversation_WithTypeCheckedOptions(t *testing.T)
 		t.Run(tt.name, func(t *testing.T) {
 			result, err := provider.ExecuteConversation(ctx, state, tt.prompt, tt.options, io.Discard, io.Discard)
 
-			// Gemini CLI may fail at runtime (e.g., deprecated model names, non-JSON output).
-			// The test verifies that the provider handles options correctly without panicking.
-			if err != nil {
-				assert.NotEmpty(t, err.Error(), "Error should have message")
-			} else {
-				require.NotNil(t, result)
-				require.NotNil(t, result.State)
-				assert.Equal(t, "gemini", result.Provider)
-				assert.NotEmpty(t, result.Output)
-			}
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.NotNil(t, result.State)
+			assert.Equal(t, "gemini", result.Provider)
+			assert.NotEmpty(t, result.Output)
+			assertConversationAdvanced(t, state, result.State, tt.prompt)
 		})
 	}
 }
@@ -280,7 +279,7 @@ func TestSharedHelpers_TokenEstimation(t *testing.T) {
 		},
 		{
 			name:     "gemini_provider",
-			provider: agents.NewGeminiProvider(),
+			provider: newMockGeminiProvider(),
 		},
 	}
 
@@ -291,10 +290,6 @@ func TestSharedHelpers_TokenEstimation(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if err := tt.provider.Validate(); err != nil {
-				t.Skipf("%s CLI not installed, skipping", tt.provider.Name())
-			}
-
 			result, err := tt.provider.Execute(ctx, longPrompt, nil, io.Discard, io.Discard)
 
 			require.NoError(t, err)

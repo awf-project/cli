@@ -48,3 +48,19 @@
 {"ts":1794753030,"op":"assert","clause":"trigger(route_validate_through_plugin_aware_facade, 'internal/interfaces/cli/*.go', file)"}
 {"ts":1794753030,"op":"assert","clause":"rule(test_validate_dry_run_plugin_discovery_parity, test, 'Always test validate and dry-run plugin discovery parity with an isolated external MCP proxy plugin and a known external operation fixture.', high, implement)"}
 {"ts":1794753030,"op":"assert","clause":"trigger(test_validate_dry_run_plugin_discovery_parity, 'tests/integration/cli/*.go', file)"}
+{"ts":1796333894,"op":"assert","clause":"rule('enforce_delegation_capability_and_exact_membership',pitfall,'Always make delegation opt-in and deny by default; require the capability and exact qualified-operation membership before execution while accepting legacy manifests without delegation fields.',high,'implement')"}
+{"ts":1796333895,"op":"assert","clause":"trigger('enforce_delegation_capability_and_exact_membership','',project)"}
+{"ts":1796333896,"op":"assert","clause":"rule('preserve_immutable_delegation_chains',architecture,'Always copy delegation-chain backing storage when extending a chain so parent and sibling scopes remain immutable under concurrent use.',high,'implement')"}
+{"ts":1796333896,"op":"assert","clause":"trigger('preserve_immutable_delegation_chains','',project)"}
+{"ts":1796333897,"op":"assert","clause":"rule('distinguish_operation_absence_from_lookup_failure',pitfall,'Always treat a false operation lookup as authoritative only after a valid advertised-operation list; propagate target availability, cancellation, and malformed-response errors.',high,'implement')"}
+{"ts":1796333898,"op":"assert","clause":"trigger('distinguish_operation_absence_from_lookup_failure','',project)"}
+{"ts":1796333898,"op":"assert","clause":"rule('keep_delegation_policy_in_application_layer',architecture,'Always keep plugin delegation authorization, scope lifecycle, cycle detection, and cleanup in the application delegator; infrastructure adapters should only translate transport and process state.',high,'implement')"}
+{"ts":1796333899,"op":"assert","clause":"trigger('keep_delegation_policy_in_application_layer','',project)"}
+{"ts":1796333900,"op":"assert","clause":"rule('validate_and_forward_delegation_scope',pitfall,'Always validate the opaque host scope before issuing a delegation RPC and forward it unchanged through SDK, protocol, and host adapters.',high,'implement')"}
+{"ts":1796333900,"op":"assert","clause":"trigger('validate_and_forward_delegation_scope','',project)"}
+{"ts":1796333901,"op":"assert","clause":"rule('redact_delegation_boundary_errors',pitfall,'Always expose only stable, redacted delegation errors across plugin boundaries while retaining wrapped causes internally for errors.Is and errors.As.',high,'implement')"}
+{"ts":1796333902,"op":"assert","clause":"trigger('redact_delegation_boundary_errors','',project)"}
+{"ts":1796333902,"op":"assert","clause":"rule('reuse_existing_plugin_manager_lifecycle',architecture,'Always wrap the existing live RPC manager with one application delegator and reuse its lifecycle; do not create a second plugin-manager lifecycle.',high,'implement')"}
+{"ts":1796333903,"op":"assert","clause":"trigger('reuse_existing_plugin_manager_lifecycle','',project)"}
+{"ts":1796333903,"op":"assert","clause":"rule('test_delegation_through_real_cli_processes',test,'Always test plugin delegation through the public CLI with real caller, target, and observer processes, covering cycle rejection, cancellation cleanup, confidentiality, and legacy compatibility.',high,'implement')"}
+{"ts":1796333904,"op":"assert","clause":"trigger('test_delegation_through_real_cli_processes','',project)"}

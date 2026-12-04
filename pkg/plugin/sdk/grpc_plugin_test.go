@@ -3,24 +3,40 @@ package sdk
 import (
 	"context"
 	"errors"
+	"net"
+	"sync"
 	"testing"
+	"time"
 
 	pluginv1 "github.com/awf-project/cli/proto/plugin/v1"
+	goplugin "github.com/hashicorp/go-plugin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/test/bufconn"
 )
 
 // brokerAwareTestPlugin implements both Plugin and BrokerAwarePlugin.
 type brokerAwareTestPlugin struct {
 	BasePlugin
 	setHostClientCalled bool
+	setHostClientCalls  int
 	receivedClient      *HostClient
+	clientAtInit        *HostClient
+	initCalled          bool
 }
 
 func (p *brokerAwareTestPlugin) SetHostClient(client *HostClient) {
 	p.setHostClientCalled = true
+	p.setHostClientCalls++
 	p.receivedClient = client
+}
+
+func (p *brokerAwareTestPlugin) Init(_ context.Context, _ map[string]any) error {
+	p.initCalled = true
+	p.clientAtInit = p.receivedClient
+	return nil
 }
 
 // errorPlugin is a test plugin that returns errors on Init/Shutdown.
@@ -363,6 +379,262 @@ func TestGRPCServer_SkipsSetHostClientWhenNotBrokerAwarePlugin(t *testing.T) {
 	err := bridge.GRPCServer(nil, server)
 
 	require.NoError(t, err)
+}
+
+type brokerCapturePlugin struct {
+	goplugin.NetRPCUnsupportedPlugin
+	serverBroker *goplugin.GRPCBroker
+	clientBroker *goplugin.GRPCBroker
+}
+
+func (p *brokerCapturePlugin) GRPCServer(broker *goplugin.GRPCBroker, _ *grpc.Server) error {
+	p.serverBroker = broker
+	return nil
+}
+
+func (p *brokerCapturePlugin) GRPCClient(
+	_ context.Context,
+	broker *goplugin.GRPCBroker,
+	_ *grpc.ClientConn,
+) (any, error) {
+	p.clientBroker = broker
+	return struct{}{}, nil
+}
+
+type delegationHostService struct {
+	pluginv1.UnimplementedHostEventServiceServer
+	pluginv1.UnimplementedHostOperationServiceServer
+
+	mu              sync.Mutex
+	emitRequest     *pluginv1.EmitRequest
+	delegateRequest *pluginv1.DelegateOperationRequest
+}
+
+func (s *delegationHostService) Emit(
+	_ context.Context,
+	request *pluginv1.EmitRequest,
+) (*pluginv1.EmitResponse, error) {
+	s.mu.Lock()
+	s.emitRequest = request
+	s.mu.Unlock()
+	return &pluginv1.EmitResponse{Success: true}, nil
+}
+
+func (s *delegationHostService) DelegateOperation(
+	_ context.Context,
+	request *pluginv1.DelegateOperationRequest,
+) (*pluginv1.DelegateOperationResponse, error) {
+	s.mu.Lock()
+	s.delegateRequest = request
+	s.mu.Unlock()
+	return &pluginv1.DelegateOperationResponse{
+		Result: &pluginv1.ExecuteResponse{Success: true, Output: "delegated"},
+	}, nil
+}
+
+func (s *delegationHostService) requests() (*pluginv1.EmitRequest, *pluginv1.DelegateOperationRequest) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.emitRequest, s.delegateRequest
+}
+
+func TestGRPCServerInjectsBackwardCompatibleHostClient(t *testing.T) {
+	t.Run("connected client is injected immediately before init", func(t *testing.T) {
+		capture := &brokerCapturePlugin{}
+		brokerClient, _ := goplugin.TestPluginGRPCConn(
+			t,
+			false,
+			map[string]goplugin.Plugin{"capture": capture},
+		)
+		defer func() { require.NoError(t, brokerClient.Close()) }()
+		_, err := brokerClient.Dispense("capture")
+		require.NoError(t, err)
+		require.NotNil(t, capture.serverBroker)
+		require.NotNil(t, capture.clientBroker)
+
+		plugin := &brokerAwareTestPlugin{
+			BasePlugin: BasePlugin{PluginName: "aware", PluginVersion: "1.0.0"},
+		}
+		bridge := &GRPCPluginBridge{impl: plugin}
+		server := grpc.NewServer()
+		defer server.Stop()
+
+		require.NoError(t, bridge.GRPCServer(capture.serverBroker, server))
+		require.Zero(t, plugin.setHostClientCalls)
+		assert.False(t, plugin.initCalled)
+
+		hostService := &delegationHostService{}
+		hostServiceStarted := make(chan struct{})
+		go capture.clientBroker.AcceptAndServe(HostEventServiceID, func(options []grpc.ServerOption) *grpc.Server {
+			hostServer := grpc.NewServer(options...)
+			pluginv1.RegisterHostEventServiceServer(hostServer, hostService)
+			pluginv1.RegisterHostOperationServiceServer(hostServer, hostService)
+			close(hostServiceStarted)
+			return hostServer
+		})
+		select {
+		case <-hostServiceStarted:
+		case <-time.After(time.Second):
+			t.Fatal("host service did not start after registration returned")
+		}
+
+		listener := bufconn.Listen(1024 * 1024)
+		defer listener.Close()
+		go func() { _ = server.Serve(listener) }()
+		conn, err := grpc.NewClient(
+			"passthrough:///plugin",
+			grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) {
+				return listener.Dial()
+			}),
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+		)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, conn.Close()) }()
+
+		_, err = pluginv1.NewPluginServiceClient(conn).Init(
+			context.Background(),
+			&pluginv1.InitRequest{},
+		)
+		require.NoError(t, err)
+		assert.Equal(t, 1, plugin.setHostClientCalls)
+		assert.True(t, plugin.initCalled)
+		require.NotNil(t, plugin.clientAtInit)
+		assert.Same(t, plugin.receivedClient, plugin.clientAtInit)
+
+		require.NoError(t, plugin.receivedClient.Emit(
+			context.Background(),
+			"plugin.ready",
+			[]byte("ready"),
+			nil,
+		))
+		result, err := plugin.receivedClient.DelegateOperation(
+			delegationTestContext("scope-from-host"),
+			"target.operation",
+			map[string]any{"nested": map[string]any{"ready": true}},
+		)
+		require.NoError(t, err)
+		assert.Equal(t, &OperationResult{Success: true, Output: "delegated"}, result)
+
+		emitRequest, delegateRequest := hostService.requests()
+		require.NotNil(t, emitRequest)
+		assert.Equal(t, "aware", emitRequest.GetSourcePlugin())
+		require.NotNil(t, delegateRequest)
+		assert.Equal(t, "target.operation", delegateRequest.GetQualifiedOperation())
+		assert.Equal(t, "scope-from-host", delegateRequest.GetDelegationScopeId())
+	})
+
+	t.Run("broker-aware plugin preserves nil-broker injection", func(t *testing.T) {
+		plugin := &brokerAwareTestPlugin{
+			BasePlugin: BasePlugin{PluginName: "aware", PluginVersion: "1.0.0"},
+		}
+		bridge := &GRPCPluginBridge{impl: plugin}
+		var _ BrokerAwarePlugin = plugin
+		server := grpc.NewServer()
+		defer server.Stop()
+
+		require.NoError(t, bridge.GRPCServer(nil, server))
+		assert.True(t, plugin.setHostClientCalled)
+		assert.Equal(t, 1, plugin.setHostClientCalls)
+		assert.Nil(t, plugin.receivedClient)
+		assert.Contains(t, server.GetServiceInfo(), pluginv1.PluginService_ServiceDesc.ServiceName)
+
+		response, err := (&pluginServiceServer{impl: plugin}).Init(
+			context.Background(),
+			&pluginv1.InitRequest{},
+		)
+
+		require.NoError(t, err)
+		assert.NotNil(t, response)
+		assert.True(t, plugin.initCalled)
+		assert.Nil(t, plugin.clientAtInit)
+		assert.Equal(t, 1, plugin.setHostClientCalls)
+	})
+
+	t.Run("legacy plugin still registers and initializes", func(t *testing.T) {
+		plugin := &testPlugin{BasePlugin{PluginName: "legacy", PluginVersion: "1.0.0"}}
+		var _ Plugin = plugin
+		bridge := &GRPCPluginBridge{impl: plugin}
+		server := grpc.NewServer()
+		defer server.Stop()
+
+		require.NoError(t, bridge.GRPCServer(nil, server))
+		response, err := (&pluginServiceServer{impl: plugin}).Init(
+			context.Background(),
+			&pluginv1.InitRequest{},
+		)
+
+		require.NoError(t, err)
+		assert.NotNil(t, response)
+	})
+}
+
+type scopeObservingPlugin struct {
+	BasePlugin
+	scope   string
+	present bool
+}
+
+func (p *scopeObservingPlugin) Operations() []string { return []string{"observe"} }
+
+func (p *scopeObservingPlugin) HandleOperation(
+	ctx context.Context,
+	_ string,
+	_ map[string]any,
+) (*OperationResult, error) {
+	p.scope, p.present = delegationScopeFromContext(ctx)
+	return NewSuccessResult("observed", nil), nil
+}
+
+func TestOperationServiceServerPropagatesDelegationScope(t *testing.T) {
+	tests := []struct {
+		name  string
+		scope string
+	}{
+		{name: "opaque scope", scope: "scope-from-host"},
+		{name: "empty scope", scope: ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			plugin := &scopeObservingPlugin{
+				BasePlugin: BasePlugin{PluginName: "observer", PluginVersion: "1.0.0"},
+			}
+			bridge := &GRPCPluginBridge{impl: plugin}
+			server := grpc.NewServer()
+			defer server.Stop()
+			require.NoError(t, bridge.GRPCServer(nil, server))
+
+			listener := bufconn.Listen(1024 * 1024)
+			defer listener.Close()
+			go func() { _ = server.Serve(listener) }()
+			conn, err := grpc.NewClient(
+				"passthrough:///operation",
+				grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) {
+					return listener.Dial()
+				}),
+				grpc.WithTransportCredentials(insecure.NewCredentials()),
+			)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, conn.Close()) }()
+
+			parent := context.Background()
+			_, presentBefore := delegationScopeFromContext(parent)
+			assert.False(t, presentBefore)
+
+			response, err := pluginv1.NewOperationServiceClient(conn).Execute(parent, &pluginv1.ExecuteRequest{
+				Operation:         "observe",
+				DelegationScopeId: tt.scope,
+			})
+
+			require.NoError(t, err)
+			require.NotNil(t, response)
+			assert.True(t, response.Success)
+			assert.True(t, plugin.present)
+			assert.Equal(t, tt.scope, plugin.scope)
+			_, presentAfter := delegationScopeFromContext(parent)
+			assert.False(t, presentAfter)
+		})
+	}
 }
 
 // --- OperationSchemaProvider tests ---

@@ -2,9 +2,11 @@ package pluginmgr
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -693,6 +695,342 @@ events:
 	}
 }
 
+type manifestParserTestEntryPoint struct {
+	name  string
+	parse func(t *testing.T, parser *ManifestParser, content string) (*pluginmodel.Manifest, string, error)
+}
+
+func manifestParserTestEntryPoints() []manifestParserTestEntryPoint {
+	return []manifestParserTestEntryPoint{
+		{
+			name: "reader",
+			parse: func(
+				t *testing.T,
+				parser *ManifestParser,
+				content string,
+			) (*pluginmodel.Manifest, string, error) {
+				t.Helper()
+				manifest, err := parser.Parse(strings.NewReader(content))
+				return manifest, "<reader>", err
+			},
+		},
+		{
+			name: "file",
+			parse: func(
+				t *testing.T,
+				parser *ManifestParser,
+				content string,
+			) (*pluginmodel.Manifest, string, error) {
+				t.Helper()
+				path := filepath.Join(t.TempDir(), "plugin.yaml")
+				if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+					t.Fatalf("write manifest: %v", err)
+				}
+				manifest, err := parser.ParseFile(path)
+				return manifest, path, err
+			},
+		},
+	}
+}
+
+//nolint:gocognit // Contract table verifies mapping, error chaining, field paths, and redaction together.
+func TestManifestParserParsesDelegationPermissions(t *testing.T) {
+	const (
+		malformedRule       = "awf-plugin-target."
+		missingCapability   = "awf-plugin-target.secret-operation"
+		configFieldSentinel = "secret-config-field"
+		configTypeSentinel  = "secret-config-type"
+		manifestSentinel    = "secret-manifest-body"
+		fieldTypeSentinel   = "secret-not-an-allow-list"
+	)
+
+	_, malformedCause := pluginmodel.ParseQualifiedOperation(malformedRule)
+	if malformedCause == nil {
+		t.Fatal("malformed qualified operation unexpectedly parsed")
+	}
+
+	tests := []struct {
+		name          string
+		yaml          string
+		wantField     string
+		wantRules     []pluginmodel.QualifiedOperation
+		wantCause     error
+		forbiddenText []string
+	}{
+		{
+			name: "valid exact and nested rules",
+			yaml: `
+name: awf-plugin-caller
+version: 1.2.3
+awf_version: ">=0.4.0"
+capabilities:
+  - delegation
+delegation:
+  allow:
+    - awf-plugin-target.lookup
+    - awf-plugin-target.nested.operation
+`,
+			wantRules: []pluginmodel.QualifiedOperation{
+				{Plugin: "awf-plugin-target", Operation: "lookup"},
+				{Plugin: "awf-plugin-target", Operation: "nested.operation"},
+			},
+		},
+		{
+			name: "malformed qualified rule",
+			yaml: `
+name: awf-plugin-caller
+version: 1.2.3
+awf_version: ">=0.4.0"
+description: secret-manifest-body
+capabilities:
+  - delegation
+delegation:
+  allow:
+    - awf-plugin-target.
+`,
+			wantField:     "delegation.allow[0]",
+			wantCause:     malformedCause,
+			forbiddenText: []string{malformedRule, manifestSentinel},
+		},
+		{
+			name: "allow rule without delegation capability",
+			yaml: `
+name: awf-plugin-caller
+version: 1.2.3
+awf_version: ">=0.4.0"
+description: secret-manifest-body
+capabilities:
+  - operations
+delegation:
+  allow:
+    - awf-plugin-target.secret-operation
+`,
+			wantField:     "delegation.allow",
+			forbiddenText: []string{missingCapability, manifestSentinel},
+		},
+		{
+			name: "unrelated domain validation failure",
+			yaml: `
+name: awf-plugin-caller
+version: 1.2.3
+awf_version: ">=0.4.0"
+description: secret-manifest-body
+capabilities:
+  - delegation
+delegation:
+  allow:
+    - awf-plugin-target.lookup
+config:
+  secret-config-field:
+    type: secret-config-type
+    default: secret-config-value
+`,
+			wantField:     "manifest",
+			forbiddenText: []string{configFieldSentinel, configTypeSentinel, "secret-config-value", manifestSentinel},
+		},
+		{
+			name: "delegation allow field has the wrong type",
+			yaml: `
+name: awf-plugin-caller
+version: 1.2.3
+awf_version: ">=0.4.0"
+capabilities:
+  - delegation
+delegation:
+  allow: secret-not-an-allow-list
+`,
+			wantField:     "delegation.allow",
+			forbiddenText: []string{fieldTypeSentinel},
+		},
+	}
+
+	for _, entryPoint := range manifestParserTestEntryPoints() {
+		t.Run(entryPoint.name, func(t *testing.T) {
+			for _, tt := range tests {
+				t.Run(tt.name, func(t *testing.T) {
+					manifest, source, err := entryPoint.parse(t, NewManifestParser(), tt.yaml)
+					if tt.wantField == "" {
+						if err != nil {
+							t.Fatalf("parse delegation manifest: %v", err)
+						}
+						if manifest == nil {
+							t.Fatal("parse delegation manifest returned nil")
+						}
+						if !manifest.HasCapability(pluginmodel.CapabilityDelegation) {
+							t.Error("delegation capability was not mapped")
+						}
+						if !reflect.DeepEqual(manifest.Delegation.Allow, tt.wantRules) {
+							t.Errorf("Delegation.Allow = %#v, want %#v", manifest.Delegation.Allow, tt.wantRules)
+						}
+						for _, rule := range tt.wantRules {
+							if !manifest.AllowsDelegation(rule) {
+								t.Errorf("mapped manifest denies exact rule %q", rule.String())
+							}
+						}
+						return
+					}
+
+					if err == nil {
+						t.Fatal("parse delegation manifest error = nil")
+					}
+					if manifest != nil {
+						t.Errorf("parse delegation manifest = %#v, want nil", manifest)
+					}
+
+					var parseErr *ManifestParseError
+					if !errors.As(err, &parseErr) {
+						t.Fatalf("error type = %T, want *ManifestParseError", err)
+					}
+					if parseErr.File != source {
+						t.Errorf("ManifestParseError.File = %q, want %q", parseErr.File, source)
+					}
+					if parseErr.Field != tt.wantField {
+						t.Errorf("ManifestParseError.Field = %q, want %q", parseErr.Field, tt.wantField)
+					}
+					if parseErr.Cause == nil {
+						t.Fatal("ManifestParseError.Cause = nil")
+					}
+
+					var safeCause interface{ Unwrap() error }
+					if !errors.As(parseErr.Cause, &safeCause) {
+						t.Fatalf("ManifestParseError.Cause type = %T, want redacting cause with Unwrap", parseErr.Cause)
+					}
+					originalCause := safeCause.Unwrap()
+					if originalCause == nil {
+						t.Fatal("redacting cause does not preserve the original error")
+					}
+					if !errors.Is(parseErr.Cause, originalCause) {
+						t.Error("original error is not reachable through the redacting cause")
+					}
+					if tt.wantCause != nil && !errors.Is(parseErr.Cause, tt.wantCause) {
+						t.Errorf("cause does not preserve %v", tt.wantCause)
+					}
+
+					diagnostics := map[string]string{
+						"Error()":       err.Error(),
+						"Message":       parseErr.Message,
+						"Cause.Error()": parseErr.Cause.Error(),
+					}
+					for _, forbidden := range tt.forbiddenText {
+						for diagnostic, text := range diagnostics {
+							if strings.Contains(text, forbidden) {
+								t.Errorf("%s exposes forbidden manifest text %q: %q", diagnostic, forbidden, text)
+							}
+						}
+					}
+				})
+			}
+		})
+	}
+}
+
+//nolint:gocognit // Compatibility table asserts every legacy field through both parser entry points.
+func TestManifestParserPreservesLegacyManifestWithoutDelegation(t *testing.T) {
+	const legacyManifestTemplate = `
+name: awf-plugin-legacy
+version: 2.3.4
+description: Legacy plugin
+awf_version: ">=0.4.0"
+author: Legacy Author
+license: Apache-2.0
+homepage: https://example.invalid/legacy
+capabilities:
+  - operations
+  - events
+%s
+config:
+  endpoint:
+    type: string
+    required: true
+    default: https://example.invalid/api
+    description: API endpoint
+    enum:
+      - https://example.invalid/api
+events:
+  subscribe:
+    - workflow.started
+  emit:
+    - legacy.completed
+%s
+`
+
+	target := pluginmodel.QualifiedOperation{Plugin: "awf-plugin-target", Operation: "lookup"}
+	tests := []struct {
+		name               string
+		capabilityYAML     string
+		delegationYAML     string
+		wantCapabilities   []string
+		wantDelegationFlag bool
+	}{
+		{
+			name:             "omitted delegation section",
+			wantCapabilities: []string{pluginmodel.CapabilityOperations, pluginmodel.CapabilityEvents},
+		},
+		{
+			name:               "explicit empty allow list",
+			capabilityYAML:     "  - delegation",
+			delegationYAML:     "delegation:\n  allow: []",
+			wantCapabilities:   []string{pluginmodel.CapabilityOperations, pluginmodel.CapabilityEvents, pluginmodel.CapabilityDelegation},
+			wantDelegationFlag: true,
+		},
+	}
+
+	for _, entryPoint := range manifestParserTestEntryPoints() {
+		t.Run(entryPoint.name, func(t *testing.T) {
+			for _, tt := range tests {
+				t.Run(tt.name, func(t *testing.T) {
+					yamlContent := fmt.Sprintf(legacyManifestTemplate, tt.capabilityYAML, tt.delegationYAML)
+					manifest, _, err := entryPoint.parse(t, NewManifestParser(), yamlContent)
+					if err != nil {
+						t.Fatalf("parse legacy manifest: %v", err)
+					}
+					if manifest == nil {
+						t.Fatal("parse legacy manifest returned nil")
+					}
+
+					legacyFields := *manifest
+					legacyFields.Delegation = pluginmodel.ManifestDelegation{}
+					wantLegacyFields := pluginmodel.Manifest{
+						Name:         "awf-plugin-legacy",
+						Version:      "2.3.4",
+						Description:  "Legacy plugin",
+						AWFVersion:   ">=0.4.0",
+						Author:       "Legacy Author",
+						License:      "Apache-2.0",
+						Homepage:     "https://example.invalid/legacy",
+						Capabilities: tt.wantCapabilities,
+						Config: map[string]pluginmodel.ConfigField{
+							"endpoint": {
+								Type:        pluginmodel.ConfigTypeString,
+								Required:    true,
+								Default:     "https://example.invalid/api",
+								Description: "API endpoint",
+								Enum:        []string{"https://example.invalid/api"},
+							},
+						},
+						Events: pluginmodel.ManifestEvents{
+							Subscribe: []string{"workflow.started"},
+							Emit:      []string{"legacy.completed"},
+						},
+					}
+					if !reflect.DeepEqual(legacyFields, wantLegacyFields) {
+						t.Errorf("legacy manifest fields = %#v, want %#v", legacyFields, wantLegacyFields)
+					}
+					if manifest.HasCapability(pluginmodel.CapabilityDelegation) != tt.wantDelegationFlag {
+						t.Errorf("delegation capability = %t, want %t", manifest.HasCapability(pluginmodel.CapabilityDelegation), tt.wantDelegationFlag)
+					}
+					if len(manifest.Delegation.Allow) != 0 {
+						t.Errorf("Delegation.Allow = %#v, want empty", manifest.Delegation.Allow)
+					}
+					if manifest.AllowsDelegation(target) {
+						t.Errorf("legacy manifest unexpectedly allows %q", target.String())
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestManifestParser_ParseFile_ValidFull_NoGoroutineLeaks(t *testing.T) {
 	parser := NewManifestParser()
 	path := filepath.Join(fixturesPath, "valid-full", "plugin.yaml")
@@ -741,14 +1079,16 @@ func TestMain(m *testing.M) {
 	// Install the test binary at fixture paths so Init() can spawn plugin processes.
 	binary, err := os.Executable()
 	if err != nil {
-		panic("TestMain: cannot find test binary: " + err.Error())
+		_, _ = fmt.Fprintf(os.Stderr, "TestMain: cannot find test binary: %v\n", err)
+		os.Exit(1)
 	}
 
 	var installed []string
 	for _, name := range pluginNames {
 		dst := filepath.Join(fixturesPath, name, "awf-plugin-"+name)
 		if copyErr := copyTestBinary(binary, dst); copyErr != nil {
-			panic("TestMain: cannot install test plugin binary: " + copyErr.Error())
+			_, _ = fmt.Fprintf(os.Stderr, "TestMain: cannot install test plugin binary: %v\n", copyErr)
+			os.Exit(1)
 		}
 		installed = append(installed, dst)
 	}
