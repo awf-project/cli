@@ -676,6 +676,19 @@ func (s *ExecutionService) RunWithWorkflowAndRunID(
 	return s.runWithCallStackAndWorkflow(ctx, "", wf, inputs, nil, runID, "", s.awfPaths[AWFPackNameKey])
 }
 
+// RunWithWorkflowInPackAndRunID executes a pre-loaded workflow with packName as its pack context.
+// A service shared by several packs (the HTTP API) cannot fix the pack at construction time, so the
+// pack travels per run: call_workflow resolves bare names inside packName, and the pack tier of
+// prompts_dir/scripts_dir resolution applies to the run.
+func (s *ExecutionService) RunWithWorkflowInPackAndRunID(
+	ctx context.Context,
+	wf *workflow.Workflow,
+	inputs map[string]any,
+	runID, packName string,
+) (*workflow.ExecutionContext, error) {
+	return s.runWithCallStackAndWorkflow(ctx, "", wf, inputs, nil, runID, "", packName)
+}
+
 // prepareExecution handles workflow setup: span creation, template expansion, context
 // initialization, input validation, audit emission, and workflow_start hooks.
 // Returns the span-enriched context, the span (caller must End() it), and the execution context.

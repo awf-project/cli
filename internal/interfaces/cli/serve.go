@@ -121,7 +121,14 @@ func runServe(cmd *cobra.Command, host string, port int) error {
 	if aliasErr != nil {
 		return fmt.Errorf("config error: %w", aliasErr)
 	}
-	setupOpts = append(setupOpts, application.WithAgentAliases(agentAliases))
+	// The server serves every installed pack from one shared execution service, so the pack
+	// loader is fixed here and the pack name travels per run (see Adapter.Run). Without it,
+	// call_workflow inside a pack fails with "pack workflow loader not configured".
+	packDiscoverer := newPackDiscoverer()
+	setupOpts = append(setupOpts,
+		application.WithAgentAliases(agentAliases),
+		application.WithPackContext("", newPackResolver(packDiscoverer)),
+	)
 
 	if pluginErr == nil && pluginResult != nil {
 		setupOpts = append(
@@ -179,7 +186,7 @@ func runServe(cmd *cobra.Command, host string, port int) error {
 		}
 	}()
 
-	result.WorkflowSvc.SetPackDiscoverer(workflowpkg.NewPackDiscovererAdapter(workflowPackSearchDirs()))
+	result.WorkflowSvc.SetPackDiscoverer(packDiscoverer)
 
 	// F108: the Bridge holds no read or execution port — workflow list/get/validate and
 	// history queries route through ports.WorkflowFacade / ports.WorkflowReader (wired below
@@ -197,7 +204,7 @@ func runServe(cmd *cobra.Command, host string, port int) error {
 	// Build a run-capable facade for the HTTP interface so all workflow execution
 	// routes through ports.WorkflowFacade (Run and Resume). A per-run transcript recorder
 	// is wired so SSE/GET receive LIVE step and message events (not just the terminal one).
-	httpFacade := buildHTTPFacade(result, repo, historyStore, storagePath, httpRegistry)
+	httpFacade := buildHTTPFacade(result, repo, historyStore, storagePath, httpRegistry, packDiscoverer)
 
 	addr := fmt.Sprintf("%s:%d", host, port)
 	srv := api.NewServer(
@@ -267,8 +274,7 @@ var serveInitPluginSystem = pluginmgr.InitSystem
 // buildHTTPFacade returns the concrete *application.Adapter (not the ports.WorkflowFacade
 // interface) so the caller can wire it as BOTH the execution facade (WithFacade) and the
 // read-only port (WithWorkflowReader) — the Adapter implements both.
-func buildHTTPFacade(result *application.SetupResult, repo ports.WorkflowRepository, historyStore ports.HistoryStore, storagePath string, registry *application.SessionRegistry) *application.Adapter {
-	discoverer := workflowpkg.NewPackDiscovererAdapter(workflowPackSearchDirs())
+func buildHTTPFacade(result *application.SetupResult, repo ports.WorkflowRepository, historyStore ports.HistoryStore, storagePath string, registry *application.SessionRegistry, discoverer *workflowpkg.PackDiscovererAdapter) *application.Adapter {
 	resolver := application.NewResolver(discoverer, repo)
 	historySvc := application.NewHistoryService(historyStore, &cliLogger{silent: true})
 	adapter := application.NewAdapter(

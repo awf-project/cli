@@ -83,12 +83,12 @@ func validatePackWorkflow(packDir, workflowName string) error {
 	)
 }
 
-// resolvePackDir finds the installed pack directory by searching local then global paths.
+// resolvePackDir finds the installed pack directory by searching searchDirs in priority order.
 // Returns the absolute pack directory path or a structured error if not found.
 //
 // S3: Uses the shared ValidateName rule (replaces the ad-hoc strings.Contains("..")
 // guard which did not reject slashes, uppercase, empty string, or other invalid patterns).
-func resolvePackDir(packName, localPacksDir, globalPacksDir string) (string, error) {
+func resolvePackDir(packName string, searchDirs ...string) (string, error) {
 	// Reject names that fail the shared validation rule before any filesystem access.
 	if err := validation.ValidateName(packName); err != nil {
 		return "", domerrors.NewUserError(
@@ -99,43 +99,39 @@ func resolvePackDir(packName, localPacksDir, globalPacksDir string) (string, err
 		)
 	}
 
-	// Try local directory first
-	localPackPath := filepath.Join(localPacksDir, packName)
-	if _, err := os.Stat(localPackPath); err == nil {
-		absPath, err := filepath.Abs(localPackPath)
+	for _, dir := range searchDirs {
+		if dir == "" {
+			continue
+		}
+		packPath := filepath.Join(dir, packName)
+		if _, err := os.Stat(packPath); err != nil {
+			continue
+		}
+		absPath, err := filepath.Abs(packPath)
 		if err != nil {
 			return "", fmt.Errorf("failed to resolve absolute path for pack: %w", err)
 		}
 		return absPath, nil
 	}
 
-	// Fall back to global directory
-	globalPackPath := filepath.Join(globalPacksDir, packName)
-	if _, err := os.Stat(globalPackPath); err == nil {
-		absPath, err := filepath.Abs(globalPackPath)
-		if err != nil {
-			return "", fmt.Errorf("failed to resolve absolute path for pack: %w", err)
-		}
-		return absPath, nil
-	}
-
-	// Pack not found in either location
 	return "", domerrors.NewUserError(
 		domerrors.ErrorCodeUserInputMissingFile,
-		fmt.Sprintf("%s: pack %q not found in local or global directories", domerrors.ErrorCodeUserInputMissingFile, packName),
+		fmt.Sprintf("%s: pack %q not found in %s", domerrors.ErrorCodeUserInputMissingFile, packName, strings.Join(searchDirs, ", ")),
 		nil,
 		nil,
 	)
 }
 
 // resolvePackWorkflow resolves and loads a workflow from an installed pack.
+// searchDirs is the same ordered list used to discover packs, so a pack that the API or the CLI
+// lists is also a pack that call_workflow can load.
 // Returns the loaded workflow, the resolved pack directory, or an error.
 func resolvePackWorkflow(
 	ctx context.Context,
 	packName, workflowName string,
-	localPacksDir, globalPacksDir string,
+	searchDirs ...string,
 ) (*workflow.Workflow, string, error) {
-	packDir, err := resolvePackDir(packName, localPacksDir, globalPacksDir)
+	packDir, err := resolvePackDir(packName, searchDirs...)
 	if err != nil {
 		return nil, "", err
 	}

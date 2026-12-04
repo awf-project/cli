@@ -30,8 +30,17 @@ func NewResolver(packDiscoverer ports.PackDiscoverer, repo ports.WorkflowReposit
 // Resolve parses a canonical "pack/workflow" identifier and loads the corresponding workflow.
 // Empty identifier and missing "/" segment return USER.FACADE.* structured errors (declared by T055).
 func (r *Resolver) Resolve(ctx context.Context, identifier string) (*workflow.Workflow, error) {
+	wf, _, err := r.ResolveWithPack(ctx, identifier)
+	return wf, err
+}
+
+// ResolveWithPack resolves like Resolve and also returns the pack the workflow was loaded
+// from, so a run keeps that installation when it resolves its own bare references. The pack
+// is empty when the lookup fell back to the repository: "*" is syntax, never an installed
+// pack name, and persisting it would make a resume look for a pack called "*".
+func (r *Resolver) ResolveWithPack(ctx context.Context, identifier string) (*workflow.Workflow, string, error) {
 	if identifier == "" {
-		return nil, domainerrors.NewUserError(
+		return nil, "", domainerrors.NewUserError(
 			domainerrors.ErrorCodeUserFacadeIdentifierEmpty,
 			"workflow identifier is empty",
 			nil,
@@ -52,7 +61,7 @@ func (r *Resolver) Resolve(ctx context.Context, identifier string) (*workflow.Wo
 		// A separator is present but a segment is empty ("pack/" or "/wf"): the
 		// identifier is genuinely malformed (distinct from a bare name).
 		if packName == "" || workflowName == "" {
-			return nil, domainerrors.NewUserError(
+			return nil, "", domainerrors.NewUserError(
 				domainerrors.ErrorCodeUserFacadeIdentifierMalformed,
 				"workflow identifier has an empty segment: "+identifier,
 				map[string]any{"identifier": identifier},
@@ -67,10 +76,10 @@ func (r *Resolver) Resolve(ctx context.Context, identifier string) (*workflow.Wo
 	if packName != "*" {
 		wf, err := r.packDiscoverer.LoadWorkflow(ctx, packName, workflowName)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		if wf != nil {
-			return wf, nil
+			return wf, packName, nil
 		}
 	}
 
@@ -83,21 +92,21 @@ func (r *Resolver) Resolve(ctx context.Context, identifier string) (*workflow.Wo
 	if err != nil {
 		var se *domainerrors.StructuredError
 		if !errors.As(err, &se) || se.Code != domainerrors.ErrorCodeUserInputMissingFile {
-			return nil, err
+			return nil, "", err
 		}
 		// missing file → fall through to the friendly not-found handling (wf is nil)
 	}
 	if wf == nil {
 		// Use pack name to distinguish: "*" means user searched by workflow name only.
 		if packName == "*" {
-			return nil, domainerrors.NewUserError(
+			return nil, "", domainerrors.NewUserError(
 				domainerrors.ErrorCodeUserFacadeWorkflowNotFound,
 				"workflow not found: "+workflowName,
 				map[string]any{"workflow": workflowName},
 				nil,
 			)
 		}
-		return nil, domainerrors.NewUserError(
+		return nil, "", domainerrors.NewUserError(
 			domainerrors.ErrorCodeUserFacadePackNotFound,
 			"pack not found: "+packName,
 			map[string]any{"pack": packName, "workflow": workflowName},
@@ -105,5 +114,5 @@ func (r *Resolver) Resolve(ctx context.Context, identifier string) (*workflow.Wo
 		)
 	}
 
-	return wf, nil
+	return wf, "", nil
 }
