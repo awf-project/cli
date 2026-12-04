@@ -1,0 +1,27 @@
+name: tracker
+version: 0.1.0
+awf_version: ">=0.13.0"
+description: Provider-neutral issue tracker for AWF workflows
+capabilities:
+  - operations
+  - delegation
+delegation:
+  allow:
+    - tracker-jira.get_issue
+    - tracker-jira.create_issue
+    - tracker-jira.update_issue
+    - tracker-jira.transition
+    - tracker-jira.add_comment
+    - tracker-jira.search
+    - tracker-linear.get_issue
+    - tracker-linear.create_issue
+    - tracker-linear.update_issue
+    - tracker-linear.transition
+    - tracker-linear.add_comment
+    - tracker-linear.search
+
+config:
+  backend:
+    type: string
+    required: false
+    description: Default tracker adapter
