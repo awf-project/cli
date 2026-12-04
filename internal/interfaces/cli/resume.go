@@ -11,7 +11,6 @@ import (
 
 	"github.com/awf-project/cli/internal/application"
 	"github.com/awf-project/cli/internal/domain/ports"
-	"github.com/awf-project/cli/internal/domain/workflow"
 	"github.com/awf-project/cli/internal/infrastructure/agents"
 	"github.com/awf-project/cli/internal/infrastructure/audit"
 	"github.com/awf-project/cli/internal/infrastructure/executor"
@@ -291,9 +290,7 @@ func buildResumeFacade(cmd *cobra.Command, cfg *Config, formatter *ui.Formatter)
 		application.WithPluginState(pluginResult.Service),
 		application.WithPluginService(pluginResult.Service),
 		// No pack name here: Resume reads it from the saved state and loads the workflow through this resolver.
-		application.WithPackContext("", func(ctx context.Context, packName, workflowName string) (*workflow.Workflow, string, error) {
-			return resolvePackWorkflow(ctx, packName, workflowName, workflowPackSearchDirs()...)
-		}),
+		application.WithPackContext("", newPackResolver(newPackDiscoverer())),
 	}
 	pluginProviders := application.PluginProviders{
 		Operations: notifierwiring.ComposeOperationProvider(

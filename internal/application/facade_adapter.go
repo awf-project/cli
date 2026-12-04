@@ -323,12 +323,15 @@ func (a *Adapter) HistoryStats(ctx context.Context, filter ports.HistoryFilter) 
 // callers can use errors.Is(err, ports.ErrInvalidRequest) without importing the domain.
 func (a *Adapter) Run(ctx context.Context, req ports.RunRequest) (ports.RunSession, error) {
 	var wf *workflow.Workflow
+	var packName string
 	if a.resolver != nil {
-		resolved, err := a.resolver.Resolve(ctx, req.Identifier)
+		// The resolver reports the installation it loaded from, so the run and its bare
+		// call_workflow references stay in that pack. "*" means the repository, no pack.
+		resolved, resolvedPack, err := a.resolver.ResolveWithPack(ctx, req.Identifier)
 		if err != nil {
 			return nil, wrapIdentifierError(err)
 		}
-		wf = resolved
+		wf, packName = resolved, resolvedPack
 	}
 	if wf != nil && a.workflowSvc != nil {
 		if err := a.workflowSvc.ValidateLoadedWorkflowWithInputs(
@@ -339,9 +342,6 @@ func (a *Adapter) Run(ctx context.Context, req ports.RunRequest) (ports.RunSessi
 	}
 	id := uuid.New().String()
 	rec := a.recorderForRun(id)
-	// The identifier carries the pack ("demo/main"); pass it to the run so call_workflow and
-	// pack-scoped path resolution know which pack the workflow belongs to.
-	packName, _ := SplitCallWorkflowName(req.Identifier)
 	// A nil workflow (no resolver configured) is a no-op success — preserves the
 	// historical newSession behavior used by registry/Status tests.
 	sess, err := a.newSession(ctx, id, rec, func(execCtx context.Context) error {
