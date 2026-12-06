@@ -20,6 +20,15 @@ func newPackDiscoverer() *workflowpkg.PackDiscovererAdapter {
 // call_workflow inside a pack loads from the installation the run came from.
 func newPackResolver(discoverer *workflowpkg.PackDiscovererAdapter) application.PackWorkflowLoader {
 	return func(ctx context.Context, packName, workflowName string) (*workflow.Workflow, string, error) {
+		// A run pinned to an installation loads its bare children from that same copy,
+		// so two installs sharing a pack name never mix.
+		if dir := application.PackDirFromContext(ctx); dir != "" {
+			wf, err := discoverer.LoadWorkflowFromDir(ctx, dir, workflowName)
+			if err != nil {
+				return nil, "", err
+			}
+			return wf, dir, nil
+		}
 		plan, err := discoverer.ResolveLoadPlan(ctx, packName, workflowName)
 		if err != nil {
 			return nil, "", err

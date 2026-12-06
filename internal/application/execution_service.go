@@ -417,10 +417,13 @@ func (s *ExecutionService) loadResumedWorkflow(ctx context.Context, execCtx *wor
 	if s.packWorkflowLoader == nil {
 		return nil, fmt.Errorf("workflow %s/%s comes from a pack, and no pack workflow loader is configured", execCtx.PackName, execCtx.WorkflowName)
 	}
-	wf, _, err := s.packWorkflowLoader(ctx, execCtx.PackName, execCtx.WorkflowName)
+	// Reload from the installation the run started in, so a bare child call resolves there too.
+	loadCtx := WithPackDir(ctx, execCtx.PackDir)
+	wf, dir, err := s.packWorkflowLoader(loadCtx, execCtx.PackName, execCtx.WorkflowName)
 	if err != nil {
 		return nil, err
 	}
+	execCtx.PackDir = dir
 	return wf, nil
 }
 
@@ -724,6 +727,7 @@ func (s *ExecutionService) prepareExecution(
 	execCtx.ParentRunID = parentRunID
 	// Resume reloads the workflow from this pack: its name alone is not enough to find it.
 	execCtx.PackName = effectivePack
+	execCtx.PackDir = PackDirFromContext(ctx)
 	execCtx.Status = workflow.StatusRunning
 	span.SetAttribute("execution_id", execCtx.WorkflowID)
 
@@ -2309,6 +2313,7 @@ func cloneExecutionContext(execCtx *workflow.ExecutionContext) (*workflow.Execut
 		WorkflowID:              execCtx.WorkflowID,
 		WorkflowName:            execCtx.WorkflowName,
 		PackName:                execCtx.PackName,
+		PackDir:                 execCtx.PackDir,
 		ParentRunID:             execCtx.ParentRunID,
 		Status:                  execCtx.GetStatus(),
 		CurrentStep:             execCtx.GetCurrentStep(),

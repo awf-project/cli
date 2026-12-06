@@ -2366,3 +2366,56 @@ func TestExecuteCallWorkflowStep_NestedCallsPreserveLineageGuards(t *testing.T) 
 		assert.True(t, sawCompleted)
 	})
 }
+
+// TestExecuteCallWorkflowStep_BareChildLoadsFromPinnedInstall covers two
+// installations that share a pack name: the parent workflow path carries the
+// installation directory, and a bare child call must resolve in that same
+// directory instead of the first copy the loader would otherwise pick.
+func TestExecuteCallWorkflowStep_BareChildLoadsFromPinnedInstall(t *testing.T) {
+	childWf := &workflow.Workflow{
+		Name:    "helper",
+		Initial: "work",
+		Steps: map[string]*workflow.Step{
+			"work": {
+				Name:      "work",
+				Type:      workflow.StepTypeCommand,
+				Command:   "echo helper",
+				OnSuccess: "done",
+			},
+			"done": {Name: "done", Type: workflow.StepTypeTerminal},
+		},
+	}
+	parentWf := &workflow.Workflow{
+		Name:    "main",
+		Initial: "call",
+		Steps: map[string]*workflow.Step{
+			"call": {
+				Name:         "call",
+				Type:         workflow.StepTypeCallWorkflow,
+				CallWorkflow: &workflow.CallWorkflowConfig{Workflow: "helper"},
+				OnSuccess:    "done",
+			},
+			"done": {Name: "done", Type: workflow.StepTypeTerminal},
+		},
+	}
+
+	execSvc, _ := NewTestHarness(t).
+		WithWorkflow("main", parentWf).
+		WithWorkflow("helper", childWf).
+		Build()
+
+	const pinnedDir = "/data/split"
+	var pinnedSeen string
+	execSvc.SetPackWorkflowLoader(func(ctx context.Context, packName, workflowName string) (*workflow.Workflow, string, error) {
+		pinnedSeen = application.PackDirFromContext(ctx)
+		assert.Equal(t, "split", packName)
+		assert.Equal(t, "helper", workflowName)
+		return childWf, pinnedSeen, nil
+	})
+
+	ctx := application.WithPackDir(context.Background(), pinnedDir)
+	execCtx, err := execSvc.RunWithWorkflowInPackAndRunID(ctx, parentWf, nil, "run", "split")
+	require.NoError(t, err)
+	assert.Equal(t, workflow.StatusCompleted, execCtx.Status)
+	assert.Equal(t, pinnedDir, pinnedSeen, "bare child load must see the parent installation directory")
+}

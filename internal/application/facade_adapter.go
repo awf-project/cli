@@ -323,15 +323,15 @@ func (a *Adapter) HistoryStats(ctx context.Context, filter ports.HistoryFilter) 
 // callers can use errors.Is(err, ports.ErrInvalidRequest) without importing the domain.
 func (a *Adapter) Run(ctx context.Context, req ports.RunRequest) (ports.RunSession, error) {
 	var wf *workflow.Workflow
-	var packName string
+	var packName, packDir string
 	if a.resolver != nil {
 		// The resolver reports the installation it loaded from, so the run and its bare
 		// call_workflow references stay in that pack. "*" means the repository, no pack.
-		resolved, resolvedPack, err := a.resolver.ResolveWithPack(ctx, req.Identifier)
+		resolved, resolvedPack, resolvedDir, err := a.resolver.ResolveWithPackAndDir(ctx, req.Identifier)
 		if err != nil {
 			return nil, wrapIdentifierError(err)
 		}
-		wf, packName = resolved, resolvedPack
+		wf, packName, packDir = resolved, resolvedPack, resolvedDir
 	}
 	if wf != nil && a.workflowSvc != nil {
 		if err := a.workflowSvc.ValidateLoadedWorkflowWithInputs(
@@ -348,7 +348,7 @@ func (a *Adapter) Run(ctx context.Context, req ports.RunRequest) (ports.RunSessi
 		if wf == nil {
 			return nil
 		}
-		_, err := a.executionSvc.RunWithWorkflowInPackAndRunID(a.routeExec(execCtx, rec), wf, req.Inputs, id, packName)
+		_, err := a.executionSvc.RunWithWorkflowInPackAndRunID(WithPackDir(a.routeExec(execCtx, rec), packDir), wf, req.Inputs, id, packName)
 		return err
 	})
 	if err != nil {

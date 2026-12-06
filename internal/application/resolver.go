@@ -39,8 +39,22 @@ func (r *Resolver) Resolve(ctx context.Context, identifier string) (*workflow.Wo
 // is empty when the lookup fell back to the repository: "*" is syntax, never an installed
 // pack name, and persisting it would make a resume look for a pack called "*".
 func (r *Resolver) ResolveWithPack(ctx context.Context, identifier string) (*workflow.Workflow, string, error) {
+	wf, packName, _, err := r.ResolveWithPackAndDir(ctx, identifier)
+	return wf, packName, err
+}
+
+// packDirLoader is implemented by pack discoverers that can report the installation
+// directory a workflow was read from. When the discoverer supports it, a run pins that
+// directory so its bare child calls resolve in the same copy of a duplicated pack.
+type packDirLoader interface {
+	LoadWorkflowWithDir(ctx context.Context, packName, workflowName string) (*workflow.Workflow, string, error)
+}
+
+// ResolveWithPackAndDir resolves like ResolveWithPack and also returns the pack installation
+// directory (empty for a repository workflow or a discoverer that cannot report it).
+func (r *Resolver) ResolveWithPackAndDir(ctx context.Context, identifier string) (*workflow.Workflow, string, string, error) { //nolint:gocritic // unnamedResult: three distinct string/error results read clearly at every call site
 	if identifier == "" {
-		return nil, "", domainerrors.NewUserError(
+		return nil, "", "", domainerrors.NewUserError(
 			domainerrors.ErrorCodeUserFacadeIdentifierEmpty,
 			"workflow identifier is empty",
 			nil,
@@ -61,7 +75,7 @@ func (r *Resolver) ResolveWithPack(ctx context.Context, identifier string) (*wor
 		// A separator is present but a segment is empty ("pack/" or "/wf"): the
 		// identifier is genuinely malformed (distinct from a bare name).
 		if packName == "" || workflowName == "" {
-			return nil, "", domainerrors.NewUserError(
+			return nil, "", "", domainerrors.NewUserError(
 				domainerrors.ErrorCodeUserFacadeIdentifierMalformed,
 				"workflow identifier has an empty segment: "+identifier,
 				map[string]any{"identifier": identifier},
@@ -74,12 +88,22 @@ func (r *Resolver) ResolveWithPack(ctx context.Context, identifier string) (*wor
 	// commands that take a bare local name). The pack discoverer rejects "*" as an invalid
 	// pack name, so skip it and resolve straight from the repository.
 	if packName != "*" {
-		wf, err := r.packDiscoverer.LoadWorkflow(ctx, packName, workflowName)
-		if err != nil {
-			return nil, "", err
-		}
-		if wf != nil {
-			return wf, packName, nil
+		if pd, ok := r.packDiscoverer.(packDirLoader); ok {
+			wf, dir, err := pd.LoadWorkflowWithDir(ctx, packName, workflowName)
+			if err != nil {
+				return nil, "", "", err
+			}
+			if wf != nil {
+				return wf, packName, dir, nil
+			}
+		} else {
+			wf, err := r.packDiscoverer.LoadWorkflow(ctx, packName, workflowName)
+			if err != nil {
+				return nil, "", "", err
+			}
+			if wf != nil {
+				return wf, packName, "", nil
+			}
 		}
 	}
 
@@ -92,21 +116,21 @@ func (r *Resolver) ResolveWithPack(ctx context.Context, identifier string) (*wor
 	if err != nil {
 		var se *domainerrors.StructuredError
 		if !errors.As(err, &se) || se.Code != domainerrors.ErrorCodeUserInputMissingFile {
-			return nil, "", err
+			return nil, "", "", err
 		}
 		// missing file → fall through to the friendly not-found handling (wf is nil)
 	}
 	if wf == nil {
 		// Use pack name to distinguish: "*" means user searched by workflow name only.
 		if packName == "*" {
-			return nil, "", domainerrors.NewUserError(
+			return nil, "", "", domainerrors.NewUserError(
 				domainerrors.ErrorCodeUserFacadeWorkflowNotFound,
 				"workflow not found: "+workflowName,
 				map[string]any{"workflow": workflowName},
 				nil,
 			)
 		}
-		return nil, "", domainerrors.NewUserError(
+		return nil, "", "", domainerrors.NewUserError(
 			domainerrors.ErrorCodeUserFacadePackNotFound,
 			"pack not found: "+packName,
 			map[string]any{"pack": packName, "workflow": workflowName},
@@ -114,5 +138,5 @@ func (r *Resolver) ResolveWithPack(ctx context.Context, identifier string) (*wor
 		)
 	}
 
-	return wf, "", nil
+	return wf, "", "", nil
 }

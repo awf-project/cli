@@ -192,3 +192,73 @@ func waitForTerminalStatus(t *testing.T, baseURL, execID string) string {
 	}, 30*time.Second, 100*time.Millisecond, "execution %s did not reach a terminal status", execID)
 	return status
 }
+
+// TestServePackDuplicateInstallationsStayInParent covers two installations of a
+// pack with the same name. Only the data installation declares main; both declare
+// helper with a different marker. A run of split/main must load main from the data
+// installation and resolve its bare helper call in that same copy, never mixing in
+// the config installation.
+func TestServePackDuplicateInstallationsStayInParent(t *testing.T) {
+	root := t.TempDir()
+	markerFile := filepath.Join(root, "markers.txt")
+
+	writeSplitPack(t, filepath.Join(root, "xdg-config", "awf", "workflow-packs"), "CONFIG_HELPER", "helper")
+	writeSplitPack(t, filepath.Join(root, "xdg-data", "awf", "workflow-packs"), "DATA_HELPER", "main", "helper")
+
+	t.Chdir(root)
+	t.Setenv("XDG_DATA_HOME", filepath.Join(root, "xdg-data"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "xdg-config"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(root, "xdg-state"))
+	t.Setenv("MARKER_FILE", markerFile)
+
+	baseURL := startServeForTest(t)
+	execID := postRun(t, baseURL, "split/main")
+	require.Equal(t, "completed", waitForTerminalStatus(t, baseURL, execID))
+
+	data, err := os.ReadFile(markerFile)
+	require.NoError(t, err)
+	require.Contains(t, string(data), "DATA_HELPER", "main and its bare helper must both come from the data installation")
+	require.NotContains(t, string(data), "CONFIG_HELPER", "the config installation must not be mixed in")
+}
+
+// writeSplitPack writes one installation of a pack named "split" exporting the
+// given workflows. The helper echoes marker so the test can tell copies apart;
+// main calls helper with a bare reference.
+func writeSplitPack(t *testing.T, packsRoot, marker string, workflows ...string) {
+	t.Helper()
+	packDir := filepath.Join(packsRoot, "split")
+	workflowsDir := filepath.Join(packDir, "workflows")
+	require.NoError(t, os.MkdirAll(workflowsDir, 0o755))
+
+	manifest := "name: split\nversion: \"1.0.0\"\nworkflows:\n"
+	for _, name := range workflows {
+		manifest += "  - " + name + "\n"
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(packDir, "manifest.yaml"), []byte(manifest), 0o644))
+
+	helper := `name: helper
+version: "1.0.0"
+states:
+  initial: s
+  s:
+    type: step
+    command: 'echo ` + marker + ` >> "$MARKER_FILE"'
+    on_success: done
+  done:
+    type: terminal
+`
+	require.NoError(t, os.WriteFile(filepath.Join(workflowsDir, "helper.yaml"), []byte(helper), 0o644))
+
+	main := `name: main
+version: "1.0.0"
+states:
+  initial: call
+  call:
+    type: call_workflow
+    workflow: helper
+    on_success: done
+  done:
+    type: terminal
+`
+	require.NoError(t, os.WriteFile(filepath.Join(workflowsDir, "main.yaml"), []byte(main), 0o644))
+}

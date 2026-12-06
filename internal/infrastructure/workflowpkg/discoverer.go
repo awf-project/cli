@@ -149,7 +149,10 @@ func (a *PackDiscovererAdapter) ResolveLoadPlan(
 			continue
 		}
 		state, err := a.loader.LoadPackState(packDir)
-		if err != nil || !state.Enabled {
+		// A pack without a state file (a hand-written local pack under
+		// .awf/workflow-packs) is enabled. Only a readable state that disables the
+		// pack blocks the load.
+		if err == nil && !state.Enabled {
 			continue
 		}
 		plan := &PackLoadPlan{PackDir: packDir, Refusals: make(map[string]error)}
@@ -164,21 +167,48 @@ func (a *PackDiscovererAdapter) ResolveLoadPlan(
 // LoadWorkflow loads a single workflow from an installed pack by pack name and
 // workflow name. It searches configured directories in priority order.
 func (a *PackDiscovererAdapter) LoadWorkflow(ctx context.Context, packName, workflowName string) (*workflow.Workflow, error) {
+	wf, _, err := a.LoadWorkflowWithDir(ctx, packName, workflowName)
+	return wf, err
+}
+
+// LoadWorkflowWithDir is LoadWorkflow and also returns the installation directory
+// the workflow was read from, so a run can keep resolving its bare child calls in
+// that same copy.
+func (a *PackDiscovererAdapter) LoadWorkflowWithDir(
+	ctx context.Context, packName, workflowName string,
+) (*workflow.Workflow, string, error) {
 	plan, err := a.ResolveLoadPlan(ctx, packName, workflowName)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if plan.PackDir == "" {
-		return nil, fmt.Errorf("workflow %q not found in pack %q", workflowName, packName)
+		return nil, "", fmt.Errorf("workflow %q not found in pack %q", workflowName, packName)
 	}
 	if refusal := plan.Refusals[workflowName]; refusal != nil {
-		return nil, fmt.Errorf("load workflow %q from pack %q: %w", workflowName, packName, refusal)
+		return nil, "", fmt.Errorf("load workflow %q from pack %q: %w", workflowName, packName, refusal)
 	}
-	return loadPackWorkflowFile(ctx, plan.PackDir, workflowName)
+	wf, err := loadPackWorkflowFile(ctx, plan.PackDir, workflowName)
+	if err != nil {
+		return nil, "", err
+	}
+	return wf, plan.PackDir, nil
 }
 
 func loadPackWorkflowFile(ctx context.Context, packDir, workflowName string) (*workflow.Workflow, error) {
 	return repository.NewYAMLRepository(filepath.Join(packDir, "workflows")).Load(ctx, workflowName)
+}
+
+// LoadWorkflowFromDir loads workflowName from one specific pack installation
+// directory. A run started from that installation uses it to resolve its bare
+// call_workflow references in the same copy, even when another directory on the
+// search path carries a pack with the same name.
+func (a *PackDiscovererAdapter) LoadWorkflowFromDir(
+	ctx context.Context, packDir, workflowName string,
+) (*workflow.Workflow, error) {
+	if err := validation.ValidateName(workflowName); err != nil {
+		return nil, fmt.Errorf("workflow name: %w", err)
+	}
+	return loadPackWorkflowFile(ctx, packDir, workflowName)
 }
 
 // loadWorkflowDescription reads the description field from a workflow YAML file.
