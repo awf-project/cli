@@ -200,6 +200,11 @@ func (s *ExecutionService) executeSingleOperation(
 		result.Status = state.Status
 		result.Error = state.Error
 	}
+	if s.store != nil {
+		if saveErr := s.store.Save(context.WithoutCancel(ctx), execCtx); saveErr != nil {
+			return result, fmt.Errorf("persist single-step execution: %w", saveErr)
+		}
+	}
 	if execErr != nil {
 		result.Status = workflow.StatusFailed
 		result.Error = execErr.Error()

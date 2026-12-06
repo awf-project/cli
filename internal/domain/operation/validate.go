@@ -59,7 +59,7 @@ func validateInputs(schema *pluginmodel.OperationSchema, inputs map[string]any, 
 		inputSchema := schema.Inputs[inputName]
 		value, exists := inputs[inputName]
 
-		if issues := validateInput(inputName, inputSchema, value, exists, inputs); issues != nil {
+		if issues := validateInput(inputName, inputSchema, value, exists, inputs, schema.PluginName); issues != nil {
 			for _, issue := range issues {
 				message := issue.message
 				if redact {
@@ -116,14 +116,8 @@ func getSortedInputNames(inputs map[string]pluginmodel.InputSchema) []string {
 }
 
 // validateInput validates a single input field and returns any errors
-func validateInput(name string, schema pluginmodel.InputSchema, value any, exists bool, inputs map[string]any) []inputValidationIssue {
+func validateInput(name string, schema pluginmodel.InputSchema, value any, exists bool, inputs map[string]any, pluginName string) []inputValidationIssue {
 	var issues []inputValidationIssue
-
-	// An explicit null backend is invalid even when a default is configured.
-	if schema.Validation == pluginmodel.ValidationRuleNotifierBackend && exists && value == nil {
-		message := fmt.Sprintf("field %q: must be a string", name)
-		return []inputValidationIssue{{message: message, redacted: message}}
-	}
 
 	// Check required fields
 	if schema.Required {
@@ -131,6 +125,11 @@ func validateInput(name string, schema pluginmodel.InputSchema, value any, exist
 			message := fmt.Sprintf("required field %q is missing or empty", name)
 			return []inputValidationIssue{{message: message, redacted: message}}
 		}
+	}
+
+	if schema.Validation == "delegation-target" && exists && value == nil {
+		message := fmt.Sprintf("field %q: expected a plugin name, got null", name)
+		return []inputValidationIssue{{message: message, redacted: message}}
 	}
 
 	// Apply default values for missing optional fields
@@ -149,7 +148,7 @@ func validateInput(name string, schema pluginmodel.InputSchema, value any, exist
 
 	// Apply validation rules if set
 	if schema.Validation != "" {
-		if err := validateRule(name, value, schema.Validation); err != nil {
+		if err := validateRule(name, value, schema.Validation, pluginName); err != nil {
 			issues = append(issues, inputValidationIssue{
 				message:  err.Error(),
 				redacted: fmt.Sprintf("field %q: invalid %s", name, schema.Validation),
@@ -235,7 +234,7 @@ func validateType(name string, value any, expectedType string) error {
 }
 
 // validateRule applies validation rules like "url" and "email"
-func validateRule(name string, value any, rule string) error {
+func validateRule(name string, value any, rule, pluginName string) error {
 	// Validation rules only apply to string values
 	strValue, ok := value.(string)
 	if !ok {
@@ -261,9 +260,9 @@ func validateRule(name string, value any, rule string) error {
 		if _, err := mail.ParseAddress(strValue); err != nil {
 			return fmt.Errorf("field %q: invalid email %q", name, strValue)
 		}
-	case pluginmodel.ValidationRuleNotifierBackend:
-		if reason := pluginmodel.NotifierBackendNameProblem(strValue); reason != "" {
-			return fmt.Errorf("field %q: %s", name, reason)
+	case "delegation-target":
+		if strings.TrimSpace(strValue) == "" || strings.Contains(strValue, ".") || strValue == pluginName {
+			return fmt.Errorf("field %q: must name another plugin without dots", name)
 		}
 	case "nonblank":
 		if strings.TrimSpace(strValue) == "" {

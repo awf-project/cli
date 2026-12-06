@@ -24,7 +24,6 @@ import (
 	infraTranscript "github.com/awf-project/cli/internal/infrastructure/transcript"
 	"github.com/awf-project/cli/internal/infrastructure/workflowpkg"
 	"github.com/awf-project/cli/internal/infrastructure/xdg"
-	"github.com/awf-project/cli/internal/interfaces/notifierwiring"
 )
 
 var (
@@ -152,7 +151,9 @@ func buildBridge(ctx context.Context) (*Bridge, *TUIInputReader, func(), error) 
 	agentAliases, aliasErr := agents.LoadAliases(projectCfg)
 	if aliasErr != nil {
 		_ = historyStore.Close()
-		return nil, nil, nopCleanup, fmt.Errorf("config error: %w", aliasErr)
+		var bridge *Bridge
+		var inputReader *TUIInputReader
+		return bridge, inputReader, nopCleanup, fmt.Errorf("config error: %w", aliasErr)
 	}
 	setupOpts := []application.SetupOption{
 		application.WithAgentAliases(agentAliases),
@@ -170,16 +171,8 @@ func buildBridge(ctx context.Context) (*Bridge, *TUIInputReader, func(), error) 
 			application.WithPluginState(pluginResult.Service),
 			application.WithPluginService(pluginResult.Service),
 		)
-		pluginProviders := application.PluginProviders{
-			Operations: notifierwiring.ComposeOperationProvider(
-				notifierwiring.Settings{
-					Backend:        projectCfg.Notifier.Backend,
-					DefaultChannel: projectCfg.Notifier.DefaultChannel,
-				},
-				pluginResult.Service.IsPluginEnabled("notifier"),
-				pluginResult.Manager,
-			),
-		}
+		operationProvider := pluginResult.Manager
+		pluginProviders := application.PluginProviders{Operations: operationProvider}
 		if pluginResult.RPCManager != nil {
 			pluginProviders.Validators = pluginResult.RPCManager.ValidatorProvider(0)
 			pluginProviders.StepTypes = pluginResult.RPCManager.StepTypeProvider(logger)

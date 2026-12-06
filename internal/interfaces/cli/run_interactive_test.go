@@ -5,11 +5,15 @@ package cli_test
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/awf-project/cli/internal/application"
+	"github.com/awf-project/cli/internal/domain/pluginmodel"
+	"github.com/awf-project/cli/internal/domain/ports"
 	"github.com/awf-project/cli/internal/interfaces/cli"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -195,6 +199,95 @@ states:
 			}
 		})
 	}
+}
+
+func TestInteractivePreviewCancellationDoesNotStartNotifierOrAdapter(t *testing.T) {
+	_, storagePath, workflowPath := setupAutonomousNotifierWorkflow(t, "preview-payload-canary")
+	var providerConstruction, adapterStart, dispatch int
+
+	cmd := cli.NewRootCommand(cli.WithPluginSystemInitializer(
+		func(_ context.Context, _ *cli.Config, logger ports.Logger) (*cli.PluginSystemResult, error) {
+			providerConstruction++
+			adapterStart++
+			return &cli.PluginSystemResult{
+				Service: application.NewPluginService(nil, nil, logger),
+				Manager: &autonomousNotifierProvider{
+					result:    &pluginmodel.OperationResult{Success: true},
+					onExecute: func() { dispatch++ },
+				},
+				Cleanup: func() {},
+			}, nil
+		},
+	))
+	var output bytes.Buffer
+	cmd.SetOut(&output)
+	cmd.SetErr(&output)
+	cmd.SetIn(strings.NewReader("s\na\n"))
+	cmd.SetArgs([]string{"--storage", storagePath, "--no-color", "run", workflowPath, "--interactive"})
+
+	require.NoError(t, cmd.Execute())
+	assert.Zero(t, providerConstruction, "preview cancellation must not construct the notifier provider")
+	assert.Zero(t, adapterStart, "preview cancellation must not start the notifier adapter")
+	assert.Zero(t, dispatch, "preview cancellation must not dispatch notifier.send")
+	assert.Contains(t, output.String(), "Type: operation")
+	assert.NotContains(t, output.String(), "preview-payload-canary")
+	assert.NotContains(t, output.String(), "default_channel")
+}
+
+func TestInteractivePreviewConfirmationStartsNotifierOnce(t *testing.T) {
+	_, storagePath, workflowPath := setupAutonomousNotifierWorkflow(t, "confirmed-payload")
+	workflowData, err := os.ReadFile(workflowPath)
+	require.NoError(t, err)
+	workflowData = bytes.Replace(
+		workflowData,
+		[]byte("    on_success: done\n  done:"),
+		[]byte("    on_success: verify\n  verify:\n    type: step\n    command: 'echo \"{{states.send.Response.receipt}}\"'\n    on_success: done\n  done:"),
+		1,
+	)
+	// workflowPath is created beneath the test-owned temporary directory.
+	require.NoError(t, os.WriteFile(workflowPath, workflowData, 0o600)) //nolint:gosec // Controlled test fixture path.
+	executor := &interactiveResultExecutor{}
+	var providerConstruction, adapterStart, dispatch int
+	provider := &autonomousNotifierProvider{
+		result: &pluginmodel.OperationResult{Success: true, Outputs: map[string]any{"receipt": "confirmed-result"}},
+		onExecute: func() {
+			dispatch++
+		},
+	}
+
+	cmd := cli.NewRootCommand(cli.WithCommandExecutor(executor), cli.WithPluginSystemInitializer(
+		func(_ context.Context, _ *cli.Config, logger ports.Logger) (*cli.PluginSystemResult, error) {
+			providerConstruction++
+			adapterStart++
+			return &cli.PluginSystemResult{
+				Service: application.NewPluginService(nil, nil, logger),
+				Manager: provider,
+				Cleanup: func() {},
+			}, nil
+		},
+	))
+	cmd.SetIn(strings.NewReader("c\nc\nc\n"))
+	cmd.SetArgs([]string{"--storage", storagePath, "--no-color", "run", workflowPath, "--interactive"})
+
+	require.NoError(t, cmd.Execute())
+	assert.Equal(t, 1, providerConstruction, "confirmation must construct the shared notifier lifecycle once")
+	assert.Equal(t, 1, adapterStart, "confirmation must start the notifier adapter once")
+	assert.Equal(t, 1, dispatch, "confirmation must dispatch notifier.send once")
+	calls, _, _ := provider.snapshot()
+	require.Len(t, calls, 1)
+	assert.Equal(t, "notifier.send", calls[0].name)
+	assert.Equal(t, "confirmed-payload", calls[0].inputs["text"])
+	require.Len(t, executor.programs, 2)
+	assert.Equal(t, `echo "confirmed-result"`, executor.programs[1])
+}
+
+type interactiveResultExecutor struct {
+	programs []string
+}
+
+func (e *interactiveResultExecutor) Execute(_ context.Context, command *ports.Command) (*ports.CommandResult, error) {
+	e.programs = append(e.programs, command.Program)
+	return &ports.CommandResult{ExitCode: 0}, nil
 }
 
 func TestRunCommand_PromptResolution(t *testing.T) {

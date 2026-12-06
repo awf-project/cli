@@ -28,7 +28,6 @@ import (
 	"github.com/awf-project/cli/internal/infrastructure/roles"
 	"github.com/awf-project/cli/internal/infrastructure/store"
 	"github.com/awf-project/cli/internal/infrastructure/workflowpkg"
-	"github.com/awf-project/cli/internal/interfaces/notifierwiring"
 	"github.com/awf-project/cli/pkg/display"
 )
 
@@ -100,15 +99,12 @@ func runACPServe(ctx context.Context, _ Deps, configPath string) error {
 	// Project config is best-effort for a long-running server (missing/invalid config must
 	// not prevent serving). Notification defaults remain empty when it cannot be loaded.
 	notifyBackend := ""
-	notifierSettings := notifierwiring.Settings{}
 	projectCfg, projErr := loadProjectConfig(logger)
 	if projErr != nil {
 		logger.Warn("acp-serve: project config not loaded, using defaults", "error", projErr)
 		projectCfg = nil
 	} else if projectCfg != nil {
 		notifyBackend = projectCfg.Notify.DefaultBackend
-		notifierSettings.Backend = projectCfg.Notifier.Backend
-		notifierSettings.DefaultChannel = projectCfg.Notifier.DefaultChannel
 	}
 	// Agent aliases are best-effort too: a broken alias file is reported and the server starts without aliases.
 	agentAliases, aliasErr := agents.LoadAliases(projectCfg)
@@ -148,13 +144,8 @@ func runACPServe(ctx context.Context, _ Deps, configPath string) error {
 		application.WithPluginState(pluginResult.Service),
 		application.WithPluginService(pluginResult.Service),
 	}
-	pluginProviders := application.PluginProviders{
-		Operations: notifierwiring.ComposeOperationProvider(
-			notifierSettings,
-			pluginResult.Service.IsPluginEnabled("notifier"),
-			pluginResult.Manager,
-		),
-	}
+	operationProvider := pluginResult.Manager
+	pluginProviders := application.PluginProviders{Operations: operationProvider}
 	if pluginResult.RPCManager != nil {
 		pluginProviders.Validators = pluginResult.RPCManager.ValidatorProvider(0)
 		pluginProviders.StepTypes = pluginResult.RPCManager.StepTypeProvider(logger)
@@ -218,7 +209,7 @@ func runACPServe(ctx context.Context, _ Deps, configPath string) error {
 	// (via buildACPSessionWiring) and stored on each ACPSession through ensureSessionWiring — that is what
 	// gives concurrent sessions on the same workflow distinct state paths (SC-003). This server-level
 	// facade is installed as the facade-mode flag and as a real fallback for the (production-
-	// unreachable) case where a session has no per-session facade; HandleSessionPrompt always
+	// defensive case where a session has no per-session facade; HandleSessionPrompt always
 	// prefers session.getFacade() for dispatch. Built best-effort: if construction fails, s.facade
 	// stays nil and the facade-mode gate refuses session/prompt (session/new and command discovery
 	// still work) — there is no longer a legacy runner fallback (deleted in T077).
@@ -333,10 +324,16 @@ type acpSessionWiring struct {
 // buildACPSessionFactory returns the ACPRunnerFactory installed on the session service.
 // Each invocation builds a fresh, self-contained set of session-scoped I/O components.
 func buildACPSessionFactory(deps *acpSessionFactoryDeps) application.ACPRunnerFactory {
-	return func(sessionID string) (application.ACPInputResponder, *atomic.Bool, func(), ports.WorkflowFacade, error) {
+	return func(sessionID string) (
+		reader application.ACPInputResponder,
+		streamed *atomic.Bool,
+		cleanup func(),
+		facade ports.WorkflowFacade,
+		err error,
+	) {
 		w, err := buildACPSessionWiring(deps, sessionID)
 		if err != nil {
-			return nil, nil, nil, nil, err
+			return
 		}
 		return w.reader, w.streamed, w.cleanup, w.facade, nil
 	}
@@ -468,13 +465,14 @@ func buildACPServerFacade(
 	baseOpts []application.SetupOption,
 	appCfg *Config,
 	logger ports.Logger,
-) (ports.WorkflowFacade, func(), error) {
+) (facade ports.WorkflowFacade, cleanup func(), err error) {
 	serverStateDir := filepath.Join(appCfg.StoragePath, "acp-server-state")
 	stateStore := store.NewJSONStore(serverStateDir)
 
 	res, err := application.NewExecutionSetup(repo, stateStore, shellExecutor, logger, baseOpts...).Build(signalCtx)
 	if err != nil {
-		return nil, nil, fmt.Errorf("build server facade: %w", err)
+		err = fmt.Errorf("build server facade: %w", err)
+		return
 	}
 	// Make pack workflows runnable through the server-level facade too, mirroring the per-session
 	// wiring; the discoverer is the same as the one used for available-command discovery.
@@ -483,7 +481,7 @@ func buildACPServerFacade(
 	// Wire the resolver (as for per-session facades) so the server-level fallback facade can
 	// actually resolve and run the dispatched workflow rather than silently no-opping.
 	resolver := application.NewResolver(workflowpkg.NewPackDiscovererAdapter(workflowPackSearchDirs()), repo)
-	facade := application.NewAdapter(
+	facade = application.NewAdapter(
 		res.WorkflowSvc,
 		res.ExecService,
 		res.HistorySvc,

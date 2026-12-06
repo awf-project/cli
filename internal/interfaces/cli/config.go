@@ -12,7 +12,6 @@ import (
 	"github.com/awf-project/cli/internal/infrastructure/agents"
 	"github.com/awf-project/cli/internal/infrastructure/analyzer"
 	"github.com/awf-project/cli/internal/infrastructure/expression"
-	"github.com/awf-project/cli/internal/infrastructure/pluginmgr"
 	"github.com/awf-project/cli/internal/infrastructure/repository"
 	"github.com/awf-project/cli/internal/infrastructure/skills"
 	"github.com/awf-project/cli/internal/infrastructure/store"
@@ -20,7 +19,6 @@ import (
 	"github.com/awf-project/cli/internal/infrastructure/workflowpkg"
 	"github.com/awf-project/cli/internal/infrastructure/xdg"
 	"github.com/awf-project/cli/internal/interfaces/cli/ui"
-	"github.com/awf-project/cli/internal/interfaces/notifierwiring"
 )
 
 // OutputMode defines how command output is displayed.
@@ -61,22 +59,23 @@ func ParseOutputMode(s string) (OutputMode, error) {
 
 // Config holds CLI configuration.
 type Config struct {
-	ExecutionSetupOptions []application.SetupOption
-	CommandExecutor       ports.CommandExecutor
-	DiscoveredOperations  ports.OperationProvider
-	Verbose               bool
-	Quiet                 bool
-	NoColor               bool
-	NoHints               bool
-	OutputMode            OutputMode
-	OutputFormat          ui.OutputFormat
-	LogLevel              string
-	ConfigPath            string
-	StoragePath           string
-	PluginsDir            string // Override plugin discovery directory (empty = use BuildPluginPaths)
-	OtelExporter          string
-	OtelServiceName       string
-	Facade                ports.WorkflowFacade // nil until wired via NewRootCommandWithFacade or main.go
+	ExecutionSetupOptions   []application.SetupOption
+	CommandExecutor         ports.CommandExecutor
+	DiscoveredOperations    ports.OperationProvider
+	pluginSystemInitializer PluginSystemInitializer
+	Verbose                 bool
+	Quiet                   bool
+	NoColor                 bool
+	NoHints                 bool
+	OutputMode              OutputMode
+	OutputFormat            ui.OutputFormat
+	LogLevel                string
+	ConfigPath              string
+	StoragePath             string
+	PluginsDir              string // Override plugin discovery directory (empty = use BuildPluginPaths)
+	OtelExporter            string
+	OtelServiceName         string
+	Facade                  ports.WorkflowFacade // nil until wired via NewRootCommandWithFacade or main.go
 }
 
 type facadeBuilder func(*Config) (ports.WorkflowFacade, func())
@@ -176,17 +175,7 @@ func buildFacade(cfg *Config) (facade ports.WorkflowFacade, cleanup func()) {
 	builtins := application.NewBuiltinOperationProvider(
 		logger, application.NotifyConfig{DefaultBackend: projectCfg.Notify.DefaultBackend},
 	)
-	notifierProvider := notifierwiring.ComposeOperationProvider(
-		notifierwiring.Settings{
-			Backend:        projectCfg.Notifier.Backend,
-			DefaultChannel: projectCfg.Notifier.DefaultChannel,
-		},
-		true,
-		nil,
-	)
-	workflowSvc.SetPluginOperationProvider(
-		pluginmgr.NewCompositeOperationProvider(builtins, notifierProvider),
-	)
+	workflowSvc.SetPluginOperationProvider(builtins)
 	workflowSvc.SetSkillRepository(skills.NewFilesystemSkillRepository(&cliLogger{silent: cfg.Quiet}))
 	workflowSvc.SetAgentPluginRegistry(agents.NewClaudePluginRegistry())
 
@@ -239,10 +228,9 @@ func buildValidationFacadeWithDependencies(cfg *Config, deps validationFacadeDep
 	if pluginCleanup == nil {
 		pluginCleanup = noop
 	}
-	projectCfg, err := loadProjectConfig(logger)
-	if err != nil {
+	if _, configErr := loadProjectConfig(logger); configErr != nil {
 		pluginCleanup()
-		return nil, noop, err
+		return nil, noop, configErr
 	}
 	historyStore, err := deps.openHistory(filepath.Join(cfg.StoragePath, "history.db"))
 	if err != nil {
@@ -259,10 +247,6 @@ func buildValidationFacadeWithDependencies(cfg *Config, deps validationFacadeDep
 		plugins.Service,
 		plugins.Manager,
 		logger,
-		notifierwiring.Settings{
-			Backend:        projectCfg.Notifier.Backend,
-			DefaultChannel: projectCfg.Notifier.DefaultChannel,
-		},
 	))
 	if plugins.RPCManager != nil {
 		workflowSvc.SetValidatorProvider(plugins.RPCManager.ValidatorProvider(0))
