@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,7 +30,7 @@ func TestMain(m *testing.M) {
 		}
 		appendValidationLifecycleRecord("start")
 		sdk.Serve(&validationOperationPlugin{BasePlugin: sdk.BasePlugin{
-			PluginName:    "awf-plugin-validation-test",
+			PluginName:    filepath.Base(os.Args[0]),
 			PluginVersion: "1.0.0",
 		}})
 		appendValidationLifecycleRecord("exit")
@@ -44,7 +45,12 @@ type validationOperationPlugin struct {
 	sdk.BasePlugin
 }
 
-func (*validationOperationPlugin) Operations() []string {
+func (p *validationOperationPlugin) Operations() []string {
+	if p.PluginName == validationPluginName {
+		if configured := os.Getenv("AWF_VALIDATION_OPERATIONS"); configured != "" {
+			return strings.Split(configured, ",")
+		}
+	}
 	return []string{"echo", "send"}
 }
 

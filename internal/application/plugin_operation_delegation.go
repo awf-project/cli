@@ -229,7 +229,7 @@ func (d *PluginOperationDelegator) executeDelegatedOperation(
 	}
 	return nil, newDelegationError(
 		domainerrors.ErrorCodeExecutionPluginDelegationTargetUnavailable,
-		"plugin delegation target is unavailable",
+		"delegation target is unavailable",
 		err,
 	)
 }

@@ -20,6 +20,18 @@ type PluginSystemResult struct {
 	Cleanup        func()
 }
 
+// PluginSystemInitializer constructs the command-scoped plugin system. The
+// default is initPluginSystem; embedded hosts and focused lifecycle tests can
+// provide their own initializer without changing the command constructors.
+type PluginSystemInitializer func(context.Context, *Config, ports.Logger) (*PluginSystemResult, error)
+
+func initializePluginSystem(ctx context.Context, cfg *Config, logger ports.Logger) (*PluginSystemResult, error) {
+	if cfg.pluginSystemInitializer != nil {
+		return cfg.pluginSystemInitializer(ctx, cfg, logger)
+	}
+	return initPluginSystem(ctx, cfg, logger)
+}
+
 // initPluginSystem initializes the plugin infrastructure for workflow execution.
 // Returns a PluginSystemResult containing the PluginService and a cleanup function.
 // The cleanup function must be deferred to ensure proper plugin shutdown.
@@ -143,12 +155,6 @@ func registerBuiltins(svc *application.PluginService, version string) {
 	})
 	svc.RegisterBuiltin("notify", "Notification operation provider", version, []string{
 		"notify.send",
-	})
-	svc.RegisterBuiltin("notifier", "Notifier operation provider", version, []string{
-		"notifier.send",
-		"notifier.update",
-		"notifier.react",
-		"notifier.upload",
 	})
 	svc.RegisterBuiltin("http", "HTTP operation provider", version, []string{
 		"http.request",

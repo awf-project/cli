@@ -75,7 +75,7 @@ func TestBuildBridge_ReturnsNonNilBridge(t *testing.T) {
 	assert.NotNil(t, bridge.workflows, "bridge must have a workflow lister")
 }
 
-func TestBuildBridge_InstallsNotifierWithoutExternalPlugins(t *testing.T) {
+func TestBuildBridge_DoesNotSynthesizeNotifierWithoutExternalPlugins(t *testing.T) {
 	root := t.TempDir()
 	t.Chdir(root)
 	t.Setenv("XDG_DATA_HOME", filepath.Join(root, "xdg-data"))
@@ -107,7 +107,21 @@ states:
 
 	require.NoError(t, err)
 	require.NotNil(t, bridge)
-	assert.NoError(t, bridge.workflows.ValidateWorkflow(context.Background(), "notify"))
+	assert.Error(t, bridge.workflows.ValidateWorkflow(context.Background(), "notify"))
+}
+
+func TestTUICommandValidatesTerminalBeforeStartingInfrastructure(t *testing.T) {
+	cmd := NewCommand()
+	require.NotNil(t, cmd)
+	assert.Equal(t, "tui", cmd.Use)
+	assert.NotEmpty(t, cmd.Short)
+	require.NotNil(t, cmd.RunE)
+	terminalRoot := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", filepath.Join(terminalRoot, "must-not-exist"))
+	t.Setenv("TERM", "")
+	require.ErrorIs(t, runTUI(cmd), errNoTerminal)
+	_, statErr := os.Stat(filepath.Join(terminalRoot, "must-not-exist"))
+	assert.ErrorIs(t, statErr, os.ErrNotExist, "terminal validation must precede infrastructure construction")
 }
 
 func TestBuildWorkflowPaths_IncludesLocalAndGlobal(t *testing.T) {

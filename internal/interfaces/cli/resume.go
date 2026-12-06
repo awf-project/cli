@@ -19,7 +19,6 @@ import (
 	"github.com/awf-project/cli/internal/infrastructure/store"
 	"github.com/awf-project/cli/internal/infrastructure/xdg"
 	"github.com/awf-project/cli/internal/interfaces/cli/ui"
-	"github.com/awf-project/cli/internal/interfaces/notifierwiring"
 	"github.com/google/uuid"
 	"github.com/spf13/cobra"
 )
@@ -278,7 +277,7 @@ func buildResumeFacade(cmd *cobra.Command, cfg *Config, formatter *ui.Formatter)
 	// Initialize the plugin system, as `run` does. Without it the operation registry only holds the built-ins, and the
 	// operation validation that precedes a resume rejects every step that calls a plugin operation ("operation ... not
 	// found in step ..."), although the same workflow ran.
-	pluginResult, pluginErr := initPluginSystem(ctx, cfg, logger)
+	pluginResult, pluginErr := initializePluginSystem(ctx, cfg, logger)
 	if pluginErr != nil {
 		err = fmt.Errorf("failed to initialize plugins: %w", pluginErr)
 		return
@@ -296,16 +295,8 @@ func buildResumeFacade(cmd *cobra.Command, cfg *Config, formatter *ui.Formatter)
 			return resolvePackWorkflow(ctx, packName, workflowName, xdg.LocalWorkflowPacksDir(), xdg.AWFWorkflowPacksDir())
 		}),
 	}
-	pluginProviders := application.PluginProviders{
-		Operations: notifierwiring.ComposeOperationProvider(
-			notifierwiring.Settings{
-				Backend:        projectCfg.Notifier.Backend,
-				DefaultChannel: projectCfg.Notifier.DefaultChannel,
-			},
-			pluginResult.Service.IsPluginEnabled("notifier"),
-			discoveredOperationProvider(cfg, pluginResult),
-		),
-	}
+	operationProvider := discoveredOperationProvider(cfg, pluginResult)
+	pluginProviders := application.PluginProviders{Operations: operationProvider}
 	if pluginResult.RPCManager != nil {
 		pluginProviders.Validators = pluginResult.RPCManager.ValidatorProvider(0)
 		pluginProviders.StepTypes = pluginResult.RPCManager.StepTypeProvider(logger)

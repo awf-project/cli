@@ -28,7 +28,6 @@ import (
 	"github.com/awf-project/cli/internal/infrastructure/workflowpkg"
 	"github.com/awf-project/cli/internal/infrastructure/xdg"
 	"github.com/awf-project/cli/internal/interfaces/cli/ui"
-	"github.com/awf-project/cli/internal/interfaces/notifierwiring"
 	"github.com/awf-project/cli/pkg/interpolation"
 	"github.com/google/uuid"
 	"github.com/spf13/cobra"
@@ -319,7 +318,7 @@ func runWorkflow(cmd *cobra.Command, cfg *Config, workflowName string, inputFlag
 	var pluginResult *PluginSystemResult
 	if !skipPlugins {
 		var initErr error
-		pluginResult, initErr = initPluginSystem(ctx, cfg, logger)
+		pluginResult, initErr = initializePluginSystem(ctx, cfg, logger)
 		if initErr != nil {
 			return fmt.Errorf("failed to initialize plugins: %w", initErr)
 		}
@@ -392,16 +391,8 @@ func runWorkflow(cmd *cobra.Command, cfg *Config, workflowName string, inputFlag
 			application.WithPluginState(pluginResult.Service),
 			application.WithPluginService(pluginResult.Service),
 		)
-		pluginProviders := application.PluginProviders{
-			Operations: notifierwiring.ComposeOperationProvider(
-				notifierwiring.Settings{
-					Backend:        projectCfg.Notifier.Backend,
-					DefaultChannel: projectCfg.Notifier.DefaultChannel,
-				},
-				pluginResult.Service.IsPluginEnabled("notifier"),
-				discoveredOperationProvider(cfg, pluginResult),
-			),
-		}
+		operationProvider := discoveredOperationProvider(cfg, pluginResult)
+		pluginProviders := application.PluginProviders{Operations: operationProvider}
 		if pluginResult.RPCManager != nil {
 			pluginProviders.Validators = pluginResult.RPCManager.ValidatorProvider(0)
 			pluginProviders.StepTypes = pluginResult.RPCManager.StepTypeProvider(logger)
@@ -534,7 +525,7 @@ func runDryRun(cmd *cobra.Command, cfg *Config, workflowName string, inputFlags 
 // it here from the interface layer (an arch-permitted interfaces-cli -> application edge,
 // matching the pre-F108 design) so interactive runs regain full parity. Non-interactive
 // run/resume/run-step paths remain facade-routed.
-func runInteractive(cmd *cobra.Command, cfg *Config, workflowName string, inputFlags, breakpointFlags []string, _ bool) error {
+func runInteractive(cmd *cobra.Command, cfg *Config, workflowName string, inputFlags, breakpointFlags []string, skipPlugins bool) error {
 	// Parse inputs
 	inputs, err := parseInputFlags(inputFlags)
 	if err != nil {
@@ -571,7 +562,10 @@ func runInteractive(cmd *cobra.Command, cfg *Config, workflowName string, inputF
 	// Initialize dependencies
 	repo, workflowName := newWorkflowRepositoryForIdentifier(workflowName)
 	stateStore := store.NewJSONStore(cfg.StoragePath + "/states")
-	shellExecutor := executor.NewShellExecutor()
+	var shellExecutor ports.CommandExecutor = executor.NewShellExecutor()
+	if cfg.CommandExecutor != nil {
+		shellExecutor = cfg.CommandExecutor
+	}
 	logger := &cliLogger{
 		formatter: formatter,
 		verbose:   cfg.Verbose,
@@ -611,6 +605,16 @@ func runInteractive(cmd *cobra.Command, cfg *Config, workflowName string, inputF
 	templateSvc := application.NewTemplateService(templateRepo, logger)
 	interactiveExec.SetTemplateService(templateSvc)
 	interactiveExec.SetAWFPaths(xdg.AWFPaths())
+	if !skipPlugins {
+		interactiveExec.SetOperationProviderFactory(func(ctx context.Context) (ports.OperationProvider, func(), error) {
+			pluginResult, initErr := initializePluginSystem(ctx, cfg, logger)
+			if initErr != nil {
+				return nil, nil, fmt.Errorf("failed to initialize plugins: %w", initErr)
+			}
+			provider := discoveredOperationProvider(cfg, pluginResult)
+			return provider, pluginResult.Cleanup, nil
+		})
+	}
 
 	// Set breakpoints if specified (nil/empty => pause at every step).
 	if len(breakpoints) > 0 {
@@ -744,6 +748,8 @@ func categorizeError(err error) int {
 	errStr := err.Error()
 
 	switch {
+	case strings.Contains(errStr, "EXECUTION.PLUGIN."):
+		return ExitExecution
 	case strings.Contains(errStr, "not found"):
 		return ExitUser
 	case strings.Contains(errStr, "invalid"):
@@ -933,7 +939,7 @@ func runSingleStep(
 	var pluginResult *PluginSystemResult
 	if !skipPlugins {
 		var initErr error
-		pluginResult, initErr = initPluginSystem(ctx, cfg, logger)
+		pluginResult, initErr = initializePluginSystem(ctx, cfg, logger)
 		if initErr != nil {
 			return fmt.Errorf("failed to initialize plugins: %w", initErr)
 		}
@@ -979,16 +985,8 @@ func runSingleStep(
 			application.WithPluginState(pluginResult.Service),
 			application.WithPluginService(pluginResult.Service),
 		)
-		pluginProviders := application.PluginProviders{
-			Operations: notifierwiring.ComposeOperationProvider(
-				notifierwiring.Settings{
-					Backend:        projectCfg.Notifier.Backend,
-					DefaultChannel: projectCfg.Notifier.DefaultChannel,
-				},
-				pluginResult.Service.IsPluginEnabled("notifier"),
-				discoveredOperationProvider(cfg, pluginResult),
-			),
-		}
+		operationProvider := discoveredOperationProvider(cfg, pluginResult)
+		pluginProviders := application.PluginProviders{Operations: operationProvider}
 		if pluginResult.RPCManager != nil {
 			pluginProviders.Validators = pluginResult.RPCManager.ValidatorProvider(0)
 			pluginProviders.StepTypes = pluginResult.RPCManager.StepTypeProvider(logger)

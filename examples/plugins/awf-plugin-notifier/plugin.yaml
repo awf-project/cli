@@ -1,0 +1,11 @@
+name: notifier
+version: 1.0.0
+description: Broker-aware notification operation router
+awf_version: ">=0.13.0"
+author: AWF Project
+license: MIT
+capabilities:
+  - operations
+  - delegation
+delegation:
+  allow: []

@@ -597,7 +597,6 @@ func (s *WorkflowService) validateOperationStep(stepName string, step *workflow.
 	)
 	failures = slices.Concat(failures, referenceErrors)
 	validationSchema := staticOperationSchema(schema, deferredFields, missingFields)
-
 	findings, validationErr := operation.ValidateInputsDetailed(validationSchema, resolved)
 	fieldPaths := operationFindingPaths(stepName, findings, missingFields)
 	if len(fieldPaths) > 0 {
@@ -821,7 +820,10 @@ func operationValidationError(
 	cause error,
 ) error {
 	message := fmt.Sprintf("invalid inputs for operation %q in step %q", operationName, stepName)
+	var delegationErr *domerrors.StructuredError
 	switch {
+	case errors.As(cause, &delegationErr) && strings.HasPrefix(string(delegationErr.Code), "EXECUTION.PLUGIN."):
+		message = string(delegationErr.Code) + ": " + delegationErr.Message
 	case errors.Is(cause, operation.ErrOperationNotFound):
 		message = fmt.Sprintf("operation %q not found in step %q", operationName, stepName)
 	case len(requiredFields) > 0:

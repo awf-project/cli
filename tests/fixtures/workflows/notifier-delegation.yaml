@@ -1,0 +1,21 @@
+name: notifier-delegation
+version: "1.0"
+inputs:
+  - name: backend
+    type: string
+    required: true
+  - name: message
+    type: string
+    required: true
+states:
+  initial: send
+  send:
+    type: operation
+    operation: notifier.send
+    inputs:
+      backend: "{{inputs.backend}}"
+      text: "{{inputs.message}}"
+    on_success: done
+  done:
+    type: terminal
+    status: success

@@ -1102,6 +1102,7 @@ func TestDelegatedOperationCleansScopesAfterErrorCancellationDeadlineAndPanic(t 
 		)
 
 		requireDelegationTestError(t, err, domainerrors.ErrorCodeExecutionPluginDelegationTargetUnavailable)
+		assert.Equal(t, "delegation target is unavailable", err.Error())
 		assert.ErrorIs(t, err, providerErr)
 		assert.Equal(t, 1, delegationTestScopeCount(fixture.delegator))
 		fixture.delegator.removeScope(parentID)
