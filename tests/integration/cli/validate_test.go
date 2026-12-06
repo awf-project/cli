@@ -1,6 +1,7 @@
 //go:build integration
 
 // Feature: 354
+// Feature: F113
 package cli_test
 
 import (
@@ -17,6 +18,7 @@ import (
 	"github.com/awf-project/cli/internal/domain/ports"
 	"github.com/awf-project/cli/internal/infrastructure/pluginmgr"
 	"github.com/awf-project/cli/internal/interfaces/cli"
+	"github.com/awf-project/cli/pkg/plugin/sdk"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -93,7 +95,7 @@ capabilities:
 	assert.NotContains(t, negativeDiagnostic, "USER.MCP_PROXY.UNKNOWN_PLUGIN")
 }
 
-func TestValidateCommand_OwnsDiscoveredNotifierAdapterLifecycle(t *testing.T) {
+func TestValidateCommandPreservesNotifierSchemasWhenPluginsAreSkipped(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping integration test")
 	}
@@ -101,12 +103,15 @@ func TestValidateCommand_OwnsDiscoveredNotifierAdapterLifecycle(t *testing.T) {
 	root := t.TempDir()
 	pluginsDir := filepath.Join(root, "plugins")
 	pluginDir := filepath.Join(pluginsDir, validationPluginName)
+	notifierPluginDir := filepath.Join(pluginsDir, "notifier")
 	workflowsDir := filepath.Join(root, "workflows")
 	storageDir := filepath.Join(root, "storage")
 	require.NoError(t, os.MkdirAll(pluginDir, 0o755))
+	require.NoError(t, os.MkdirAll(notifierPluginDir, 0o755))
 	require.NoError(t, os.MkdirAll(workflowsDir, 0o755))
 	require.NoError(t, os.MkdirAll(filepath.Join(root, ".awf"), 0o755))
 	installCurrentTestExecutable(t, filepath.Join(pluginDir, validationPluginName))
+	installCurrentTestExecutable(t, filepath.Join(notifierPluginDir, "notifier"))
 	const adapterCredentialCanary = "adapter-credential-output-canary"
 	require.NoError(t, os.WriteFile(filepath.Join(pluginDir, "plugin.yaml"), []byte(`name: awf-plugin-validation-test
 version: 1.0.0
@@ -118,18 +123,31 @@ config:
     type: string
     default: adapter-credential-output-canary
 `), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(notifierPluginDir, "plugin.yaml"), []byte(`name: notifier
+version: 1.0.0
+awf_version: ">=0.1.0"
+capabilities:
+  - operations
+  - delegation
+delegation:
+  allow:
+    - awf-plugin-validation-test.send
+`), 0o600))
 
-	repoRoot, err := findRepoRoot()
-	require.NoError(t, err)
-	fixture := string(requireReadFile(t, filepath.Join(repoRoot, "tests", "fixtures", "workflows", "http-get-test.yaml")))
-	fixture = strings.Replace(fixture, "name: http-get-test", "name: notifier-validation", 1)
-	fixture = strings.Replace(fixture, "operation: http.request", "operation: notifier.send", 1)
-	fixture = strings.Replace(
-		fixture,
-		"      method: GET\n      url: \"{{inputs.url}}\"",
-		"      text: workflow-text-output-canary\n      rich:\n        marker: workflow-rich-output-canary",
-		1,
-	)
+	const fixture = `name: notifier-validation
+version: "1.0.0"
+states:
+  initial: notify
+  notify:
+    type: operation
+    operation: notifier.send
+    inputs:
+      text: workflow-text-output-canary
+    on_success: done
+  done:
+    type: terminal
+    status: success
+`
 	workflowPath := filepath.Join(workflowsDir, "notifier-validation.yaml")
 	require.NoError(t, os.WriteFile(workflowPath, []byte(fixture), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(root, ".awf", "config.yaml"), []byte(`notifier:
@@ -182,7 +200,7 @@ config:
 	require.NoError(t, hostLog.Sync())
 	hostLogContents, readErr := os.ReadFile(hostLog.Name()) //nolint:gosec // test-owned host-log destination
 	require.NoError(t, readErr)
-	for _, canary := range []string{"workflow-text-output-canary", "workflow-rich-output-canary", "notifier-channel-output-canary", adapterCredentialCanary} {
+	for _, canary := range []string{"workflow-text-output-canary", "notifier-channel-output-canary", adapterCredentialCanary} {
 		assert.NotContains(t, stdout.String(), canary)
 		assert.NotContains(t, stderr.String(), canary)
 		assert.NotContains(t, string(hostLogContents), canary)
@@ -205,11 +223,46 @@ config:
 		assert.Equal(t, "Workflow 'notifier-validation' is valid\n", output)
 		assert.Equal(t, lifecycle, string(requireReadFile(t, lifecycleRecord)))
 	})
+
+	t.Run("normal mode rejects an unavailable target", func(t *testing.T) {
+		require.NoError(t, os.WriteFile(filepath.Join(root, ".awf", "config.yaml"), []byte("notifier:\n  backend: unavailable\n  default_channel: validation-channel\n"), 0o600))
+		output, validateErr := executeAutoFacadeCommand(t, []string{
+			"--no-color", "--storage=" + storageDir, "validate", "notifier-validation",
+		})
+		assertValidationDelegationFailure(t, output, validateErr, sdk.DelegationErrorCodeTargetMissing, "plugin delegation target is unavailable")
+	})
+
+	t.Run("normal mode rejects a missing target operation", func(t *testing.T) {
+		require.NoError(t, os.WriteFile(filepath.Join(root, ".awf", "config.yaml"), []byte("notifier:\n  backend: awf-plugin-validation-test\n  default_channel: validation-channel\n"), 0o600))
+		t.Setenv("AWF_VALIDATION_OPERATIONS", "echo")
+		output, validateErr := executeAutoFacadeCommand(t, []string{
+			"--no-color", "--storage=" + storageDir, "validate", "notifier-validation",
+		})
+		assertValidationDelegationFailure(t, output, validateErr, sdk.DelegationErrorCodeOperationUnknown, "plugin delegation operation is unknown")
+	})
+
+	t.Run("normal mode rejects missing exact manifest permission", func(t *testing.T) {
+		require.NoError(t, os.WriteFile(workflowPath, []byte(fixture), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(notifierPluginDir, "plugin.yaml"), []byte(`name: notifier
+version: 1.0.0
+awf_version: ">=0.1.0"
+capabilities: [operations, delegation]
+delegation:
+  allow: []
+`), 0o600))
+		output, validateErr := executeAutoFacadeCommand(t, []string{
+			"--no-color", "--storage=" + storageDir, "validate", "notifier-validation",
+		})
+		assertValidationDelegationFailure(t, output, validateErr, sdk.DelegationErrorCodeDenied, "plugin delegation is denied")
+	})
 }
 
 func TestValidateCommand_ChecksNotifierBackend(t *testing.T) {
 	const workflow = `name: notifier-backend-validation
 version: "1.0.0"
+inputs:
+  - name: backend
+    type: string
 states:
   initial: send
   send:
@@ -223,37 +276,63 @@ states:
     type: terminal
     status: success
 `
+	root := t.TempDir()
+	pluginsDir := filepath.Join(root, "plugins")
+	targetDir := filepath.Join(pluginsDir, validationPluginName)
+	notifierDir := filepath.Join(pluginsDir, "notifier")
+	require.NoError(t, os.MkdirAll(targetDir, 0o755))
+	require.NoError(t, os.MkdirAll(notifierDir, 0o755))
+	installCurrentTestExecutable(t, filepath.Join(targetDir, validationPluginName))
+	installCurrentTestExecutable(t, filepath.Join(notifierDir, "awf-plugin-notifier"))
+	require.NoError(t, os.WriteFile(filepath.Join(targetDir, "plugin.yaml"), []byte(`name: awf-plugin-validation-test
+version: 1.0.0
+awf_version: ">=0.1.0"
+capabilities: [operations]
+`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(notifierDir, "plugin.yaml"), []byte(`name: notifier
+version: 1.0.0
+awf_version: ">=0.1.0"
+capabilities: [operations, delegation]
+delegation:
+  allow: [awf-plugin-validation-test.send]
+`), 0o600))
+
 	tests := []struct {
 		name         string
 		config       string
 		backendInput string
-		wantError    bool
+		wantError    string
 	}{
-		{name: "project default", config: "notifier:\n  backend: slack\n"},
-		{name: "explicit override", config: "notifier:\n  backend: x.y\n", backendInput: "slack"},
-		{name: "missing backend", config: "{}\n", wantError: true},
-		{name: "dotted explicit backend", config: "notifier:\n  backend: slack\n", backendInput: "x.y", wantError: true},
-		{name: "dotted project default", config: "notifier:\n  backend: x.y\n", wantError: true},
-		{name: "explicit null", config: "notifier:\n  backend: slack\n", backendInput: "null", wantError: true},
+		{name: "project default", config: "notifier:\n  backend: awf-plugin-validation-test\n"},
+		{name: "explicit override", config: "notifier:\n  backend: unavailable\n", backendInput: validationPluginName},
+		{name: "deferred interpolated backend", config: "{}\n", backendInput: `"{{inputs.backend}}"`},
+		{name: "missing backend", config: "{}\n", wantError: `required field "backend" is missing or empty`},
+		{name: "empty backend", config: "{}\n", backendInput: `""`, wantError: `required field "backend" is missing or empty`},
+		{name: "null backend without default", config: "{}\n", backendInput: "null", wantError: `required field "backend" is missing or empty`},
+		{name: "explicit null with default", config: "notifier:\n  backend: awf-plugin-validation-test\n", backendInput: "null", wantError: `field "backend": must be a string`},
+		{name: "wrong type backend", config: "{}\n", backendInput: "7", wantError: `field "backend": expected string, got int`},
+		{name: "dotted backend", config: "{}\n", backendInput: "x.y", wantError: `field "backend": invalid notifier-backend`},
+		{name: "reserved backend", config: "{}\n", backendInput: "notifier", wantError: `field "backend": invalid notifier-backend`},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			root := t.TempDir()
-			configPath := filepath.Join(root, "config.yaml")
+			caseRoot := t.TempDir()
+			configPath := filepath.Join(caseRoot, "config.yaml")
 			require.NoError(t, os.WriteFile(configPath, []byte(tt.config), 0o600))
 			definition := workflow
 			if tt.backendInput != "" {
 				definition = strings.Replace(workflow, "      channel:", "      backend: "+tt.backendInput+"\n      channel:", 1)
 			}
-			require.NoError(t, os.WriteFile(filepath.Join(root, "notifier-backend-validation.yaml"), []byte(definition), 0o600))
+			require.NoError(t, os.WriteFile(filepath.Join(caseRoot, "notifier-backend-validation.yaml"), []byte(definition), 0o600))
 
 			t.Setenv("AWF_CONFIG_PATH", configPath)
-			t.Setenv("AWF_WORKFLOWS_PATH", root)
-			t.Setenv("AWF_PLUGINS_PATH", filepath.Join(root, "plugins"))
-			t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "xdg-config"))
-			t.Setenv("XDG_DATA_HOME", filepath.Join(root, "xdg-data"))
-			t.Chdir(root)
+			t.Setenv("AWF_WORKFLOWS_PATH", caseRoot)
+			t.Setenv("AWF_PLUGINS_PATH", pluginsDir)
+			t.Setenv("XDG_CONFIG_HOME", filepath.Join(caseRoot, "xdg-config"))
+			t.Setenv("XDG_DATA_HOME", filepath.Join(caseRoot, "xdg-data"))
+			t.Setenv("XDG_STATE_HOME", filepath.Join(caseRoot, "xdg-state"))
+			t.Chdir(caseRoot)
 
 			for _, mode := range []struct {
 				name  string
@@ -263,20 +342,35 @@ states:
 				{name: "skip plugins", flags: []string{"--skip-plugins"}},
 			} {
 				t.Run(mode.name, func(t *testing.T) {
-					args := []string{"--no-color", "--storage=" + filepath.Join(root, "storage"), "validate", "notifier-backend-validation"}
+					args := []string{"--no-color", "--storage=" + filepath.Join(caseRoot, "storage"), "validate", "notifier-backend-validation"}
 					output, err := executeAutoFacadeCommand(t, append(args, mode.flags...))
-					if tt.wantError {
+					if tt.wantError != "" {
 						require.Error(t, err, "%s", output)
-						assert.Contains(t, output, `operation "notifier.send"`)
-						assert.Regexp(t, `inputs\.backend|required field "backend"`, output)
+						assert.Equal(t, cli.ExitWorkflow, commandExitCode(t, err))
+						assert.Contains(t, output+err.Error(), tt.wantError)
 						return
 					}
 					require.NoError(t, err, "%s", output)
-					assert.Contains(t, output, "Workflow 'notifier-backend-validation' is valid")
+					assert.Equal(t, "Workflow 'notifier-backend-validation' is valid\n", output)
 				})
 			}
 		})
 	}
+}
+
+func assertValidationDelegationFailure(
+	t *testing.T,
+	output string,
+	err error,
+	code sdk.DelegationErrorCode,
+	message string,
+) {
+	t.Helper()
+	require.Error(t, err, output)
+	assert.Equal(t, cli.ExitWorkflow, commandExitCode(t, err))
+	diagnostic := output + err.Error()
+	assert.Contains(t, diagnostic, string(code))
+	assert.Contains(t, diagnostic, message)
 }
 
 func executeAutoFacadeCommand(t *testing.T, args []string) (string, error) {

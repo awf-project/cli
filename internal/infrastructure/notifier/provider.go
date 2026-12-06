@@ -11,11 +11,21 @@ import (
 	"github.com/awf-project/cli/internal/domain/ports"
 )
 
-var _ ports.OperationProvider = (*Provider)(nil)
+var (
+	_ ports.OperationProvider = (*Provider)(nil)
+	_ ports.OperationProvider = (*schemaProvider)(nil)
+)
 
 func NewProvider(adapters ports.OperationProvider, defaultBackend, defaultChannel string) *Provider {
 	return &Provider{
 		adapters:       adapters,
+		defaultBackend: defaultBackend,
+		defaultChannel: defaultChannel,
+	}
+}
+
+func NewSchemaProvider(defaultBackend, defaultChannel string) ports.OperationProvider {
+	return &schemaProvider{
 		defaultBackend: defaultBackend,
 		defaultChannel: defaultChannel,
 	}
@@ -56,6 +66,40 @@ func (p *Provider) Execute(ctx context.Context, name string, inputs map[string]a
 		return nil, fmt.Errorf("%w: %q (adapter returned no result)", ErrAdapterUnavailable, qualifiedOperation)
 	}
 	return result, nil
+}
+
+func (p *Provider) ValidateOperation(ctx context.Context, name string, inputs map[string]any) error {
+	request, err := normalizeRequest(name, inputs, settings{backend: p.defaultBackend, channel: p.defaultChannel})
+	if err != nil {
+		return err
+	}
+	validator, ok := p.adapters.(ports.OperationValidator)
+	if !ok {
+		return nil
+	}
+	return validator.ValidateOperation(ctx, name, map[string]any{"backend": request.backend})
+}
+
+type schemaProvider struct {
+	defaultBackend string
+	defaultChannel string
+}
+
+func (p *schemaProvider) GetOperation(name string) (*pluginmodel.OperationSchema, bool) {
+	for _, schema := range operationSchemas(p.defaultBackend, p.defaultChannel) {
+		if schema.Name == name {
+			return schema, true
+		}
+	}
+	return nil, false
+}
+
+func (p *schemaProvider) ListOperations() []*pluginmodel.OperationSchema {
+	return operationSchemas(p.defaultBackend, p.defaultChannel)
+}
+
+func (p *schemaProvider) Execute(context.Context, string, map[string]any) (*pluginmodel.OperationResult, error) {
+	return nil, pluginmodel.ErrNotImplemented
 }
 
 func isNilProvider(provider ports.OperationProvider) bool {

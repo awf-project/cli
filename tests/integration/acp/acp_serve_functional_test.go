@@ -1,6 +1,7 @@
 //go:build integration && !windows
 
 // Feature: F105
+// Feature: F113
 // Functional tests for ACP server migration to acp-go-sdk.
 // These tests validate the server's core behavior: startup, workflow execution,
 // signal handling, and graceful shutdown using the new SDK-based implementation.
@@ -17,11 +18,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/awf-project/cli/internal/domain/workflow"
+	"github.com/awf-project/cli/internal/infrastructure/store"
+	pluginsdk "github.com/awf-project/cli/pkg/plugin/sdk"
 	sdk "github.com/coder/acp-go-sdk"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -139,10 +144,13 @@ func TestACPServerDispatchesNotifierThroughDiscoveredAdapter(t *testing.T) {
 	workflowDir := filepath.Join(root, "workflows")
 	pluginDir := filepath.Join(root, "plugins")
 	recordPath := filepath.Join(root, "adapter-record.jsonl")
+	lifecyclePath := filepath.Join(root, "plugin-lifecycle.jsonl")
+	errorRecordPath := filepath.Join(root, "notifier-errors.jsonl")
 	adapterExitPath := filepath.Join(root, "adapter-exit.json")
 	hostLogPath := filepath.Join(root, "host-audit.jsonl")
 	require.NoError(t, os.MkdirAll(workflowDir, 0o700))
 	pluginID := installACPRecordingAdapter(t, root, pluginDir, recordPath, credentialCanary)
+	installACPAutonomousNotifier(t, pluginDir, []string{pluginID + ".send"})
 
 	projectConfigPath := filepath.Join(root, "config.yaml")
 	projectConfig := fmt.Sprintf("notifier:\n  backend: %s\n  default_channel: %s\n", pluginID, defaultCanary)
@@ -168,6 +176,8 @@ states:
 	t.Setenv("AWF_WORKFLOWS_PATH", workflowDir)
 	t.Setenv("AWF_RECORDING_PATH", recordPath)
 	t.Setenv("AWF_ADAPTER_EXIT_PATH", adapterExitPath)
+	t.Setenv("AWF_RECORDING_LIFECYCLE_PATH", lifecyclePath)
+	t.Setenv("AWF_NOTIFIER_ERROR_RECORD", errorRecordPath)
 	t.Setenv("AWF_AUDIT_LOG", hostLogPath)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "xdg-config"))
 	t.Setenv("XDG_DATA_HOME", filepath.Join(root, "xdg-data"))
@@ -215,6 +225,9 @@ states:
 	})
 	require.Nil(t, promptResp.Error, "session/prompt must reach workflow completion: %+v", promptResp.Error)
 	require.NotNil(t, promptResp.Result)
+	execution := loadACPExecution(t, sessionID)
+	assert.Equal(t, "message-001", execution.States["notify"].Response["message_id"])
+	assert.Equal(t, defaultCanary, execution.States["notify"].Response["channel"])
 	promptFrame, err := json.Marshal(promptResp)
 	require.NoError(t, err)
 	protocolFrames = append(protocolFrames, promptFrame)
@@ -251,7 +264,7 @@ states:
 	assert.Equal(t, "send", records[0].Operation)
 	assert.Equal(t, defaultCanary, records[0].Inputs["channel"])
 	assert.Equal(t, payloadCanary, records[0].Inputs["text"])
-
+	assert.ElementsMatch(t, []string{"notifier", pluginID}, readACPLifecycle(t, lifecyclePath))
 	hostLog, err := os.ReadFile(hostLogPath) //nolint:gosec // Test-owned isolated audit path.
 	if errors.Is(err, os.ErrNotExist) {
 		hostLog = nil
@@ -270,6 +283,233 @@ states:
 		assert.NotContains(t, output, defaultCanary)
 		assert.NotContains(t, output, credentialCanary)
 	}
+}
+
+func TestACPServerReportsUnavailableNotifierTarget(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and executes an autonomous notifier process")
+	}
+
+	tests := []struct {
+		name          string
+		contextMode   string
+		wantCode      pluginsdk.DelegationErrorCode
+		wantCodeText  string
+		wantMessage   string
+		wantCanceled  bool
+		wantDeadline  bool
+		installTarget bool
+	}{
+		{
+			name: "target unavailable", wantCode: pluginsdk.DelegationErrorCodeTargetUnavailable,
+			wantCodeText: "EXECUTION.PLUGIN.DELEGATION_TARGET_UNAVAILABLE",
+			wantMessage:  "delegation target is unavailable", installTarget: true,
+		},
+		{
+			name: "canceled", contextMode: "cancel", wantCode: pluginsdk.DelegationErrorCodeCanceled,
+			wantCodeText: "EXECUTION.PLUGIN.DELEGATION_CANCELED",
+			wantMessage:  "delegation was canceled", wantCanceled: true,
+		},
+		{
+			name: "deadline exceeded", contextMode: "deadline", wantCode: pluginsdk.DelegationErrorCodeDeadlineExceeded,
+			wantCodeText: "EXECUTION.PLUGIN.DELEGATION_DEADLINE_EXCEEDED",
+			wantMessage:  "delegation deadline was exceeded", wantDeadline: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			const (
+				workflowName  = "acp-notifier-unavailable"
+				backendCanary = "missing-adapter-output-canary"
+				channelCanary = "unavailable-channel-output-canary"
+				payloadCanary = "unavailable-payload-output-canary"
+				tokenCanary   = "unavailable-token-output-canary"
+			)
+			root := t.TempDir()
+			workflowDir := filepath.Join(root, "workflows")
+			pluginDir := filepath.Join(root, "plugins")
+			lifecyclePath := filepath.Join(root, "plugin-lifecycle.jsonl")
+			alternativeRecordPath := filepath.Join(root, "alternative-record.jsonl")
+			errorRecordPath := filepath.Join(root, "notifier-errors.jsonl")
+			require.NoError(t, os.MkdirAll(workflowDir, 0o700))
+			if tt.installTarget {
+				installACPUnavailableAdapter(t, pluginDir, backendCanary)
+			}
+			installACPAutonomousNotifier(t, pluginDir, []string{backendCanary + ".send"})
+
+			projectConfigPath := filepath.Join(root, "config.yaml")
+			require.NoError(t, os.WriteFile(projectConfigPath, []byte(fmt.Sprintf(
+				"notifier:\n  backend: %s\n  default_channel: %s\n", backendCanary, channelCanary)), 0o600))
+			workflow := fmt.Sprintf(`name: %s
+version: "1.0"
+states:
+  initial: notify
+  notify:
+    type: operation
+    operation: notifier.send
+    inputs:
+      text: %q
+      token: %q
+      test_context: %q
+    on_success: done
+  done:
+    type: terminal
+    status: success
+`, workflowName, payloadCanary, tokenCanary, tt.contextMode)
+			require.NoError(t, os.WriteFile(filepath.Join(workflowDir, workflowName+".yaml"), []byte(workflow), 0o600))
+
+			t.Setenv("AWF_CONFIG_PATH", projectConfigPath)
+			t.Setenv("AWF_PLUGINS_PATH", pluginDir)
+			t.Setenv("AWF_WORKFLOWS_PATH", workflowDir)
+			t.Setenv("AWF_RECORDING_LIFECYCLE_PATH", lifecyclePath)
+			t.Setenv("AWF_NOTIFIER_ERROR_RECORD", errorRecordPath)
+			t.Setenv("AWF_RECORDING_PATH", alternativeRecordPath)
+			t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "xdg-config"))
+			t.Setenv("XDG_DATA_HOME", filepath.Join(root, "xdg-data"))
+			t.Setenv("XDG_STATE_HOME", filepath.Join(root, "xdg-state"))
+
+			binaryPath := buildAWFBinary(t)
+			acpConfigPath := writeACPConfig(t, workflowDir)
+			var stderr bytes.Buffer
+			proc := startACPServeProcessWithStderr(t, binaryPath, &stderr, fmt.Sprintf("--config=%s", acpConfigPath))
+			initResp := proc.request(t, 1, sdk.AgentMethodInitialize, map[string]any{
+				"protocolVersion": sdk.ProtocolVersionNumber, "capabilities": map[string]any{},
+			})
+			require.Nil(t, initResp.Error)
+			sessionResp := proc.request(t, 2, sdk.AgentMethodSessionNew, map[string]any{"cwd": root, "mcpServers": []any{}})
+			require.Nil(t, sessionResp.Error)
+			sessionResult, ok := sessionResp.Result.(map[string]any)
+			require.True(t, ok)
+			sessionID := fmt.Sprintf("%v", sessionResult["sessionId"])
+			protocolFrames := marshalACPResponses(t, initResp, sessionResp)
+			protocolFrames = append(protocolFrames, drainACPCommandsAndCapture(t, proc, workflowName)...)
+			promptResp := proc.request(t, 3, sdk.AgentMethodSessionPrompt, map[string]any{
+				"sessionId": sessionID,
+				"prompt":    []map[string]any{{"type": "text", "text": "/" + workflowName}},
+			})
+			require.NotNil(t, promptResp.Error, "delegation failure must be a JSON-RPC failure")
+			assert.Nil(t, promptResp.Result)
+			assert.Equal(t, tt.wantCode, pluginsdk.DelegationErrorCode(tt.wantCodeText))
+			// ACP owns this ephemeral per-session state and removes it during clean shutdown.
+			// The prompt response is emitted only after workflow persistence completes, so capture
+			// the execution before shutdown and defer its assertions until cleanup has finished.
+			execution := loadACPExecution(t, sessionID)
+			promptFrame, err := json.Marshal(promptResp)
+			require.NoError(t, err)
+			protocolFrames = append(protocolFrames, promptFrame)
+			require.NoError(t, proc.stdin.Close())
+			waitDone := make(chan error, 1)
+			go func() { waitDone <- proc.cmd.Wait() }()
+			select {
+			case waitErr := <-waitDone:
+				require.NoError(t, waitErr, "ACP and notifier subprocesses must exit cleanly after stdin closes")
+			case <-time.After(5 * time.Second):
+				t.Fatal("ACP and notifier subprocesses did not exit within 5 seconds")
+			}
+			select {
+			case <-proc.readPumpDone:
+			case <-time.After(time.Second):
+				t.Fatal("timed out waiting for ACP stdout read pump completion")
+			}
+			protocolFrames = append(protocolFrames, drainACPPendingFrames(proc)...)
+
+			assert.Contains(t, execution.States["notify"].Error, "step execution failed")
+			errorRecord, err := os.ReadFile(errorRecordPath) //nolint:gosec // Test-owned isolated error receipt.
+			require.NoError(t, err)
+			assert.Equal(t, fmt.Sprintf("%s|%s|%t|%t\n",
+				tt.wantCode, tt.wantMessage, tt.wantCanceled, tt.wantDeadline), string(errorRecord))
+			assert.Equal(t, []string{"notifier"}, readACPLifecycle(t, lifecyclePath), "ACP must use one shared notifier lifecycle")
+			_, err = os.Stat(alternativeRecordPath)
+			assert.ErrorIs(t, err, os.ErrNotExist, "failed delegation must not invoke an alternative adapter")
+			for _, canary := range []string{payloadCanary, backendCanary, channelCanary, tokenCanary} {
+				for _, frame := range protocolFrames {
+					assert.NotContains(t, string(frame), canary)
+				}
+				assert.NotContains(t, stderr.String(), canary)
+			}
+		})
+	}
+}
+
+func installACPAutonomousNotifier(t *testing.T, pluginsDir string, allow []string) {
+	t.Helper()
+	pluginDir := filepath.Join(pluginsDir, "notifier")
+	require.NoError(t, os.MkdirAll(pluginDir, 0o700))
+	manifest := "name: notifier\nversion: 1.0.0\nawf_version: \">=0.4.0\"\ncapabilities:\n  - operations\n  - delegation\ndelegation:\n  allow:\n"
+	for _, operation := range allow {
+		manifest += "    - " + operation + "\n"
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(pluginDir, "plugin.yaml"), []byte(manifest), 0o600))
+	sourcePath := filepath.Join(pluginDir, "notifier-plugin.go")
+	require.NoError(t, os.WriteFile(sourcePath, []byte(acpAutonomousNotifierSource), 0o600))
+	realBinary := filepath.Join(pluginDir, "awf-plugin-notifier")
+	buildCtx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	build := exec.CommandContext(buildCtx, "go", "build", "-o", realBinary, sourcePath)
+	build.Dir = filepath.Join("..", "..", "..")
+	buildOutput, err := build.CombinedOutput()
+	require.NoError(t, err, string(buildOutput))
+}
+
+func installACPUnavailableAdapter(t *testing.T, pluginsDir, name string) {
+	t.Helper()
+	pluginDir := filepath.Join(pluginsDir, name)
+	require.NoError(t, os.MkdirAll(pluginDir, 0o700))
+	manifest := "name: " + name + "\nversion: 1.0.0\nawf_version: \">=0.4.0\"\ncapabilities:\n  - operations\n"
+	require.NoError(t, os.WriteFile(filepath.Join(pluginDir, "plugin.yaml"), []byte(manifest), 0o600))
+	sourcePath := filepath.Join(pluginDir, "unavailable-plugin.go")
+	require.NoError(t, os.WriteFile(sourcePath, []byte(acpUnavailableAdapterSource), 0o600))
+	buildCtx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	build := exec.CommandContext(buildCtx, "go", "build", "-o", filepath.Join(pluginDir, "awf-plugin-"+name), sourcePath)
+	build.Dir = filepath.Join("..", "..", "..")
+	buildOutput, err := build.CombinedOutput()
+	require.NoError(t, err, string(buildOutput))
+}
+
+func startACPServeProcessWithStderr(t *testing.T, binaryPath string, stderr io.Writer, args ...string) *acpProcess {
+	t.Helper()
+	cmdArgs := append([]string{"acp-serve"}, args...)
+	cmd := exec.Command(binaryPath, cmdArgs...) //nolint:gosec // Controlled test binary path.
+	cmd.Stderr = stderr
+	stdin, err := cmd.StdinPipe()
+	require.NoError(t, err)
+	stdout, err := cmd.StdoutPipe()
+	require.NoError(t, err)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	require.NoError(t, cmd.Start())
+	proc := &acpProcess{
+		cmd: cmd, stdin: stdin, waiters: make(map[string]chan jsonRPCResponse),
+		rawCh: make(chan []byte, 1024), readPumpDone: make(chan struct{}),
+	}
+	go proc.readPump(stdout)
+	t.Cleanup(func() {
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+		_ = cmd.Wait()
+	})
+	return proc
+}
+
+func loadACPExecution(t *testing.T, sessionID string) *workflow.ExecutionContext {
+	t.Helper()
+	stateStore := store.NewJSONStore(filepath.Join(os.TempDir(), "awf-acp-states", filepath.Base(sessionID)))
+	ids, err := stateStore.List(context.Background())
+	require.NoError(t, err)
+	require.Len(t, ids, 1)
+	execution, err := stateStore.Load(context.Background(), ids[0])
+	require.NoError(t, err)
+	return execution
+}
+
+func readACPLifecycle(t *testing.T, path string) []string {
+	t.Helper()
+	data, err := os.ReadFile(path) //nolint:gosec // Test-owned isolated lifecycle path.
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	require.NoError(t, err)
+	return strings.Fields(string(data))
 }
 
 type acpAdapterRecord struct {
@@ -400,11 +640,104 @@ func (p *plugin) HandleOperation(_ context.Context, name string, inputs map[stri
 }
 
 func main() {
+	if path := os.Getenv("AWF_RECORDING_LIFECYCLE_PATH"); path != "" {
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil { panic(err) }
+		if _, err = file.Write([]byte("recording\n")); err != nil { panic(err) }
+		if err = file.Close(); err != nil { panic(err) }
+	}
 	sdk.Serve(&plugin{BasePlugin: sdk.BasePlugin{PluginName: "recording", PluginVersion: "1.0.0"}})
 	receipt, err := json.Marshal(map[string]any{"pid": os.Getpid()})
 	if err != nil { panic(err) }
 	if err := os.WriteFile(os.Getenv("AWF_ADAPTER_EXIT_PATH"), receipt, 0o600); err != nil { panic(err) }
 }
+`
+
+const acpAutonomousNotifierSource = `package main
+
+import (
+	"context"
+	"errors"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/awf-project/cli/pkg/plugin/notifier"
+	"github.com/awf-project/cli/pkg/plugin/sdk"
+)
+
+type plugin struct {
+	sdk.BasePlugin
+	host *sdk.HostClient
+}
+
+func (p *plugin) Operations() []string { return []string{notifier.OperationSend} }
+
+func (p *plugin) GetOperationSchema(name string) (sdk.OperationMeta, bool) {
+	if name != notifier.OperationSend { return sdk.OperationMeta{}, false }
+	return sdk.OperationMeta{Inputs: []sdk.InputMeta{
+		{Name: "backend", Type: "string", Required: true},
+		{Name: "channel", Type: "string"},
+		{Name: "text", Type: "string", Required: true},
+		{Name: "test_context", Type: "string"},
+	}}, true
+}
+
+func (p *plugin) SetHostClient(host *sdk.HostClient) { p.host = host }
+
+func (p *plugin) HandleOperation(ctx context.Context, name string, inputs map[string]any) (*sdk.OperationResult, error) {
+	backend, _ := inputs["backend"].(string)
+	var cancel context.CancelFunc
+	switch inputs["test_context"] {
+	case "cancel":
+		ctx, cancel = context.WithCancel(ctx)
+		cancel()
+	case "deadline":
+		ctx, cancel = context.WithDeadline(ctx, time.Now().Add(-time.Second))
+		defer cancel()
+	}
+	result, err := p.host.DelegateOperation(ctx, backend+"."+strings.TrimPrefix(name, "notifier."), inputs)
+	if err != nil {
+		var delegationErr *sdk.DelegationError
+		if errors.As(err, &delegationErr) {
+			record := []byte(string(delegationErr.Code)+"|"+delegationErr.Message+"|"+
+				boolText(errors.Is(err, context.Canceled))+"|"+boolText(errors.Is(err, context.DeadlineExceeded))+"\n")
+			file, openErr := os.OpenFile(os.Getenv("AWF_NOTIFIER_ERROR_RECORD"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+			if openErr == nil { _, _ = file.Write(record); _ = file.Close() }
+		}
+	}
+	return result, err
+}
+
+func boolText(value bool) string { if value { return "true" }; return "false" }
+
+func main() {
+	if path := os.Getenv("AWF_RECORDING_LIFECYCLE_PATH"); path != "" {
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil { panic(err) }
+		if _, err = file.Write([]byte("notifier\n")); err != nil { panic(err) }
+		if err = file.Close(); err != nil { panic(err) }
+	}
+	sdk.Serve(&plugin{BasePlugin: sdk.BasePlugin{PluginName: "notifier", PluginVersion: "1.0.0"}})
+}
+`
+
+const acpUnavailableAdapterSource = `package main
+
+import (
+	"context"
+	"os"
+
+	"github.com/awf-project/cli/pkg/plugin/sdk"
+)
+
+type plugin struct{ sdk.BasePlugin }
+func (*plugin) Operations() []string { return []string{"send"} }
+func (*plugin) HandleOperation(context.Context, string, map[string]any) (*sdk.OperationResult, error) {
+	os.Exit(17)
+	select {}
+}
+func main() { sdk.Serve(&plugin{BasePlugin: sdk.BasePlugin{PluginName: "missing-adapter-output-canary", PluginVersion: "1.0.0"}}) }
 `
 
 // TestACPServe_InvalidConfiguration validates that the server fails gracefully

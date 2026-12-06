@@ -1,8 +1,11 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -71,7 +74,51 @@ func TestValidationProviderComposesNotifierWithDiscoveredAdapters(t *testing.T) 
 	assert.Zero(t, external.executions)
 }
 
-func TestValidationProviderRoutesNotifierOnlyToDiscoveredAdapters(t *testing.T) {
+func TestRootCommandValidatesNotifierWithoutStartingPlugins(t *testing.T) {
+	root := t.TempDir()
+	workflows := filepath.Join(root, "workflows")
+	plugins := filepath.Join(root, "plugins")
+	require.NoError(t, os.MkdirAll(workflows, 0o700))
+	require.NoError(t, os.MkdirAll(plugins, 0o700))
+	require.NoError(t, os.MkdirAll(filepath.Join(root, ".awf"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(plugins, "must-not-start"), []byte("not a plugin executable"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(root, ".awf", "config.yaml"), []byte(
+		"notifier:\n  backend: missing-during-skip\n  default_channel: alerts\n",
+	), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(workflows, "notifier-skip.yaml"), []byte(`name: notifier-skip
+version: "1.0"
+states:
+  initial: send
+  send:
+    type: operation
+    operation: notifier.send
+    inputs:
+      text: payload
+    on_success: done
+  done:
+    type: terminal
+    status: success
+`), 0o600))
+
+	t.Setenv("AWF_WORKFLOWS_PATH", workflows)
+	t.Setenv("AWF_PLUGINS_PATH", plugins)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "xdg-config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(root, "xdg-data"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(root, "xdg-state"))
+	t.Chdir(root)
+
+	cmd, cleanup := NewRootCommandAutoFacade()
+	t.Cleanup(cleanup)
+	output := new(bytes.Buffer)
+	cmd.SetOut(output)
+	cmd.SetErr(output)
+	cmd.SetArgs([]string{"--storage", filepath.Join(root, "storage"), "validate", "notifier-skip", "--skip-plugins"})
+
+	require.NoError(t, cmd.Execute())
+	assert.Contains(t, output.String(), "Workflow 'notifier-skip' is valid")
+}
+
+func TestValidationProviderRejectsNotifierExecution(t *testing.T) {
 	external := &validationExternalOperationProvider{operation: &pluginmodel.OperationSchema{
 		Name:       "notify.send",
 		PluginName: "notify",
@@ -85,9 +132,9 @@ func TestValidationProviderRoutesNotifierOnlyToDiscoveredAdapters(t *testing.T) 
 		"text":    "routing-canary",
 	})
 
-	require.ErrorIs(t, err, errUnexpectedExternalExecution)
+	require.ErrorIs(t, err, pluginmodel.ErrNotImplemented)
 	assert.Nil(t, result)
-	assert.Equal(t, 1, external.executions)
+	assert.Zero(t, external.executions)
 }
 
 func TestBuildValidationOperationProvider_IncludesEnabledBuiltins(t *testing.T) {

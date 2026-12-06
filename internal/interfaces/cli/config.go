@@ -61,22 +61,23 @@ func ParseOutputMode(s string) (OutputMode, error) {
 
 // Config holds CLI configuration.
 type Config struct {
-	ExecutionSetupOptions []application.SetupOption
-	CommandExecutor       ports.CommandExecutor
-	DiscoveredOperations  ports.OperationProvider
-	Verbose               bool
-	Quiet                 bool
-	NoColor               bool
-	NoHints               bool
-	OutputMode            OutputMode
-	OutputFormat          ui.OutputFormat
-	LogLevel              string
-	ConfigPath            string
-	StoragePath           string
-	PluginsDir            string // Override plugin discovery directory (empty = use BuildPluginPaths)
-	OtelExporter          string
-	OtelServiceName       string
-	Facade                ports.WorkflowFacade // nil until wired via NewRootCommandWithFacade or main.go
+	ExecutionSetupOptions   []application.SetupOption
+	CommandExecutor         ports.CommandExecutor
+	DiscoveredOperations    ports.OperationProvider
+	pluginSystemInitializer PluginSystemInitializer
+	Verbose                 bool
+	Quiet                   bool
+	NoColor                 bool
+	NoHints                 bool
+	OutputMode              OutputMode
+	OutputFormat            ui.OutputFormat
+	LogLevel                string
+	ConfigPath              string
+	StoragePath             string
+	PluginsDir              string // Override plugin discovery directory (empty = use BuildPluginPaths)
+	OtelExporter            string
+	OtelServiceName         string
+	Facade                  ports.WorkflowFacade // nil until wired via NewRootCommandWithFacade or main.go
 }
 
 type facadeBuilder func(*Config) (ports.WorkflowFacade, func())

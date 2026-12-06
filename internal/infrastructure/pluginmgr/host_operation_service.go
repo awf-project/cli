@@ -36,6 +36,17 @@ func newHostOperationService(
 	}
 }
 
+// NewHostOperationService exposes the production host adapter to lifecycle
+// owners that serve SDK plugins outside RPCPluginManager. The returned service
+// keeps caller identity host-bound and delegates through the application port.
+func NewHostOperationService(
+	caller string,
+	delegator ports.PluginOperationDelegator,
+	logger ports.Logger,
+) pluginv1.HostOperationServiceServer {
+	return newHostOperationService(caller, delegator, logger)
+}
+
 func (s *hostOperationService) DelegateOperation(
 	ctx context.Context,
 	request *pluginv1.DelegateOperationRequest,

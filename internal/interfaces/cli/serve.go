@@ -64,11 +64,18 @@ func runServe(cmd *cobra.Command, host string, port int) error {
 		projectCfg = nil
 	}
 
-	pluginDirs := []string{
-		xdg.LocalPluginsDir(),
-		xdg.AWFPluginsDir(),
+	pluginPaths := BuildPluginPaths()
+	pluginDirs := make([]string, 0, len(pluginPaths))
+	for _, pluginPath := range pluginPaths {
+		pluginDirs = append(pluginDirs, pluginPath.Path)
 	}
-	pluginResult, pluginErr := serveInitPluginSystem(ctx, pluginDirs, filepath.Join(storagePath, "plugins"), "", logger)
+	pluginResult, pluginErr := serveInitPluginSystem(
+		ctx,
+		pluginDirs,
+		filepath.Join(storagePath, "plugins"),
+		effectiveCLIVersion(),
+		logger,
+	)
 
 	otelEndpoint := ""
 	otelServiceName := ""
@@ -134,13 +141,8 @@ func runServe(cmd *cobra.Command, host string, port int) error {
 			notifierSettings.Backend = projectCfg.Notifier.Backend
 			notifierSettings.DefaultChannel = projectCfg.Notifier.DefaultChannel
 		}
-		pluginProviders := application.PluginProviders{
-			Operations: notifierwiring.ComposeOperationProvider(
-				notifierSettings,
-				pluginResult.Service.IsPluginEnabled("notifier"),
-				pluginResult.Manager,
-			),
-		}
+		operationProvider := serveNotifierOperationProvider(pluginResult, notifierSettings)
+		pluginProviders := application.PluginProviders{Operations: operationProvider}
 		if pluginResult.RPCManager != nil {
 			pluginProviders.Validators = pluginResult.RPCManager.ValidatorProvider(0)
 			pluginProviders.StepTypes = pluginResult.RPCManager.StepTypeProvider(logger)
@@ -247,6 +249,17 @@ func runServe(cmd *cobra.Command, host string, port int) error {
 		cmd.Println("Server stopped.")
 		return shutdownErr
 	}
+}
+
+func serveNotifierOperationProvider(
+	pluginResult *pluginmgr.SystemResult,
+	settings notifierwiring.Settings,
+) ports.OperationProvider {
+	return notifierwiring.ComposeOperationProvider(
+		settings,
+		pluginResult.Service.IsPluginEnabled("notifier"),
+		pluginResult.Manager,
+	)
 }
 
 var serveInitPluginSystem = pluginmgr.InitSystem

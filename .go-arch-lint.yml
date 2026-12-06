@@ -198,6 +198,9 @@ components:
   pkg-interpolation:
     in: ../pkg/interpolation
 
+  pkg-plugin-notifier:
+    in: ../pkg/plugin/notifier
+
   pkg-plugin-sdk:
     in: ../pkg/plugin/sdk
 
@@ -529,6 +532,7 @@ deps:
 
   infra-notifier:
     mayDependOn:
+      - pkg-plugin-notifier
       - domain-ports
       - domain-plugin
     canUse:
@@ -796,6 +800,7 @@ deps:
 
   notifierwiring:
     mayDependOn:
+      - domain-plugin
       - domain-ports
       - infra-notifier
       - infra-plugin

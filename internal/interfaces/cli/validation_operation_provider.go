@@ -31,9 +31,13 @@ func buildValidationOperationProvider(
 		httpProvider = infrahttp.NewHTTPOperationProvider(nil, logger)
 	}
 
+	// Validation always retains the canonical notifier schemas. Plugin discovery
+	// only controls target availability; omitting the schemas would turn a valid
+	// notifier operation into a generic unknown-operation error before delegation
+	// preflight can report the stable target, membership, or permission failure.
 	notifierProvider := notifierwiring.ComposeOperationProvider(
 		notifierSettings,
-		pluginService.IsPluginEnabled("notifier"),
+		true,
 		external,
 	)
 	return pluginmgr.NewCompositeOperationProvider(githubProvider, notifyProvider, httpProvider, notifierProvider)

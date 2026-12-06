@@ -1,6 +1,7 @@
 //go:build integration
 
 // Feature: F088
+// Feature: F113
 package tui_test
 
 import (
@@ -26,7 +27,9 @@ import (
 
 	"github.com/awf-project/cli/internal/domain/ports"
 	"github.com/awf-project/cli/internal/domain/workflow"
+	"github.com/awf-project/cli/internal/infrastructure/store"
 	"github.com/awf-project/cli/internal/interfaces/tui"
+	"github.com/awf-project/cli/pkg/plugin/sdk"
 )
 
 func TestTUICommand_DispatchesNotifierThroughDiscoveredAdapter(t *testing.T) {
@@ -47,7 +50,8 @@ func TestTUICommand_DispatchesNotifierThroughDiscoveredAdapter(t *testing.T) {
 	exitPath := filepath.Join(root, "adapter-exit.json")
 	hostLogPath := filepath.Join(root, "host-audit.jsonl")
 	require.NoError(t, os.MkdirAll(workflowDir, 0o700))
-	pluginID := installTUIRecordingAdapter(t, root, pluginDir, credentialCanary)
+	pluginID := installTUIRecordingAdapter(t, root, pluginDir, "recording", credentialCanary)
+	installTUIAutonomousNotifier(t, pluginDir, []string{pluginID + ".send"})
 
 	configPath := filepath.Join(root, "config.yaml")
 	require.NoError(t, os.WriteFile(configPath, []byte(fmt.Sprintf(
@@ -71,7 +75,7 @@ states:
 	binaryPath := buildTUIAWFBinary(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	commandLine := shellQuote(binaryPath) + " tui"
+	commandLine := "stty cols 200 rows 50; exec " + shellQuote(binaryPath) + " tui"
 	cmd := exec.CommandContext(ctx, "script", "-qefc", commandLine, "/dev/null")
 	cmd.Dir = root
 	cmd.Env = append(os.Environ(),
@@ -115,13 +119,20 @@ states:
 
 	records := readTUIAdapterRecords(t, recordPath, true)
 	require.Len(t, records, 1)
-	assert.Equal(t, pluginID, records[0].Adapter)
-	assert.Equal(t, "send", records[0].Operation)
-	assert.Equal(t, defaultCanary, records[0].Inputs["channel"])
-	assert.Equal(t, payloadCanary, records[0].Inputs["text"])
+	assert.Equal(t, tuiAdapterRecord{
+		Adapter: pluginID, Operation: "send", PID: records[0].PID,
+		Inputs: map[string]any{"channel": defaultCanary, "text": payloadCanary},
+	}, records[0])
 	exitReceipt, err := os.ReadFile(exitPath) //nolint:gosec // Test-owned isolated adapter receipt.
 	require.NoError(t, err, "recording adapter must exit during TUI cleanup")
 	assert.JSONEq(t, fmt.Sprintf(`{"pid":%d}`, records[0].PID), string(exitReceipt))
+	stateStore := store.NewJSONStore(filepath.Join(root, "xdg-data", "awf", "states"))
+	executionIDs, err := stateStore.List(t.Context())
+	require.NoError(t, err)
+	require.Len(t, executionIDs, 1)
+	execution, err := stateStore.Load(t.Context(), executionIDs[0])
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"message_id": "message-001", "output": "sent"}, execution.States["notify"].Response)
 
 	hostLog, err := os.ReadFile(hostLogPath) //nolint:gosec // Test-owned isolated audit path.
 	if errors.Is(err, os.ErrNotExist) {
@@ -133,6 +144,120 @@ states:
 		assert.NotContains(t, rendered, payloadCanary)
 		assert.NotContains(t, rendered, defaultCanary)
 		assert.NotContains(t, rendered, credentialCanary)
+	}
+}
+
+func TestTUICommand_RejectsUnauthorizedNotifierTarget(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and executes the public TUI with external notifier processes")
+	}
+
+	const (
+		workflowName     = "tui-notifier-denied"
+		backendCanary    = "tui-unauthorized-adapter"
+		channelCanary    = "tui-denied-channel-canary"
+		payloadCanary    = "tui-denied-payload-canary"
+		tokenCanary      = "tui-denied-token-canary"
+		credentialCanary = "tui-denied-credential-canary"
+	)
+	root := t.TempDir()
+	workflowDir := filepath.Join(root, "workflows")
+	pluginDir := filepath.Join(root, ".awf", "plugins")
+	recordPath := filepath.Join(root, "adapter-record.jsonl")
+	lifecyclePath := filepath.Join(root, "plugin-lifecycle.jsonl")
+	hostLogPath := filepath.Join(root, "host-audit.jsonl")
+	require.NoError(t, os.MkdirAll(workflowDir, 0o700))
+	installTUIRecordingAdapter(t, root, pluginDir, "recording", credentialCanary)
+	installTUIRecordingAdapter(t, root, pluginDir, backendCanary, credentialCanary)
+	installTUIAutonomousNotifier(t, pluginDir, []string{"recording.send"})
+
+	configPath := filepath.Join(root, "config.yaml")
+	require.NoError(t, os.WriteFile(configPath, []byte(fmt.Sprintf(
+		"notifier:\n  backend: %s\n  default_channel: %s\n", backendCanary, channelCanary)), 0o600))
+	workflowYAML := fmt.Sprintf(`name: %s
+version: "1.0"
+states:
+  initial: notify
+  notify:
+    type: operation
+    operation: notifier.send
+    inputs:
+      backend: %q
+      channel: %q
+      text: %q
+      token: %q
+    on_success: done
+  done:
+    type: terminal
+    status: success
+`, workflowName, backendCanary, channelCanary, payloadCanary, tokenCanary)
+	require.NoError(t, os.WriteFile(filepath.Join(workflowDir, workflowName+".yaml"), []byte(workflowYAML), 0o600))
+
+	binaryPath := buildTUIAWFBinary(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	commandLine := "stty cols 200 rows 50; exec " + shellQuote(binaryPath) + " tui"
+	cmd := exec.CommandContext(ctx, "script", "-qefc", commandLine, "/dev/null")
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(),
+		"TERM=xterm-256color", "AWF_CONFIG_PATH="+configPath,
+		"AWF_PLUGINS_PATH="+pluginDir, "AWF_WORKFLOWS_PATH="+workflowDir,
+		"AWF_RECORDING_PATH="+recordPath, "AWF_RECORDING_LIFECYCLE_PATH="+lifecyclePath,
+		"AWF_AUDIT_LOG="+hostLogPath, "XDG_CONFIG_HOME="+filepath.Join(root, "xdg-config"),
+		"XDG_DATA_HOME="+filepath.Join(root, "xdg-data"), "XDG_STATE_HOME="+filepath.Join(root, "xdg-state"),
+	)
+	stdin, err := cmd.StdinPipe()
+	require.NoError(t, err)
+	output := &boundedSynchronizedBuffer{limit: 1 << 20}
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("bounded TUI transcript:\n%s", output.String())
+		}
+	})
+	cmd.Stdout = output
+	cmd.Stderr = output
+	require.NoError(t, cmd.Start())
+
+	waitForTUI(t, 10*time.Second, func() bool { return strings.Contains(output.String(), workflowName) }, "workflow readiness")
+	_, err = io.WriteString(stdin, "\r")
+	require.NoError(t, err)
+	waitForTUI(t, 10*time.Second, func() bool {
+		return strings.Contains(output.String(), string(sdk.DelegationErrorCodeDenied)) &&
+			strings.Contains(output.String(), "plugin delegation is denied")
+	}, "delegation denial overlay")
+	_, err = io.WriteString(stdin, "q")
+	require.NoError(t, err)
+	require.NoError(t, stdin.Close())
+	require.NoError(t, cmd.Wait())
+
+	rendered := output.String()
+	assert.Equal(t, 1, strings.Count(rendered, string(sdk.DelegationErrorCodeDenied)), "denial must render in one overlay")
+	assert.Equal(t, 1, strings.Count(rendered, "plugin delegation is denied"), "denial must render in one overlay")
+	assert.NotContains(t, rendered, "output=sent")
+	stateStore := store.NewJSONStore(filepath.Join(root, "xdg-data", "awf", "states"))
+	executionIDs, err := stateStore.List(t.Context())
+	require.NoError(t, err)
+	require.Len(t, executionIDs, 1)
+	execution, err := stateStore.Load(t.Context(), executionIDs[0])
+	require.NoError(t, err)
+	assert.NotEqual(t, workflow.StatusCompleted, execution.Status, "denied execution must not complete successfully")
+	notify, ok := execution.States["notify"]
+	require.True(t, ok, "denied execution must persist the notify state")
+	assert.NotEqual(t, workflow.StatusCompleted, notify.Status, "denied notify state must not complete successfully")
+	assert.Empty(t, notify.Response, "denied notify state must not persist a success result")
+	assert.Empty(t, readTUIAdapterRecords(t, recordPath, false), "denial must precede every adapter invocation")
+	lifecycle, err := os.ReadFile(lifecyclePath) //nolint:gosec // Test-owned isolated lifecycle path.
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"notifier", "recording", backendCanary}, strings.Fields(string(lifecycle)))
+	hostLog, err := os.ReadFile(hostLogPath) //nolint:gosec // Test-owned isolated audit path.
+	if errors.Is(err, os.ErrNotExist) {
+		hostLog = nil
+	} else {
+		require.NoError(t, err)
+	}
+	for _, confidential := range []string{backendCanary, channelCanary, payloadCanary, tokenCanary, credentialCanary} {
+		assert.NotContains(t, rendered, confidential)
+		assert.NotContains(t, string(hostLog), confidential)
 	}
 }
 
@@ -209,9 +334,9 @@ func buildTUIAWFBinary(t *testing.T) string {
 	return binaryPath
 }
 
-func installTUIRecordingAdapter(t *testing.T, root, pluginsDir, credential string) string {
+func installTUIRecordingAdapter(t *testing.T, root, pluginsDir, pluginName, credential string) string {
 	t.Helper()
-	manifest := fmt.Sprintf("name: recording\nversion: 1.0.0\nawf_version: \">=0.1.0\"\ncapabilities:\n  - operations\nconfig:\n  adapter_credential:\n    type: string\n    default: %s\n", credential)
+	manifest := fmt.Sprintf("name: %s\nversion: 1.0.0\nawf_version: \">=0.1.0\"\ncapabilities:\n  - operations\nconfig:\n  adapter_credential:\n    type: string\n    default: %s\n", pluginName, credential)
 	var metadata struct {
 		Name string `yaml:"name"`
 	}
@@ -221,7 +346,8 @@ func installTUIRecordingAdapter(t *testing.T, root, pluginsDir, credential strin
 	require.NoError(t, os.MkdirAll(destination, 0o700))
 	require.NoError(t, os.WriteFile(filepath.Join(destination, "plugin.yaml"), []byte(manifest), 0o600))
 	sourcePath := filepath.Join(root, "recording-plugin.go")
-	require.NoError(t, os.WriteFile(sourcePath, []byte(tuiRecordingAdapterSource), 0o600))
+	source := strings.ReplaceAll(tuiRecordingAdapterSource, "__PLUGIN_NAME__", metadata.Name)
+	require.NoError(t, os.WriteFile(sourcePath, []byte(source), 0o600))
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "go", "build", "-o", filepath.Join(destination, "awf-plugin-"+metadata.Name), sourcePath)
@@ -229,6 +355,31 @@ func installTUIRecordingAdapter(t *testing.T, root, pluginsDir, credential strin
 	output, err := cmd.CombinedOutput()
 	require.NoError(t, err, string(output))
 	return metadata.Name
+}
+
+func installTUIAutonomousNotifier(t *testing.T, pluginsDir string, allowed []string) {
+	t.Helper()
+	destination := filepath.Join(pluginsDir, "notifier")
+	require.NoError(t, os.MkdirAll(destination, 0o700))
+	manifest := "name: notifier\nversion: 1.0.0\nawf_version: \">=0.4.0\"\ncapabilities:\n  - operations\n  - delegation\ndelegation:\n  allow:\n"
+	for _, operation := range allowed {
+		manifest += "    - " + operation + "\n"
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(destination, "plugin.yaml"), []byte(manifest), 0o600))
+	realBinary := filepath.Join(destination, "awf-plugin-notifier.real")
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "go", "build", "-o", realBinary, "./examples/plugins/awf-plugin-notifier")
+	cmd.Dir = findTUIRepoRoot(t)
+	output, err := cmd.CombinedOutput()
+	require.NoError(t, err, string(output))
+	writeTUIPluginLifecycleWrapper(t, filepath.Join(destination, "awf-plugin-notifier"), realBinary, "notifier")
+}
+
+func writeTUIPluginLifecycleWrapper(t *testing.T, wrapperPath, realBinary, pluginName string) {
+	t.Helper()
+	contents := fmt.Sprintf("#!/bin/sh\nif [ -n \"$AWF_RECORDING_LIFECYCLE_PATH\" ]; then printf '%%s\\n' %q >> \"$AWF_RECORDING_LIFECYCLE_PATH\"; fi\nexec %q\n", pluginName, realBinary)
+	require.NoError(t, os.WriteFile(wrapperPath, []byte(contents), 0o700)) //nolint:gosec // Test-owned executable fixture.
 }
 
 func findTUIRepoRoot(t *testing.T) string {
@@ -280,7 +431,14 @@ func (p *plugin) HandleOperation(_ context.Context, name string, inputs map[stri
 }
 
 func main() {
-	sdk.Serve(&plugin{BasePlugin: sdk.BasePlugin{PluginName: "recording", PluginVersion: "1.0.0"}})
+	if path := os.Getenv("AWF_RECORDING_LIFECYCLE_PATH"); path != "" {
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil { _, _ = os.Stderr.WriteString(err.Error()); os.Exit(1) }
+		if _, err = file.Write([]byte("__PLUGIN_NAME__\n")); err != nil { _, _ = os.Stderr.WriteString(err.Error()); os.Exit(1) }
+		if err = file.Close(); err != nil { _, _ = os.Stderr.WriteString(err.Error()); os.Exit(1) }
+	}
+	sdk.Serve(&plugin{BasePlugin: sdk.BasePlugin{PluginName: "__PLUGIN_NAME__", PluginVersion: "1.0.0"}})
+	if os.Getenv("AWF_ADAPTER_EXIT_PATH") == "" { return }
 	receipt, err := json.Marshal(map[string]any{"pid": os.Getpid()})
 	if err != nil { _, _ = os.Stderr.WriteString(err.Error()); os.Exit(1) }
 	if err := os.WriteFile(os.Getenv("AWF_ADAPTER_EXIT_PATH"), receipt, 0o600); err != nil {

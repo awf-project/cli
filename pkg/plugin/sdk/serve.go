@@ -38,6 +38,13 @@ type GRPCPluginBridge struct {
 	impl Plugin
 }
 
+// NewGRPCPluginBridge creates the public SDK bridge used to serve a plugin over gRPC.
+// Serve remains the usual executable entry point; this constructor supports hosts
+// and integration harnesses that own the gRPC server lifecycle.
+func NewGRPCPluginBridge(plugin Plugin) *GRPCPluginBridge {
+	return &GRPCPluginBridge{impl: plugin}
+}
+
 var (
 	_ goplugin.Plugin     = (*GRPCPluginBridge)(nil)
 	_ goplugin.GRPCPlugin = (*GRPCPluginBridge)(nil)

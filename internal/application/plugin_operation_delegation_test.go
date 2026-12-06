@@ -216,6 +216,66 @@ func requireDelegationTestError(
 	return structured
 }
 
+func TestPluginOperationDelegatorPreflightChecksExactAuthorization(t *testing.T) {
+	lookupErr := errors.New("lookup transport sentinel")
+	tests := []struct {
+		name      string
+		configure func(*delegationTestFixture)
+		wantCode  domainerrors.ErrorCode
+		wantCause error
+	}{
+		{name: "authorized target"},
+		{
+			name: "denied target",
+			configure: func(fixture *delegationTestFixture) {
+				caller, found := fixture.plugins.Get("caller")
+				require.True(t, found)
+				caller.Manifest.Delegation.Allow = nil
+			},
+			wantCode: domainerrors.ErrorCodeExecutionPluginDelegationDenied,
+		},
+		{
+			name: "unavailable target",
+			configure: func(fixture *delegationTestFixture) {
+				fixture.lookup.fn = func(
+					context.Context,
+					pluginmodel.QualifiedOperation,
+				) (bool, error) {
+					return false, lookupErr
+				}
+			},
+			wantCode:  domainerrors.ErrorCodeExecutionPluginDelegationTargetUnavailable,
+			wantCause: lookupErr,
+		},
+	}
+
+	for i := range tests {
+		testCase := tests[i]
+		t.Run(testCase.name, func(t *testing.T) {
+			fixture := newDelegationTestFixture(t)
+			if testCase.configure != nil {
+				testCase.configure(fixture)
+			}
+
+			err := fixture.delegator.PreflightDelegation(
+				context.Background(),
+				"caller",
+				pluginmodel.QualifiedOperation{Plugin: "target", Operation: "run"},
+			)
+
+			if testCase.wantCode == "" {
+				require.NoError(t, err)
+			} else {
+				requireDelegationTestError(t, err, testCase.wantCode)
+			}
+			if testCase.wantCause != nil {
+				assert.ErrorIs(t, err, testCase.wantCause)
+			}
+			assert.Empty(t, fixture.provider.GetExecuteCalls())
+		})
+	}
+}
+
 func TestPluginOperationDelegatorDelegatesOperationDiscoveryUnchanged(t *testing.T) {
 	first := &pluginmodel.OperationSchema{Name: "first", PluginName: "target"}
 	second := &pluginmodel.OperationSchema{Name: "second", PluginName: "target"}
@@ -1102,6 +1162,7 @@ func TestDelegatedOperationCleansScopesAfterErrorCancellationDeadlineAndPanic(t 
 		)
 
 		requireDelegationTestError(t, err, domainerrors.ErrorCodeExecutionPluginDelegationTargetUnavailable)
+		assert.Equal(t, "delegation target is unavailable", err.Error())
 		assert.ErrorIs(t, err, providerErr)
 		assert.Equal(t, 1, delegationTestScopeCount(fixture.delegator))
 		fixture.delegator.removeScope(parentID)

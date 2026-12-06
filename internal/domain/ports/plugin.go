@@ -46,6 +46,12 @@ type OperationProvider interface {
 	Execute(ctx context.Context, name string, inputs map[string]any) (*pluginmodel.OperationResult, error)
 }
 
+// OperationValidator optionally performs provider-specific static validation
+// after workflow operation inputs have been resolved.
+type OperationValidator interface {
+	ValidateOperation(ctx context.Context, name string, inputs map[string]any) error
+}
+
 // PluginRegistry manages registration of plugin-provided extensions.
 type PluginRegistry interface {
 	// RegisterOperation adds a plugin operation.

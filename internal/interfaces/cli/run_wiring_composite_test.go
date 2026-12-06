@@ -35,19 +35,22 @@ type notifierWiringAdapterCall struct {
 }
 
 type notifierWiringAdapter struct {
-	mu    sync.Mutex
-	calls []notifierWiringAdapterCall
+	mu     sync.Mutex
+	calls  []notifierWiringAdapterCall
+	result *pluginmodel.OperationResult
+	err    error
+	mutate bool
 }
 
 func (*notifierWiringAdapter) GetOperation(name string) (*pluginmodel.OperationSchema, bool) {
-	if name != "adapter.send" {
+	if name != "notifier.send" {
 		return nil, false
 	}
-	return &pluginmodel.OperationSchema{Name: name, PluginName: "adapter"}, true
+	return &pluginmodel.OperationSchema{Name: name, PluginName: "notifier"}, true
 }
 
 func (a *notifierWiringAdapter) ListOperations() []*pluginmodel.OperationSchema {
-	operation, _ := a.GetOperation("adapter.send")
+	operation, _ := a.GetOperation("notifier.send")
 	return []*pluginmodel.OperationSchema{operation}
 }
 
@@ -57,9 +60,19 @@ func (a *notifierWiringAdapter) Execute(
 	inputs map[string]any,
 ) (*pluginmodel.OperationResult, error) {
 	a.mu.Lock()
-	a.calls = append(a.calls, notifierWiringAdapterCall{name: name, inputs: inputs})
+	recordedInputs := make(map[string]any, len(inputs))
+	for key, value := range inputs {
+		recordedInputs[key] = value
+	}
+	a.calls = append(a.calls, notifierWiringAdapterCall{name: name, inputs: recordedInputs})
 	a.mu.Unlock()
-	return nil, errNotifierWiringAdapter
+	if a.mutate {
+		inputs["text"] = "adapter-mutated-output-canary"
+	}
+	if a.err != nil {
+		return nil, a.err
+	}
+	return a.result, nil
 }
 
 func (a *notifierWiringAdapter) recordedCalls() []notifierWiringAdapterCall {
@@ -75,6 +88,103 @@ func (a *notifierWiringAdapter) recordedCalls() []notifierWiringAdapterCall {
 // execution path must expose notifier operations while retaining the discovered provider.
 func TestRunWiringPropagatesNotifierDefaultsAndFailures(t *testing.T) {
 	assertNotifierWiringFailure(t, notifierWiringRun)
+}
+
+func TestRunCommandRoutesNotifierInputsAndConfigThroughRootCommand(t *testing.T) {
+	const (
+		configuredBackend = "configured-adapter-output-canary"
+		configuredChannel = "configured-channel-output-canary"
+		explicitBackend   = "explicit-adapter-output-canary"
+		explicitChannel   = "explicit-channel-output-canary"
+		payload           = "payload-output-canary"
+	)
+
+	tests := []struct {
+		name             string
+		inputs           string
+		wantBackend      string
+		wantChannel      string
+		result           *pluginmodel.OperationResult
+		executeErr       error
+		wantResponse     map[string]any
+		wantExecutionErr error
+	}{
+		{
+			name:         "configured defaults are injected copy on write",
+			inputs:       "",
+			wantBackend:  configuredBackend,
+			wantChannel:  configuredChannel,
+			result:       &pluginmodel.OperationResult{Success: true, Outputs: map[string]any{"message_id": "message-default"}},
+			wantResponse: map[string]any{"message_id": "message-default"},
+		},
+		{
+			name:         "explicit values take precedence",
+			inputs:       "      backend: " + explicitBackend + "\n      channel: " + explicitChannel + "\n",
+			wantBackend:  explicitBackend,
+			wantChannel:  explicitChannel,
+			result:       &pluginmodel.OperationResult{Success: true, Outputs: map[string]any{"message_id": "message-explicit"}},
+			wantResponse: map[string]any{"message_id": "message-explicit"},
+		},
+		{
+			name:             "provider failure is propagated",
+			inputs:           "",
+			wantBackend:      configuredBackend,
+			wantChannel:      configuredChannel,
+			executeErr:       errNotifierWiringAdapter,
+			wantExecutionErr: errNotifierWiringAdapter,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			adapter := &notifierWiringAdapter{result: tt.result, err: tt.executeErr, mutate: true}
+			root := t.TempDir()
+			storagePath := filepath.Join(root, "storage")
+			hostLog := filepath.Join(root, "host.log")
+			workflowPath := filepath.Join(root, "notifier-wiring.yaml")
+			require.NoError(t, os.MkdirAll(filepath.Join(root, ".awf"), 0o700))
+			require.NoError(t, os.WriteFile(filepath.Join(root, ".awf", "config.yaml"), []byte("notifier:\n  backend: "+configuredBackend+"\n  default_channel: "+configuredChannel+"\n"), 0o600))
+			require.NoError(t, os.WriteFile(workflowPath, []byte("name: notifier-wiring\nversion: \"1.0\"\ninputs:\n  - name: payload\n    type: string\n    required: true\nstates:\n  initial: send\n  send:\n    type: operation\n    operation: notifier.send\n    inputs:\n"+tt.inputs+"      text: \"{{inputs.payload}}\"\n    on_success: done\n  done:\n    type: terminal\n    status: success\n"), 0o600))
+
+			t.Chdir(root)
+			t.Setenv("AWF_WORKFLOWS_PATH", root)
+			t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "xdg-config"))
+			t.Setenv("XDG_DATA_HOME", filepath.Join(root, "xdg-data"))
+			t.Setenv("XDG_STATE_HOME", filepath.Join(root, "xdg-state"))
+			t.Setenv("AWF_AUDIT_LOG", hostLog)
+
+			cmd := cli.NewRootCommand(cli.WithDiscoveredOperationProvider(adapter))
+			var stdout, stderr bytes.Buffer
+			cmd.SetOut(&stdout)
+			cmd.SetErr(&stderr)
+			cmd.SetArgs([]string{"--storage", storagePath, "--no-color", "run", workflowPath, "--input", "payload=" + payload})
+			err := cmd.Execute()
+			if tt.wantExecutionErr != nil {
+				require.ErrorIs(t, err, tt.wantExecutionErr)
+			} else {
+				require.NoError(t, err)
+				executions, listErr := store.NewJSONStore(filepath.Join(storagePath, "states")).List(context.Background())
+				require.NoError(t, listErr)
+				require.Len(t, executions, 1)
+				execution, loadErr := store.NewJSONStore(filepath.Join(storagePath, "states")).Load(context.Background(), executions[0])
+				require.NoError(t, loadErr)
+				assert.Equal(t, tt.wantResponse, execution.States["send"].Response)
+				assert.Equal(t, payload, execution.GetInputs()["payload"],
+					"adapter mutation must not alter persisted workflow input")
+			}
+
+			calls := adapter.recordedCalls()
+			require.Len(t, calls, 1)
+			assert.Equal(t, map[string]any{"backend": tt.wantBackend, "channel": tt.wantChannel, "text": payload}, calls[0].inputs)
+			combined := stdout.String() + stderr.String()
+			for _, canary := range []string{configuredBackend, configuredChannel, explicitBackend, explicitChannel, payload, "adapter-mutated-output-canary"} {
+				assert.NotContains(t, combined, canary)
+				if audit, readErr := os.ReadFile(hostLog); readErr == nil {
+					assert.NotContains(t, string(audit), canary)
+				}
+			}
+		})
+	}
 }
 
 func TestSingleStepWiringPropagatesNotifierDefaultsAndFailures(t *testing.T) {
@@ -101,7 +211,7 @@ func assertNotifierWiringFailure(t *testing.T, path notifierWiringPath) {
 		defaultChannel = "default-channel-output-canary"
 		payload        = "payload-output-canary"
 	)
-	adapter := &notifierWiringAdapter{}
+	adapter := &notifierWiringAdapter{err: errNotifierWiringAdapter}
 
 	root := t.TempDir()
 	storagePath := filepath.Join(root, "storage")
@@ -146,8 +256,8 @@ func assertNotifierWiringFailure(t *testing.T, path notifierWiringPath) {
 	assert.Equal(t, cli.ExitExecution, exitCoder.ExitCode())
 	calls := adapter.recordedCalls()
 	require.Len(t, calls, 1, "the discovered adapter must execute once for %s", path)
-	assert.Equal(t, "adapter.send", calls[0].name)
-	assert.Equal(t, map[string]any{"channel": defaultChannel, "text": payload}, calls[0].inputs)
+	assert.Equal(t, "notifier.send", calls[0].name)
+	assert.Equal(t, map[string]any{"backend": backend, "channel": defaultChannel, "text": payload}, calls[0].inputs)
 
 	combinedOutput := stdout.String() + stderr.String()
 	assert.NotContains(t, strings.ToLower(combinedOutput), "workflow completed", "failure must not render a successful operation result")

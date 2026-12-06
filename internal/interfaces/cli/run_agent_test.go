@@ -6,11 +6,22 @@ package cli_test
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/awf-project/cli/internal/application"
+	"github.com/awf-project/cli/internal/domain/pluginmodel"
+	"github.com/awf-project/cli/internal/domain/ports"
+	"github.com/awf-project/cli/internal/domain/workflow"
+	"github.com/awf-project/cli/internal/infrastructure/store"
 	"github.com/awf-project/cli/internal/interfaces/cli"
+	"github.com/awf-project/cli/pkg/plugin/sdk"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -655,4 +666,252 @@ states:
 	// Should handle long prompts gracefully (might truncate or wrap)
 	assert.Contains(t, output, "Dry Run", "should display dry-run header")
 	assert.Contains(t, output, "long_prompt", "should display step name")
+}
+
+type autonomousNotifierCall struct {
+	name   string
+	inputs map[string]any
+}
+
+type autonomousNotifierProvider struct {
+	mu        sync.Mutex
+	calls     []autonomousNotifierCall
+	lookups   int
+	lists     int
+	result    *pluginmodel.OperationResult
+	err       error
+	onExecute func()
+}
+
+func (p *autonomousNotifierProvider) GetOperation(name string) (*pluginmodel.OperationSchema, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.lookups++
+	if name != "notifier.send" {
+		return nil, false
+	}
+	return &pluginmodel.OperationSchema{Name: name, PluginName: "notifier"}, true
+}
+
+func (p *autonomousNotifierProvider) ListOperations() []*pluginmodel.OperationSchema {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.lists++
+	return []*pluginmodel.OperationSchema{{Name: "notifier.send", PluginName: "notifier"}}
+}
+
+func (p *autonomousNotifierProvider) Execute(
+	_ context.Context,
+	name string,
+	inputs map[string]any,
+) (*pluginmodel.OperationResult, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	clonedInputs := make(map[string]any, len(inputs))
+	for key, value := range inputs {
+		clonedInputs[key] = value
+	}
+	p.calls = append(p.calls, autonomousNotifierCall{name: name, inputs: clonedInputs})
+	if p.onExecute != nil {
+		p.onExecute()
+	}
+	return p.result, p.err
+}
+
+func (p *autonomousNotifierProvider) snapshot() ([]autonomousNotifierCall, int, int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	calls := append([]autonomousNotifierCall(nil), p.calls...)
+	return calls, p.lookups, p.lists
+}
+
+type recordingCommandExecutor struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (e *recordingCommandExecutor) Execute(_ context.Context, _ *ports.Command) (*ports.CommandResult, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.calls++
+	return &ports.CommandResult{ExitCode: 0}, nil
+}
+
+func (e *recordingCommandExecutor) callCount() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.calls
+}
+
+func TestRunCommandUsesAutonomousNotifierProvider(t *testing.T) {
+	provider := &autonomousNotifierProvider{result: &pluginmodel.OperationResult{Success: true}}
+	root, storagePath, workflowPath := setupAutonomousNotifierWorkflow(t, "run-payload")
+
+	cmd := cli.NewRootCommand(cli.WithDiscoveredOperationProvider(provider))
+	cmd.SetArgs([]string{"--storage", storagePath, "--no-color", "run", workflowPath})
+	require.NoError(t, cmd.Execute())
+
+	calls, _, _ := provider.snapshot()
+	require.Len(t, calls, 1)
+	assert.Equal(t, "notifier.send", calls[0].name)
+	assert.Equal(t, map[string]any{
+		"backend": "adapter",
+		"channel": "alerts",
+		"text":    "run-payload",
+	}, calls[0].inputs)
+	assert.DirExists(t, root)
+}
+
+func TestSingleStepCommandUsesAutonomousNotifierProvider(t *testing.T) {
+	provider := &autonomousNotifierProvider{result: &pluginmodel.OperationResult{Success: true}}
+	_, storagePath, workflowPath := setupAutonomousNotifierWorkflow(t, "step-payload")
+
+	cmd := cli.NewRootCommand(cli.WithDiscoveredOperationProvider(provider))
+	cmd.SetArgs([]string{"--storage", storagePath, "--no-color", "run", workflowPath, "--step", "send"})
+	require.NoError(t, cmd.Execute())
+
+	calls, _, _ := provider.snapshot()
+	require.Len(t, calls, 1)
+	assert.Equal(t, "notifier.send", calls[0].name)
+	assert.Equal(t, map[string]any{
+		"backend": "adapter",
+		"channel": "alerts",
+		"text":    "step-payload",
+	}, calls[0].inputs)
+}
+
+func TestResumeCommandUsesAutonomousNotifierProvider(t *testing.T) {
+	provider := &autonomousNotifierProvider{result: &pluginmodel.OperationResult{Success: true}}
+	executor := &recordingCommandExecutor{}
+	_, storagePath, workflowPath := setupAutonomousNotifierWorkflow(t, "{{inputs.message}}")
+
+	state := workflow.NewExecutionContext("resume-notifier-id", filepath.Base(workflowPath))
+	state.Status = workflow.StatusFailed
+	state.CurrentStep = "send"
+	state.Inputs = map[string]any{"message": "saved-resume-payload"}
+	state.States["completed_side_effect"] = workflow.StepState{
+		Name: "completed_side_effect", Status: workflow.StatusCompleted, Output: "already-ran",
+	}
+	require.NoError(t, store.NewJSONStore(filepath.Join(storagePath, "states")).Save(context.Background(), state))
+
+	cmd := cli.NewRootCommand(
+		cli.WithDiscoveredOperationProvider(provider),
+		cli.WithCommandExecutor(executor),
+	)
+	cmd.SetArgs([]string{"--storage", storagePath, "--no-color", "resume", state.WorkflowID})
+	require.NoError(t, cmd.Execute())
+
+	calls, _, _ := provider.snapshot()
+	require.Len(t, calls, 1)
+	assert.Equal(t, "saved-resume-payload", calls[0].inputs["text"])
+	assert.Zero(t, executor.callCount(), "resume must not replay the completed command step")
+}
+
+func TestDryRunDoesNotStartNotifierOrAdapter(t *testing.T) {
+	_, storagePath, workflowPath := setupAutonomousNotifierWorkflow(t, "dry-run-payload")
+	var providerConstruction, adapterStart, dispatch int
+
+	cmd := cli.NewRootCommand(cli.WithPluginSystemInitializer(
+		func(_ context.Context, _ *cli.Config, logger ports.Logger) (*cli.PluginSystemResult, error) {
+			providerConstruction++
+			adapterStart++
+			return &cli.PluginSystemResult{
+				Service: application.NewPluginService(nil, nil, logger),
+				Manager: &autonomousNotifierProvider{
+					result:    &pluginmodel.OperationResult{Success: true},
+					onExecute: func() { dispatch++ },
+				},
+				Cleanup: func() {},
+			}, nil
+		},
+	))
+	cmd.SetArgs([]string{"--storage", storagePath, "--no-color", "run", workflowPath, "--dry-run"})
+	require.NoError(t, cmd.Execute())
+
+	assert.Zero(t, providerConstruction, "dry-run must not construct the notifier provider")
+	assert.Zero(t, adapterStart, "dry-run must not start the notifier adapter")
+	assert.Zero(t, dispatch, "dry-run must not dispatch notifier.send")
+}
+
+func TestRunCommandPropagatesNotifierDelegationFailure(t *testing.T) {
+	t.Run("routing failure", func(t *testing.T) {
+		delegationErr := &sdk.DelegationError{
+			Code: sdk.DelegationErrorCodeDenied, Message: "plugin delegation is denied",
+		}
+		provider := &autonomousNotifierProvider{err: delegationErr}
+		_, storagePath, workflowPath := setupAutonomousNotifierWorkflow(t, "secret-payload")
+
+		cmd := cli.NewRootCommand(cli.WithDiscoveredOperationProvider(provider))
+		cmd.SetArgs([]string{"--storage", storagePath, "--no-color", "run", workflowPath})
+		err := cmd.Execute()
+
+		require.Error(t, err)
+		assert.ErrorIs(t, err, delegationErr)
+		var got *sdk.DelegationError
+		require.ErrorAs(t, err, &got)
+		assert.Same(t, delegationErr, got)
+		assert.Equal(t, sdk.DelegationErrorCodeDenied, got.Code)
+		assert.Equal(t, "plugin delegation is denied", got.Message)
+		assert.Nil(t, errors.Unwrap(got))
+		calls, _, _ := provider.snapshot()
+		assert.Len(t, calls, 1)
+	})
+
+	t.Run("business failure", func(t *testing.T) {
+		businessResult := &pluginmodel.OperationResult{Success: false, Error: "delivery rejected"}
+		provider := &autonomousNotifierProvider{result: businessResult}
+		_, storagePath, workflowPath := setupAutonomousNotifierWorkflow(t, "business-payload")
+
+		cmd := cli.NewRootCommand(cli.WithDiscoveredOperationProvider(provider))
+		cmd.SetArgs([]string{"--storage", storagePath, "--no-color", "run", workflowPath})
+		err := cmd.Execute()
+
+		require.ErrorContains(t, err, businessResult.Error)
+		var delegationErr *sdk.DelegationError
+		assert.NotErrorAs(t, err, &delegationErr)
+		calls, _, _ := provider.snapshot()
+		assert.Len(t, calls, 1)
+	})
+}
+
+func setupAutonomousNotifierWorkflow(t *testing.T, text string) (root, storagePath, workflowPath string) {
+	t.Helper()
+	root = t.TempDir()
+	storagePath = filepath.Join(root, "storage")
+	workflowPath = filepath.Join(root, "autonomous-notifier.yaml")
+	require.NoError(t, os.MkdirAll(filepath.Join(root, ".awf"), 0o700))
+	require.NoError(t, os.WriteFile(
+		filepath.Join(root, ".awf", "config.yaml"),
+		[]byte("notifier:\n  backend: adapter\n  default_channel: alerts\n"),
+		0o600,
+	))
+	require.NoError(t, os.WriteFile(workflowPath, []byte(fmt.Sprintf(`name: autonomous-notifier
+version: "1.0"
+inputs:
+  - name: message
+    type: string
+    required: false
+states:
+  initial: completed_side_effect
+  completed_side_effect:
+    type: step
+    command: echo completed
+    on_success: send
+  send:
+    type: operation
+    operation: notifier.send
+    inputs:
+      text: %q
+    on_success: done
+  done:
+    type: terminal
+    status: success
+`, text)), 0o600))
+
+	t.Chdir(root)
+	t.Setenv("AWF_WORKFLOWS_PATH", root)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "xdg-config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(root, "xdg-data"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(root, "xdg-state"))
+	return root, storagePath, workflowPath
 }

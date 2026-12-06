@@ -6,15 +6,21 @@ import (
 	"os"
 	"testing"
 
+	"github.com/awf-project/cli/internal/application"
 	"github.com/awf-project/cli/internal/domain/pluginmodel"
+	"github.com/awf-project/cli/internal/domain/ports"
+	"github.com/awf-project/cli/internal/domain/workflow"
 	"github.com/awf-project/cli/internal/infrastructure/notifier"
+	"github.com/awf-project/cli/pkg/plugin/sdk"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 type recordingOperationProvider struct {
-	operations map[string]*pluginmodel.OperationSchema
-	calls      []recordedOperationCall
+	operations         map[string]*pluginmodel.OperationSchema
+	calls              []recordedOperationCall
+	executeErr         error
+	autonomousNotifier bool
 }
 
 type recordedOperationCall struct {
@@ -23,6 +29,9 @@ type recordedOperationCall struct {
 }
 
 func (p *recordingOperationProvider) GetOperation(name string) (*pluginmodel.OperationSchema, bool) {
+	if p.autonomousNotifier && name == notifier.OperationSend {
+		return &pluginmodel.OperationSchema{Name: name, PluginName: "notifier"}, true
+	}
 	operation, found := p.operations[name]
 	return operation, found
 }
@@ -41,7 +50,24 @@ func (p *recordingOperationProvider) Execute(
 	inputs map[string]any,
 ) (*pluginmodel.OperationResult, error) {
 	p.calls = append(p.calls, recordedOperationCall{name: name, inputs: inputs})
+	if p.executeErr != nil {
+		return nil, p.executeErr
+	}
 	return &pluginmodel.OperationResult{Success: true, Outputs: map[string]any{"operation": name}}, nil
+}
+
+func (p *recordingOperationProvider) PreflightDelegation(
+	_ context.Context,
+	_ string,
+	operation pluginmodel.QualifiedOperation,
+) error {
+	if p.executeErr != nil {
+		return p.executeErr
+	}
+	if schema, found := p.operations[operation.String()]; !found || schema == nil {
+		return &sdk.DelegationError{Code: sdk.DelegationErrorCodeOperationUnknown, Message: "plugin delegation operation is unknown"}
+	}
+	return nil
 }
 
 func TestNotifierProviderCompositionPreservesExternalOperations(t *testing.T) {
@@ -105,48 +131,99 @@ func TestNotifierProviderCompositionPreservesExternalOperations(t *testing.T) {
 		"channel": "alerts",
 		"text":    "payload-canary",
 	})
-	assert.ErrorIs(t, err, notifier.ErrAdapterUnavailable)
+	assert.ErrorIs(t, err, pluginmodel.ErrNotImplemented)
+	assert.ErrorContains(t, err, "install and enable the Notifier plugin")
 }
 
-func TestNotifierProviderCompositionAppliesConfiguredDefaults(t *testing.T) {
-	external := &recordingOperationProvider{operations: map[string]*pluginmodel.OperationSchema{
-		"configured.send": {Name: "configured.send", PluginName: "configured"},
-		"explicit.send":   {Name: "explicit.send", PluginName: "explicit"},
-	}}
-	provider := ComposeOperationProvider(
-		Settings{Backend: "configured", DefaultChannel: "configured-channel-canary"},
-		true,
-		external,
-	)
-	rich := map[string]any{"token": "payload-canary"}
+func TestNotifierValidationCompositionChecksConcreteAuthorizedTargets(t *testing.T) {
+	tests := []struct {
+		name        string
+		operations  map[string]*pluginmodel.OperationSchema
+		externalErr error
+		autonomous  bool
+		wantCode    sdk.DelegationErrorCode
+		wantMessage string
+	}{
+		{
+			name:       "authorized target",
+			autonomous: true,
+			operations: map[string]*pluginmodel.OperationSchema{
+				"configured.send": {Name: "configured.send", PluginName: "configured"},
+			},
+		},
+		{
+			name:       "target missing",
+			autonomous: true,
+			operations: map[string]*pluginmodel.OperationSchema{
+				"configured.send": {Name: "configured.send", PluginName: "configured"},
+			},
+			externalErr: &sdk.DelegationError{
+				Code: sdk.DelegationErrorCodeTargetMissing, Message: "plugin delegation target is unavailable",
+			},
+			wantCode: sdk.DelegationErrorCodeTargetMissing, wantMessage: "plugin delegation target is unavailable",
+		},
+		{
+			name:        "operation not advertised",
+			autonomous:  true,
+			operations:  map[string]*pluginmodel.OperationSchema{},
+			wantCode:    sdk.DelegationErrorCodeOperationUnknown,
+			wantMessage: "plugin delegation operation is unknown",
+		},
+		{
+			name: "permission denied",
+			operations: map[string]*pluginmodel.OperationSchema{
+				"configured.send": {Name: "configured.send", PluginName: "configured"},
+			},
+			externalErr: &sdk.DelegationError{
+				Code: sdk.DelegationErrorCodeDenied, Message: "plugin delegation is denied",
+			},
+			wantCode: sdk.DelegationErrorCodeDenied, wantMessage: "plugin delegation is denied",
+		},
+	}
 
-	stdout, stderr := captureOutput(t, func() {
-		result, err := provider.Execute(context.Background(), notifier.OperationSend, map[string]any{
-			"text": "default-payload-canary",
-			"rich": rich,
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			external := &recordingOperationProvider{
+				operations: tt.operations, executeErr: tt.externalErr, autonomousNotifier: tt.autonomous,
+			}
+			provider := ComposeOperationProvider(Settings{Backend: "configured", DefaultChannel: "alerts"}, true, external)
+
+			service := application.NewWorkflowService(nil, nil, nil, ports.NopLogger{}, nil)
+			service.SetPluginOperationProvider(provider)
+			wf := &workflow.Workflow{
+				Name: "notifier-validation", Version: "1.0", Initial: "send",
+				Steps: map[string]*workflow.Step{
+					"send": {
+						Name: "send", Type: workflow.StepTypeOperation, Operation: notifier.OperationSend,
+						OperationInputs: map[string]any{"text": "payload"}, OnSuccess: "done",
+					},
+					"done": {Name: "done", Type: workflow.StepTypeTerminal, Status: workflow.TerminalSuccess},
+				},
+			}
+			err := service.ValidateLoadedWorkflow(context.Background(), wf, wf.Name, ports.ValidateOptions{})
+			if tt.wantCode == "" {
+				require.NoError(t, err)
+				assert.Empty(t, external.calls, "validation must not execute the adapter")
+				return
+			}
+
+			require.Error(t, err)
+			var delegationErr *sdk.DelegationError
+			require.ErrorAs(t, err, &delegationErr)
+			assert.Equal(t, tt.wantCode, delegationErr.Code)
+			assert.Equal(t, tt.wantMessage, delegationErr.Message)
+			assert.Empty(t, external.calls, "validation failures must not invoke a target")
 		})
-		require.NoError(t, err)
-		assert.True(t, result.Success)
+	}
 
-		result, err = provider.Execute(context.Background(), notifier.OperationSend, map[string]any{
-			"backend": "explicit",
-			"channel": "explicit-channel-canary",
-			"text":    "explicit-payload-canary",
-		})
-		require.NoError(t, err)
-		assert.True(t, result.Success)
-	})
-	assert.Empty(t, stdout)
-	assert.Empty(t, stderr)
+	deferred := ComposeOperationProvider(Settings{Backend: "{{inputs.backend}}"}, true, nil)
+	for _, operation := range []string{notifier.OperationSend, notifier.OperationUpdate, notifier.OperationReact, notifier.OperationUpload} {
+		_, found := deferred.GetOperation(operation)
+		assert.True(t, found, "interpolated targets must retain schema validation for %q", operation)
+	}
 
-	require.Len(t, external.calls, 2)
-	assert.Equal(t, "configured.send", external.calls[0].name)
-	assert.Equal(t, "configured-channel-canary", external.calls[0].inputs["channel"])
-	assert.Equal(t, rich, external.calls[0].inputs["rich"])
-	assert.NotContains(t, external.calls[0].inputs, "backend")
-	assert.Equal(t, "explicit.send", external.calls[1].name)
-	assert.Equal(t, "explicit-channel-canary", external.calls[1].inputs["channel"])
-	assert.NotContains(t, external.calls[1].inputs, "backend")
+	skipped := ComposeOperationProvider(Settings{Backend: "configured"}, true, nil)
+	assert.ElementsMatch(t, operationNames(deferred.ListOperations()), operationNames(skipped.ListOperations()))
 }
 
 func operationNames(operations []*pluginmodel.OperationSchema) []string {

@@ -5,60 +5,35 @@ import (
 	"strings"
 
 	"github.com/awf-project/cli/internal/domain/pluginmodel"
+	notifiercontract "github.com/awf-project/cli/pkg/plugin/notifier"
 )
 
 func operationSchemas(defaultBackend, defaultChannel string) []*pluginmodel.OperationSchema {
-	channelRequired := strings.TrimSpace(defaultChannel) == ""
-	channel := pluginmodel.InputSchema{Type: pluginmodel.InputTypeString, Required: channelRequired}
-	if !channelRequired {
-		channel.Default = defaultChannel
-		channel.Validation = "nonblank"
+	contracts := notifiercontract.Contracts(notifiercontract.Defaults{
+		Backend: defaultBackend,
+		Channel: defaultChannel,
+	})
+	schemas := make([]*pluginmodel.OperationSchema, 0, len(contracts))
+	for _, contract := range contracts {
+		inputs := make(map[string]pluginmodel.InputSchema, len(contract.Inputs))
+		for name, input := range contract.Inputs {
+			inputs[name] = pluginmodel.InputSchema{
+				Type:       input.Type,
+				Required:   input.Required,
+				Default:    input.Default,
+				Validation: input.Validation,
+			}
+		}
+		outputs := make([]string, len(contract.Outputs))
+		copy(outputs, contract.Outputs)
+		schemas = append(schemas, &pluginmodel.OperationSchema{
+			Name:       contract.Name,
+			PluginName: "notifier",
+			Inputs:     inputs,
+			Outputs:    outputs,
+		})
 	}
-	backend := pluginmodel.InputSchema{
-		Type:       pluginmodel.InputTypeString,
-		Required:   strings.TrimSpace(defaultBackend) == "",
-		Validation: pluginmodel.ValidationRuleNotifierBackend,
-	}
-	if !backend.Required {
-		backend.Default = defaultBackend
-	}
-	requiredString := pluginmodel.InputSchema{Type: pluginmodel.InputTypeString, Required: true}
-	optionalString := pluginmodel.InputSchema{Type: pluginmodel.InputTypeString}
-
-	return []*pluginmodel.OperationSchema{
-		{
-			Name: OperationSend, PluginName: "notifier",
-			Inputs: map[string]pluginmodel.InputSchema{
-				"backend": backend, "channel": channel, "text": requiredString,
-				"rich": {Type: pluginmodel.InputTypeObject}, "thread_id": optionalString,
-			},
-			Outputs: []string{"message_id", "channel"},
-		},
-		{
-			Name: OperationUpdate, PluginName: "notifier",
-			Inputs: map[string]pluginmodel.InputSchema{
-				"backend": backend, "channel": channel, "message_id": requiredString,
-				"text": requiredString, "rich": {Type: pluginmodel.InputTypeObject},
-			},
-			Outputs: []string{"message_id"},
-		},
-		{
-			Name: OperationReact, PluginName: "notifier",
-			Inputs: map[string]pluginmodel.InputSchema{
-				"backend": backend, "channel": channel, "message_id": requiredString,
-				"emoji": requiredString,
-			},
-			Outputs: []string{"ok"},
-		},
-		{
-			Name: OperationUpload, PluginName: "notifier",
-			Inputs: map[string]pluginmodel.InputSchema{
-				"backend": backend, "channel": channel, "filename": requiredString,
-				"content": requiredString, "title": optionalString,
-			},
-			Outputs: []string{"file_id", "permalink"},
-		},
-	}
+	return schemas
 }
 
 func normalizeRequest(name string, inputs map[string]any, defaults settings) (normalizedRequest, error) {
@@ -126,16 +101,16 @@ func resolveString(inputs map[string]any, field, fallback string, required bool)
 	value, exists := inputs[field]
 	if !exists {
 		if strings.TrimSpace(fallback) == "" && required {
-			return "", invalidInput(field, "is required")
+			return fallback, invalidInput(field, "is required")
 		}
 		return fallback, nil
 	}
 	stringValue, ok := value.(string)
 	if !ok {
-		return "", invalidInput(field, "must be a string")
+		return stringValue, invalidInput(field, "must be a string")
 	}
 	if strings.TrimSpace(stringValue) == "" {
-		return "", invalidInput(field, "must not be blank")
+		return stringValue, invalidInput(field, "must not be blank")
 	}
 	return stringValue, nil
 }

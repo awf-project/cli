@@ -62,3 +62,18 @@ func (c *CompositeOperationProvider) Execute(ctx context.Context, name string, i
 	}
 	return nil, fmt.Errorf("operation not found: %s", name)
 }
+
+func (c *CompositeOperationProvider) ValidateOperation(ctx context.Context, name string, inputs map[string]any) error {
+	for _, provider := range c.providers {
+		if provider == nil {
+			continue
+		}
+		if _, found := provider.GetOperation(name); found {
+			if validator, ok := provider.(ports.OperationValidator); ok {
+				return validator.ValidateOperation(ctx, name, inputs)
+			}
+			return nil
+		}
+	}
+	return nil
+}

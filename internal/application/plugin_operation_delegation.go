@@ -13,8 +13,9 @@ import (
 )
 
 var (
-	_ ports.OperationProvider        = (*PluginOperationDelegator)(nil)
-	_ ports.PluginOperationDelegator = (*PluginOperationDelegator)(nil)
+	_ ports.OperationProvider                    = (*PluginOperationDelegator)(nil)
+	_ ports.PluginOperationDelegator             = (*PluginOperationDelegator)(nil)
+	_ ports.PluginOperationDelegationPreflighter = (*PluginOperationDelegator)(nil)
 )
 
 // PluginOperationDelegator applies host-owned scope, authorization, and cycle
@@ -45,6 +46,29 @@ func NewPluginOperationDelegator(
 		state:    state,
 		scopes:   make(map[pluginmodel.DelegationScopeID]pluginmodel.DelegationChain),
 	}
+}
+
+// PreflightDelegation checks target existence, enablement, exact caller
+// permission, and advertised operation membership without executing a plugin.
+func (d *PluginOperationDelegator) PreflightDelegation(
+	ctx context.Context,
+	caller string,
+	qualified pluginmodel.QualifiedOperation,
+) error {
+	if _, ok := d.plugin(qualified.Plugin); !ok {
+		return newDelegationError(domainerrors.ErrorCodeExecutionPluginDelegationTargetMissing,
+			"plugin delegation target is unavailable", nil)
+	}
+	if d.state != nil && !d.state.IsPluginEnabled(qualified.Plugin) {
+		return newDelegationError(domainerrors.ErrorCodeExecutionPluginDisabled,
+			"plugin delegation target is disabled", nil)
+	}
+	callerInfo, ok := d.plugin(caller)
+	if !ok || !callerInfo.Manifest.AllowsDelegation(qualified) {
+		return newDelegationError(domainerrors.ErrorCodeExecutionPluginDelegationDenied,
+			"plugin delegation is denied", nil)
+	}
+	return d.ensureOperationAvailable(ctx, qualified)
 }
 
 func (d *PluginOperationDelegator) GetOperation(name string) (*pluginmodel.OperationSchema, bool) {
@@ -229,7 +253,7 @@ func (d *PluginOperationDelegator) executeDelegatedOperation(
 	}
 	return nil, newDelegationError(
 		domainerrors.ErrorCodeExecutionPluginDelegationTargetUnavailable,
-		"plugin delegation target is unavailable",
+		"delegation target is unavailable",
 		err,
 	)
 }

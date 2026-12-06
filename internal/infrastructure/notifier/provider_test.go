@@ -282,3 +282,12 @@ func TestNotifierPreservesCancellationAndAdapterFailures(t *testing.T) {
 		assert.Equal(t, 1, executions)
 	})
 }
+
+func TestNotifierSchemaProviderRejectsExecution(t *testing.T) {
+	provider := NewSchemaProvider("slack", "alerts")
+
+	result, err := provider.Execute(context.Background(), OperationSend, map[string]any{"text": "hello"})
+
+	assert.Nil(t, result)
+	assert.ErrorIs(t, err, pluginmodel.ErrNotImplemented)
+}

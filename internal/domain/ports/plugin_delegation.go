@@ -24,6 +24,12 @@ type PluginOperationDelegator interface {
 	) (*pluginmodel.OperationResult, error)
 }
 
+// PluginOperationDelegationPreflighter validates one exact delegated target
+// without invoking it.
+type PluginOperationDelegationPreflighter interface {
+	PreflightDelegation(ctx context.Context, caller string, operation pluginmodel.QualifiedOperation) error
+}
+
 // PluginOperationLookup checks exact operation membership on one live target.
 // A false result is authoritative only when the target returned a valid
 // advertised-operation list; context and target availability failures are

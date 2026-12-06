@@ -597,6 +597,13 @@ func (s *WorkflowService) validateOperationStep(stepName string, step *workflow.
 	)
 	failures = slices.Concat(failures, referenceErrors)
 	validationSchema := staticOperationSchema(schema, deferredFields, missingFields)
+	// Execution preflight leaves backend normalization to the notifier so runtime
+	// errors keep their established execution taxonomy and precise private cause.
+	// Static `validate` retains the field and reports the stable redacted schema
+	// diagnostics required even when plugin availability checks are skipped.
+	if requireInputs && strings.HasPrefix(operationName, "notifier.") {
+		delete(validationSchema.Inputs, "backend")
+	}
 
 	findings, validationErr := operation.ValidateInputsDetailed(validationSchema, resolved)
 	fieldPaths := operationFindingPaths(stepName, findings, missingFields)
@@ -608,6 +615,14 @@ func (s *WorkflowService) validateOperationStep(stepName string, step *workflow.
 		failures = append(failures, operationValidationError(
 			operationName, stepName, fieldPaths, requiredFields, validationErr,
 		))
+	}
+	if len(fieldPaths) == 0 {
+		if validator, ok := s.opProvider.(ports.OperationValidator); ok {
+			if err := validator.ValidateOperation(context.Background(), operationName, resolved); err != nil {
+				failures = append(failures, operationValidationError(operationName, stepName,
+					[]string{operationFieldPath(stepName, "inputs")}, nil, err))
+			}
+		}
 	}
 	return failures
 }
@@ -821,7 +836,10 @@ func operationValidationError(
 	cause error,
 ) error {
 	message := fmt.Sprintf("invalid inputs for operation %q in step %q", operationName, stepName)
+	var delegationErr *domerrors.StructuredError
 	switch {
+	case errors.As(cause, &delegationErr) && strings.HasPrefix(string(delegationErr.Code), "EXECUTION.PLUGIN."):
+		message = string(delegationErr.Code) + ": " + delegationErr.Message
 	case errors.Is(cause, operation.ErrOperationNotFound):
 		message = fmt.Sprintf("operation %q not found in step %q", operationName, stepName)
 	case len(requiredFields) > 0:
@@ -835,7 +853,11 @@ func operationValidationError(
 		}
 		message += ": " + strings.Join(reasons, "; ")
 	case strings.HasPrefix(operationName, "notifier.") && len(fieldPaths) > 0:
-		message += ": invalid field " + strings.Join(fieldPaths, ", ")
+		if cause != nil {
+			message += ": " + cause.Error()
+		} else {
+			message += ": invalid field " + strings.Join(fieldPaths, ", ")
+		}
 	}
 	validationErr := domerrors.NewStructuredError(domerrors.ErrorCodeUserInputValidationFailed,
 		message,

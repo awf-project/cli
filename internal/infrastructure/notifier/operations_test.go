@@ -102,3 +102,19 @@ func TestNotifierSchemasExposeProviderNeutralContracts(t *testing.T) {
 	assert.False(t, found)
 	assert.Nil(t, unknown)
 }
+
+func TestNotifierSchemaProviderMatchesExecutableContractsWithFreshCopies(t *testing.T) {
+	executable := NewProvider(nil, "slack", "alerts")
+	schemaOnly := NewSchemaProvider("slack", "alerts")
+
+	assert.Equal(t, executable.ListOperations(), schemaOnly.ListOperations())
+
+	first := schemaOnly.ListOperations()
+	require.NotEmpty(t, first)
+	first[0].Inputs["backend"] = pluginmodel.InputSchema{Type: pluginmodel.InputTypeObject}
+	first[0].Outputs[0] = "mutated"
+
+	second := schemaOnly.ListOperations()
+	require.NotEmpty(t, second)
+	assert.Equal(t, executable.ListOperations(), second)
+}
