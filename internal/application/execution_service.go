@@ -417,10 +417,13 @@ func (s *ExecutionService) loadResumedWorkflow(ctx context.Context, execCtx *wor
 	if s.packWorkflowLoader == nil {
 		return nil, fmt.Errorf("workflow %s/%s comes from a pack, and no pack workflow loader is configured", execCtx.PackName, execCtx.WorkflowName)
 	}
-	wf, _, err := s.packWorkflowLoader(ctx, execCtx.PackName, execCtx.WorkflowName)
+	// Reload from the installation the run started in, so a bare child call resolves there too.
+	loadCtx := WithPackDir(ctx, execCtx.PackDir)
+	wf, dir, err := s.packWorkflowLoader(loadCtx, execCtx.PackName, execCtx.WorkflowName)
 	if err != nil {
 		return nil, err
 	}
+	execCtx.PackDir = dir
 	return wf, nil
 }
 
@@ -676,6 +679,19 @@ func (s *ExecutionService) RunWithWorkflowAndRunID(
 	return s.runWithCallStackAndWorkflow(ctx, "", wf, inputs, nil, runID, "", s.awfPaths[AWFPackNameKey])
 }
 
+// RunWithWorkflowInPackAndRunID executes a pre-loaded workflow with packName as its pack context.
+// A service shared by several packs (the HTTP API) cannot fix the pack at construction time, so the
+// pack travels per run: call_workflow resolves bare names inside packName, and the pack tier of
+// prompts_dir/scripts_dir resolution applies to the run.
+func (s *ExecutionService) RunWithWorkflowInPackAndRunID(
+	ctx context.Context,
+	wf *workflow.Workflow,
+	inputs map[string]any,
+	runID, packName string,
+) (*workflow.ExecutionContext, error) {
+	return s.runWithCallStackAndWorkflow(ctx, "", wf, inputs, nil, runID, "", packName)
+}
+
 // prepareExecution handles workflow setup: span creation, template expansion, context
 // initialization, input validation, audit emission, and workflow_start hooks.
 // Returns the span-enriched context, the span (caller must End() it), and the execution context.
@@ -711,6 +727,7 @@ func (s *ExecutionService) prepareExecution(
 	execCtx.ParentRunID = parentRunID
 	// Resume reloads the workflow from this pack: its name alone is not enough to find it.
 	execCtx.PackName = effectivePack
+	execCtx.PackDir = PackDirFromContext(ctx)
 	execCtx.Status = workflow.StatusRunning
 	span.SetAttribute("execution_id", execCtx.WorkflowID)
 
@@ -2296,6 +2313,7 @@ func cloneExecutionContext(execCtx *workflow.ExecutionContext) (*workflow.Execut
 		WorkflowID:              execCtx.WorkflowID,
 		WorkflowName:            execCtx.WorkflowName,
 		PackName:                execCtx.PackName,
+		PackDir:                 execCtx.PackDir,
 		ParentRunID:             execCtx.ParentRunID,
 		Status:                  execCtx.GetStatus(),
 		CurrentStep:             execCtx.GetCurrentStep(),
