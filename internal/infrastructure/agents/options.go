@@ -137,6 +137,26 @@ func WithMistralVibeTokenizer(tok ports.Tokenizer) MistralVibeProviderOption {
 	}
 }
 
+type PiProviderOption func(*PiProvider)
+
+func WithPiExecutor(executor ports.CLIExecutor) PiProviderOption {
+	return func(p *PiProvider) {
+		p.executor = executor
+	}
+}
+
+func WithPiLogger(l ports.Logger) PiProviderOption {
+	return func(p *PiProvider) {
+		p.logger = l
+	}
+}
+
+func WithPiTokenizer(tok ports.Tokenizer) PiProviderOption {
+	return func(p *PiProvider) {
+		p.tokenizer = tok
+	}
+}
+
 type OpenAICompatibleProviderOption func(*OpenAICompatibleProvider)
 
 func WithHTTPClient(client *httpx.Client) OpenAICompatibleProviderOption {

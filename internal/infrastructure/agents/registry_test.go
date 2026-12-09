@@ -268,7 +268,7 @@ func TestAgentRegistry_RegisterDefaults(t *testing.T) {
 	assert.NoError(t, err)
 
 	list := registry.List()
-	assert.Len(t, list, 7)
+	assert.Len(t, list, 8)
 	assert.Contains(t, list, "claude")
 	assert.Contains(t, list, "codex")
 	assert.Contains(t, list, "gemini")
@@ -276,13 +276,14 @@ func TestAgentRegistry_RegisterDefaults(t *testing.T) {
 	assert.Contains(t, list, "mistral_vibe")
 	assert.Contains(t, list, "openai_compatible")
 	assert.Contains(t, list, "opencode")
+	assert.Contains(t, list, "pi")
 }
 
 func TestAgentRegistry_RegisterDefaults_EachProviderRetrievable(t *testing.T) {
 	registry := NewAgentRegistry()
 	_ = registry.RegisterDefaults(nil)
 
-	tests := []string{"claude", "codex", "gemini", "github_copilot", "mistral_vibe", "openai_compatible", "opencode"}
+	tests := []string{"claude", "codex", "gemini", "github_copilot", "mistral_vibe", "openai_compatible", "opencode", "pi"}
 
 	for _, name := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -321,7 +322,7 @@ func TestAgentRegistry_RegisterDefaults_Twice(t *testing.T) {
 	assert.Contains(t, err2.Error(), "mistral_vibe")
 
 	list := registry.List()
-	assert.Len(t, list, 7)
+	assert.Len(t, list, 8)
 	assert.Contains(t, list, "mistral_vibe")
 }
 
@@ -471,7 +472,7 @@ func TestAgentRegistry_RegisterDefaults_PartialFailure(t *testing.T) {
 
 	// Verify RegisterDefaults continues on error - other providers should be registered
 	list := registry.List()
-	assert.Len(t, list, 7, "All 7 default providers should be registered (1 pre-existing + 6 new)")
+	assert.Len(t, list, 8, "All 8 default providers should be registered (1 pre-existing + 7 new)")
 	assert.Contains(t, list, "claude")
 	assert.Contains(t, list, "codex")
 	assert.Contains(t, list, "gemini")
@@ -479,8 +480,9 @@ func TestAgentRegistry_RegisterDefaults_PartialFailure(t *testing.T) {
 	assert.Contains(t, list, "mistral_vibe")
 	assert.Contains(t, list, "openai_compatible")
 	assert.Contains(t, list, "opencode")
+	assert.Contains(t, list, "pi")
 
-	for _, name := range []string{"claude", "codex", "gemini", "github_copilot", "mistral_vibe", "openai_compatible", "opencode"} {
+	for _, name := range []string{"claude", "codex", "gemini", "github_copilot", "mistral_vibe", "openai_compatible", "opencode", "pi"} {
 		provider, getErr := registry.Get(name)
 		require.NoError(t, getErr, "Provider %s should be retrievable", name)
 		require.NotNil(t, provider)
@@ -504,7 +506,7 @@ func TestAgentRegistry_RegisterDefaults_MultiplePreRegistered(t *testing.T) {
 	assert.Contains(t, err.Error(), "gemini")
 
 	list := registry.List()
-	assert.Len(t, list, 7)
+	assert.Len(t, list, 8)
 	assert.Contains(t, list, "claude")
 	assert.Contains(t, list, "codex")
 	assert.Contains(t, list, "gemini")
@@ -512,6 +514,7 @@ func TestAgentRegistry_RegisterDefaults_MultiplePreRegistered(t *testing.T) {
 	assert.Contains(t, list, "mistral_vibe")
 	assert.Contains(t, list, "openai_compatible")
 	assert.Contains(t, list, "opencode")
+	assert.Contains(t, list, "pi")
 }
 
 func TestAgentRegistry_RegisterDefaults_AllPreRegistered(t *testing.T) {
@@ -533,7 +536,8 @@ func TestAgentRegistry_RegisterDefaults_AllPreRegistered(t *testing.T) {
 	assert.Contains(t, err2.Error(), "mistral_vibe")
 	assert.Contains(t, err2.Error(), "openai_compatible")
 	assert.Contains(t, err2.Error(), "opencode")
+	assert.Contains(t, err2.Error(), "failed to register pi:")
 
 	list := registry.List()
-	assert.Len(t, list, 7)
+	assert.Len(t, list, 8)
 }

@@ -90,6 +90,7 @@ func (r *AgentRegistry) RegisterDefaults(cmdExec ports.CommandExecutor, openAIOp
 		NewOpenCodeProvider(),
 		NewCopilotProvider(),
 		NewMistralVibeProvider(),
+		NewPiProvider(),
 	}
 
 	var errs []error
