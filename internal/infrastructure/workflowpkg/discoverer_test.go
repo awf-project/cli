@@ -94,6 +94,41 @@ steps:
 	assert.Empty(t, entries)
 }
 
+func TestPackDiscovererAdapter_DiscoverWorkflows_IncludesPackWithoutStateFile(t *testing.T) {
+	dir := t.TempDir()
+	packDir := filepath.Join(dir, "handmade")
+	require.NoError(t, os.MkdirAll(filepath.Join(packDir, "workflows"), 0o755))
+
+	manifest := `name: handmade
+version: "1.0.0"
+author: "test"
+awf_version: ">=0.5.0"
+workflows:
+  - hello
+`
+	require.NoError(t, os.WriteFile(filepath.Join(packDir, "manifest.yaml"), []byte(manifest), 0o644))
+
+	// A hand-written pack has no state.json. LoadPackState then fails, and
+	// ResolveLoadPlan still treats the pack as enabled, so discovery must list it.
+	wfYAML := `name: hello
+description: "Hello"
+initial: start
+steps:
+  start:
+    type: terminal
+    status: success
+    message: done
+`
+	require.NoError(t, os.WriteFile(filepath.Join(packDir, "workflows", "hello.yaml"), []byte(wfYAML), 0o644))
+
+	adapter := workflowpkg.NewPackDiscovererAdapter([]string{dir})
+	entries, err := adapter.DiscoverWorkflows(context.Background())
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	assert.Equal(t, "handmade/hello", entries[0].Name)
+	assert.Equal(t, "handmade", entries[0].Scope)
+}
+
 func TestPackDiscovererAdapter_DiscoverWorkflows_DeduplicatesByName(t *testing.T) {
 	localDir := t.TempDir()
 	globalDir := t.TempDir()

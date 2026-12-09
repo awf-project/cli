@@ -71,8 +71,11 @@ func (a *PackDiscovererAdapter) DiscoverWorkflows(ctx context.Context) ([]workfl
 	var entries []workflow.WorkflowEntry
 	for _, packName := range packNames {
 		packDir := packMap[packName]
+		// A pack without a state file (a hand-written local pack) is enabled, the
+		// same rule ResolveLoadPlan applies; only a readable state that disables
+		// the pack blocks it.
 		state, err := a.loader.LoadPackState(packDir)
-		if err != nil || !state.Enabled {
+		if err == nil && !state.Enabled {
 			continue
 		}
 
