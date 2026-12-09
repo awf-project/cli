@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/awf-project/cli/internal/domain/workflow"
@@ -1750,21 +1751,24 @@ func testOpenAICallerContext(t *testing.T, run openAIContextRun) {
 	})
 
 	t.Run("deadline expiry preserves identity", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
-		defer cancel()
+		// Virtual time advances when the transport blocks on the request context.
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+			defer cancel()
 
-		doer := &contextCapturingHTTPDoer{
-			statusCode: http.StatusOK,
-			body:       successBody,
-			onRequest: func(requestCtx context.Context) {
-				<-requestCtx.Done()
-			},
-		}
-		provider := NewOpenAICompatibleProvider(WithHTTPClient(httpx.NewClient(httpx.WithDoer(doer))))
+			doer := &contextCapturingHTTPDoer{
+				statusCode: http.StatusOK,
+				body:       successBody,
+				onRequest: func(requestCtx context.Context) {
+					<-requestCtx.Done()
+				},
+			}
+			provider := NewOpenAICompatibleProvider(WithHTTPClient(httpx.NewClient(httpx.WithDoer(doer))))
 
-		err := run(ctx, provider, options, nil, nil)
-		require.NotNil(t, doer.request)
-		assert.ErrorIs(t, err, context.DeadlineExceeded)
+			err := run(ctx, provider, options, nil, nil)
+			require.NotNil(t, doer.request)
+			assert.ErrorIs(t, err, context.DeadlineExceeded)
+		})
 	})
 }
 
