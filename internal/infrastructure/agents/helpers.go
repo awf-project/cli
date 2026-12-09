@@ -48,6 +48,24 @@ func getBoolOption(options map[string]any, key string) (value, found bool) {
 	return val, ok
 }
 
+// toStringSlice converts a list option ([]string, or []any holding strings) to []string.
+// Non-string items are dropped; any other type yields nil.
+func toStringSlice(v any) []string {
+	switch typed := v.(type) {
+	case []string:
+		return typed
+	case []any:
+		result := make([]string, 0, len(typed))
+		for _, item := range typed {
+			if s, ok := item.(string); ok {
+				result = append(result, s)
+			}
+		}
+		return result
+	}
+	return nil
+}
+
 func reverseString(s string) string {
 	return stringutil.Reverse(s)
 }

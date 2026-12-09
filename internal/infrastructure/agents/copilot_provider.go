@@ -158,22 +158,6 @@ func appendCopilotOptions(args []string, options map[string]any) []string {
 	return args
 }
 
-func toStringSlice(v any) []string {
-	switch typed := v.(type) {
-	case []string:
-		return typed
-	case []any:
-		result := make([]string, 0, len(typed))
-		for _, item := range typed {
-			if s, ok := item.(string); ok {
-				result = append(result, s)
-			}
-		}
-		return result
-	}
-	return nil
-}
-
 func validateCopilotOptions(options map[string]any) error {
 	var errs []string
 
