@@ -29,6 +29,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `model`, so a pi step must set `model`: pi's own default model cannot be
   resolved from outside, and the step is rejected without it. `mcp_proxy` is
   rejected for this provider.
+- opencode agent steps accept `agent` (`--agent`, to pick an opencode agent such
+  as `plan`), `files` (each attached with `--file`), `archived` (`--archived`,
+  keeps scripted sessions out of opencode's session list) and `permissions`.
+  `permissions` is opencode's permission block written as an ordered list,
+  since opencode applies the last matching rule (`- edit: deny`, or a list of
+  pattern rules under a tool), or a single action for every tool. It requires
+  `agent`: the rules apply globally and to that agent, whose own configured
+  permissions would otherwise come last. Such a step runs opencode on a private
+  server (`--standalone`) that reads the rules from `OPENCODE_CONFIG_CONTENT`,
+  merged into any inline configuration already set.
+
+### Fixed
+
+- opencode steps pass `system_prompt`, and so an agent role, on single-turn
+  steps too, inlined into the message as on a conversation's first turn.
+- opencode receives the prompt after `--`, so a prompt or an attached file name
+  that starts with a dash is no longer read as a flag.
+- opencode checks the type of `model` and `dangerously_skip_permissions`
+  instead of silently ignoring a wrong one.
+- Conversation steps interpolate their agent options like single-turn steps.
+- A CLI provider started with environment overrides in a step's `dir` gets that
+  directory as `PWD`, not awf's own.
+
+### Removed
+
+- opencode no longer type-checks `output_dir` and `verbose`, which it stopped
+  passing to the CLI.
 
 ## [0.13.1] - 2026-12-09
 

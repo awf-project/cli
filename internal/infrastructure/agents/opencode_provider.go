@@ -67,7 +67,12 @@ func (p *OpenCodeProvider) newBase() *baseCLIProvider {
 
 // Execute invokes the OpenCode CLI with the given prompt and options.
 func (p *OpenCodeProvider) Execute(ctx context.Context, prompt string, options map[string]any, stdout, stderr io.Writer) (*workflow.AgentResult, error) {
-	result, rawOutput, err := p.base.execute(ctx, prompt, options, stdout, stderr)
+	runOptions, err := prepareOpenCodeOptions(options)
+	if err != nil {
+		return nil, err
+	}
+
+	result, rawOutput, err := p.base.execute(ctx, prompt, runOptions, stdout, stderr)
 	if err != nil {
 		return nil, err
 	}
@@ -95,30 +100,40 @@ func (p *OpenCodeProvider) Execute(ctx context.Context, prompt string, options m
 
 // ExecuteConversation invokes the OpenCode CLI with conversation history for multi-turn interactions.
 func (p *OpenCodeProvider) ExecuteConversation(ctx context.Context, state *workflow.ConversationState, prompt string, options map[string]any, stdout, stderr io.Writer) (*workflow.ConversationResult, error) {
-	result, _, err := p.base.executeConversation(ctx, state, prompt, options, stdout, stderr)
+	runOptions, err := prepareOpenCodeOptions(options)
+	if err != nil {
+		return nil, err
+	}
+
+	result, _, err := p.base.executeConversation(ctx, state, prompt, runOptions, stdout, stderr)
 	if err != nil {
 		return nil, err
 	}
 	return result, nil
 }
 
+// prepareOpenCodeOptions validates the options, then adds the provider environment that
+// carries the step's permission rules.
+func prepareOpenCodeOptions(options map[string]any) (map[string]any, error) {
+	if err := validateOpenCodeOptions(options); err != nil {
+		return nil, err
+	}
+	return withOpenCodePermissionConfig(options)
+}
+
 // buildExecuteArgs constructs CLI arguments for a single-turn Execute call.
-// opencode CLI syntax: opencode run "prompt" --format <json|default> [--model X]
+// opencode CLI syntax: opencode run --format json [--model X] [--agent Y] [--file=F]... [--archived]
+// [--dangerously-skip-permissions] [--standalone] -- "prompt"
+// The prompt comes after `--` so a prompt starting with a dash is never read as a flag.
+// opencode has no --system-prompt flag, so system_prompt (and an agent role) is inlined.
 func (p *OpenCodeProvider) buildExecuteArgs(prompt string, options map[string]any) ([]string, error) {
-	args := []string{"run", prompt}
 	// Always request NDJSON: session ID extraction, display filter, and raw
 	// display (output_format: json) all consume stream-json events. For
 	// output_format: text, the F082 display filter extracts assistant text
 	// from the "text" events (consistent with Claude's stream-json approach).
-	args = append(args, "--format", "json")
-
-	if model, ok := getStringOption(options, "model"); ok {
-		args = append(args, "--model", model)
-	}
-
-	if skipPerms, ok := getBoolOption(options, "dangerously_skip_permissions"); ok && skipPerms {
-		args = append(args, "--dangerously-skip-permissions")
-	}
+	args := []string{"run", "--format", "json"}
+	args = appendOpenCodeOptions(args, options)
+	args = append(args, "--", buildFirstTurnPrompt(prompt, options))
 
 	return args, nil
 }
@@ -132,20 +147,12 @@ func (p *OpenCodeProvider) buildConversationArgs(state *workflow.ConversationSta
 		effectivePrompt = buildFirstTurnPrompt(prompt, options)
 	}
 
-	args := []string{"run", effectivePrompt}
 	// Always request NDJSON: session ID extraction, display filter, and raw
 	// display (output_format: json) all consume stream-json events. For
 	// output_format: text, the F082 display filter extracts assistant text
 	// from the "text" events (consistent with Claude's stream-json approach).
-	args = append(args, "--format", "json")
-
-	if model, ok := getStringOption(options, "model"); ok {
-		args = append(args, "--model", model)
-	}
-
-	if skipPerms, ok := getBoolOption(options, "dangerously_skip_permissions"); ok && skipPerms {
-		args = append(args, "--dangerously-skip-permissions")
-	}
+	args := []string{"run", "--format", "json"}
+	args = appendOpenCodeOptions(args, options)
 
 	switch {
 	case state.SessionID != "":
@@ -155,7 +162,43 @@ func (p *OpenCodeProvider) buildConversationArgs(state *workflow.ConversationSta
 		args = append(args, "-c")
 	}
 
+	args = append(args, "--", effectivePrompt)
 	return args, nil
+}
+
+// appendOpenCodeOptions appends the opencode run flags shared by single-turn and conversation calls.
+func appendOpenCodeOptions(args []string, options map[string]any) []string {
+	if model, ok := getStringOption(options, "model"); ok {
+		args = append(args, "--model", model)
+	}
+
+	if agent, ok := getStringOption(options, "agent"); ok && agent != "" {
+		args = append(args, "--agent", agent)
+	}
+
+	if files, ok := options["files"]; ok {
+		// --file=PATH keeps a path that starts with a dash from being read as a flag.
+		for _, file := range toStringSlice(files) {
+			args = append(args, "--file="+file)
+		}
+	}
+
+	if archived, ok := getBoolOption(options, "archived"); ok && archived {
+		args = append(args, "--archived")
+	}
+
+	if skipPerms, ok := getBoolOption(options, "dangerously_skip_permissions"); ok && skipPerms {
+		args = append(args, "--dangerously-skip-permissions")
+	}
+
+	// The default `opencode run` hands the prompt to a shared background server that has
+	// already loaded its configuration, so the step's permission rules would never apply.
+	// A private server reads them from OPENCODE_CONFIG_CONTENT.
+	if _, ok := options["permissions"]; ok {
+		args = append(args, "--standalone")
+	}
+
+	return args
 }
 
 // Name returns the provider identifier.
@@ -280,24 +323,68 @@ func sanitizedPreflightCause(err error) error {
 	}
 }
 
+// opencodeMaxFiles is the number of --file flags `opencode run` accepts.
+const opencodeMaxFiles = 100
+
 // validateOpenCodeOptions validates provider-specific options.
 func validateOpenCodeOptions(options map[string]any) error {
 	if options == nil {
 		return nil
 	}
 
-	if outputDir, exists := options["output_dir"]; exists {
-		if _, ok := outputDir.(string); !ok {
-			return errors.New("output_dir must be a string")
+	for _, key := range []string{"model", "agent"} {
+		if value, exists := options[key]; exists {
+			if _, ok := value.(string); !ok {
+				return fmt.Errorf("%s must be a string", key)
+			}
 		}
 	}
 
-	if verbose, exists := options["verbose"]; exists {
-		if _, ok := verbose.(bool); !ok {
-			return errors.New("verbose must be a boolean")
+	for _, key := range []string{"archived", "dangerously_skip_permissions"} {
+		if value, exists := options[key]; exists {
+			if _, ok := value.(bool); !ok {
+				return fmt.Errorf("%s must be a boolean", key)
+			}
 		}
 	}
 
+	if files, exists := options["files"]; exists {
+		if err := validateOpenCodeFiles(files); err != nil {
+			return err
+		}
+	}
+
+	if permissions, exists := options["permissions"]; exists {
+		if _, err := parseOpenCodePermissions(permissions); err != nil {
+			return err
+		}
+		if agent, _ := getStringOption(options, "agent"); agent == "" {
+			return errors.New("permissions requires agent: opencode applies an agent's own permissions after the global ones")
+		}
+	}
+
+	return nil
+}
+
+func validateOpenCodeFiles(files any) error {
+	errNotStrings := errors.New("files must be a list of strings")
+	var count int
+	switch typed := files.(type) {
+	case []string:
+		count = len(typed)
+	case []any:
+		for _, item := range typed {
+			if _, ok := item.(string); !ok {
+				return errNotStrings
+			}
+		}
+		count = len(typed)
+	default:
+		return errNotStrings
+	}
+	if count > opencodeMaxFiles {
+		return fmt.Errorf("files accepts at most %d entries", opencodeMaxFiles)
+	}
 	return nil
 }
 

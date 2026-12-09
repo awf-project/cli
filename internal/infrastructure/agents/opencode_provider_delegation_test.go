@@ -22,65 +22,112 @@ func TestOpenCodeProvider_buildExecuteArgs_HappyPath(t *testing.T) {
 		prompt   string
 		options  map[string]any
 		wantArgs []string
-		wantErr  bool
 	}{
 		{
 			name:     "basic prompt with no options",
 			prompt:   "Create a HTTP server",
 			options:  nil,
-			wantArgs: []string{"run", "Create a HTTP server", "--format", "json"},
-			wantErr:  false,
+			wantArgs: []string{"run", "--format", "json", "--", "Create a HTTP server"},
 		},
 		{
-			name:    "prompt with output_format json",
-			prompt:  "generate code",
-			options: map[string]any{"output_format": "json"},
-			wantArgs: []string{
-				"run", "generate code",
-				"--format", "json",
-			},
-			wantErr: false,
+			name:     "prompt with output_format json",
+			prompt:   "generate code",
+			options:  map[string]any{"output_format": "json"},
+			wantArgs: []string{"run", "--format", "json", "--", "generate code"},
 		},
 		{
-			name:    "prompt with output_format text",
-			prompt:  "test prompt",
-			options: map[string]any{"output_format": "text"},
-			wantArgs: []string{
-				"run", "test prompt",
-				"--format", "json",
-			},
-			wantErr: false,
+			name:     "prompt with output_format text",
+			prompt:   "test prompt",
+			options:  map[string]any{"output_format": "text"},
+			wantArgs: []string{"run", "--format", "json", "--", "test prompt"},
 		},
 		{
-			name:    "special characters in prompt",
-			prompt:  `What's the best way to "deploy" & scale?`,
-			options: nil,
-			wantArgs: []string{
-				"run", `What's the best way to "deploy" & scale?`,
-				"--format", "json",
-			},
-			wantErr: false,
+			name:     "special characters in prompt",
+			prompt:   `What's the best way to "deploy" & scale?`,
+			options:  nil,
+			wantArgs: []string{"run", "--format", "json", "--", `What's the best way to "deploy" & scale?`},
 		},
 		{
 			name:     "empty options map",
 			prompt:   "test",
 			options:  map[string]any{},
-			wantArgs: []string{"run", "test", "--format", "json"},
-			wantErr:  false,
+			wantArgs: []string{"run", "--format", "json", "--", "test"},
+		},
+		{
+			name:     "prompt that looks like a flag stays the prompt",
+			prompt:   "--help",
+			options:  nil,
+			wantArgs: []string{"run", "--format", "json", "--", "--help"},
+		},
+		{
+			name:     "system_prompt is inlined into the message",
+			prompt:   "review the diff",
+			options:  map[string]any{"system_prompt": "You review code."},
+			wantArgs: []string{"run", "--format", "json", "--", "You review code.\n\nreview the diff"},
+		},
+		{
+			name:     "agent option",
+			prompt:   "review the diff",
+			options:  map[string]any{"agent": "plan"},
+			wantArgs: []string{"run", "--format", "json", "--agent", "plan", "--", "review the diff"},
+		},
+		{
+			name:    "model and agent options",
+			prompt:  "review the diff",
+			options: map[string]any{"model": "anthropic/claude-sonnet-4", "agent": "reviewer"},
+			wantArgs: []string{
+				"run", "--format", "json",
+				"--model", "anthropic/claude-sonnet-4",
+				"--agent", "reviewer",
+				"--", "review the diff",
+			},
+		},
+		{
+			name:     "empty agent option is not passed",
+			prompt:   "test",
+			options:  map[string]any{"agent": ""},
+			wantArgs: []string{"run", "--format", "json", "--", "test"},
+		},
+		{
+			name:    "files are attached in order, each as a single argument",
+			prompt:  "summarize",
+			options: map[string]any{"files": []any{"a.md", "--help"}},
+			wantArgs: []string{
+				"run", "--format", "json",
+				"--file=a.md", "--file=--help",
+				"--", "summarize",
+			},
+		},
+		{
+			name:     "archived session",
+			prompt:   "test",
+			options:  map[string]any{"archived": true},
+			wantArgs: []string{"run", "--format", "json", "--archived", "--", "test"},
+		},
+		{
+			name:     "dangerously_skip_permissions",
+			prompt:   "test",
+			options:  map[string]any{"dangerously_skip_permissions": true},
+			wantArgs: []string{"run", "--format", "json", "--dangerously-skip-permissions", "--", "test"},
+		},
+		{
+			name:    "permissions run a private server",
+			prompt:  "test",
+			options: map[string]any{"agent": "plan", "permissions": []any{map[string]any{"edit": "deny"}}},
+			wantArgs: []string{
+				"run", "--format", "json",
+				"--agent", "plan",
+				"--standalone",
+				"--", "test",
+			},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			args, err := provider.buildExecuteArgs(tt.prompt, tt.options)
-
-			if tt.wantErr {
-				assert.Error(t, err)
-			} else {
-				require.NoError(t, err, "should not return error")
-				require.NotNil(t, args, "args should not be nil")
-				assert.Equal(t, tt.wantArgs, args, "CLI arguments should match expected format")
-			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantArgs, args, "CLI arguments should match expected format")
 		})
 	}
 }
@@ -95,55 +142,32 @@ func TestOpenCodeProvider_buildConversationArgs_HappyPath(t *testing.T) {
 		prompt         string
 		options        map[string]any
 		wantArgs       []string
-		wantErr        bool
 	}{
 		{
-			name:           "new conversation with no session",
-			stateSessionID: "",
-			stateTurns:     []workflow.Turn{},
-			prompt:         "Hello",
-			options:        nil,
-			wantArgs:       []string{"run", "Hello", "--format", "json"},
-			wantErr:        false,
+			name:       "new conversation with no session",
+			stateTurns: []workflow.Turn{},
+			prompt:     "Hello",
+			wantArgs:   []string{"run", "--format", "json", "--", "Hello"},
 		},
 		{
 			name:           "resume conversation with session ID",
 			stateSessionID: "session-xyz-123",
 			stateTurns:     []workflow.Turn{{Role: workflow.TurnRoleUser, Content: "previous"}},
 			prompt:         "Continue",
-			options:        nil,
-			wantArgs: []string{
-				"run", "Continue",
-				"--format", "json",
-				"-s", "session-xyz-123",
-			},
-			wantErr: false,
+			wantArgs:       []string{"run", "--format", "json", "-s", "session-xyz-123", "--", "Continue"},
 		},
 		{
-			name:           "conversation with model option",
-			stateSessionID: "",
-			stateTurns:     []workflow.Turn{},
-			prompt:         "test",
-			options:        map[string]any{"model": "gpt-4"},
-			wantArgs: []string{
-				"run", "test",
-				"--format", "json",
-				"--model", "gpt-4",
-			},
-			wantErr: false,
+			name:       "conversation with model option",
+			stateTurns: []workflow.Turn{},
+			prompt:     "test",
+			options:    map[string]any{"model": "gpt-4"},
+			wantArgs:   []string{"run", "--format", "json", "--model", "gpt-4", "--", "test"},
 		},
 		{
-			name:           "conversation when turns exist but no session ID",
-			stateSessionID: "",
-			stateTurns:     []workflow.Turn{{Role: workflow.TurnRoleUser, Content: "first"}, {Role: workflow.TurnRoleAssistant, Content: "response"}},
-			prompt:         "next",
-			options:        nil,
-			wantArgs: []string{
-				"run", "next",
-				"--format", "json",
-				"-c",
-			},
-			wantErr: false,
+			name:       "conversation when turns exist but no session ID",
+			stateTurns: []workflow.Turn{{Role: workflow.TurnRoleUser, Content: "first"}, {Role: workflow.TurnRoleAssistant, Content: "response"}},
+			prompt:     "next",
+			wantArgs:   []string{"run", "--format", "json", "-c", "--", "next"},
 		},
 		{
 			name:           "resume with output_format json",
@@ -151,12 +175,28 @@ func TestOpenCodeProvider_buildConversationArgs_HappyPath(t *testing.T) {
 			stateTurns:     []workflow.Turn{{Role: workflow.TurnRoleUser, Content: "prev"}},
 			prompt:         "continue",
 			options:        map[string]any{"output_format": "json"},
-			wantArgs: []string{
-				"run", "continue",
-				"--format", "json",
-				"-s", "sess-abc",
-			},
-			wantErr: false,
+			wantArgs:       []string{"run", "--format", "json", "-s", "sess-abc", "--", "continue"},
+		},
+		{
+			name:       "new conversation with agent option",
+			stateTurns: []workflow.Turn{},
+			prompt:     "review",
+			options:    map[string]any{"agent": "plan"},
+			wantArgs:   []string{"run", "--format", "json", "--agent", "plan", "--", "review"},
+		},
+		{
+			name:           "resumed conversation keeps the agent option",
+			stateSessionID: "sess-abc",
+			stateTurns:     []workflow.Turn{{Role: workflow.TurnRoleUser, Content: "prev"}},
+			prompt:         "continue",
+			options:        map[string]any{"agent": "plan"},
+			wantArgs:       []string{"run", "--format", "json", "--agent", "plan", "-s", "sess-abc", "--", "continue"},
+		},
+		{
+			name:       "first turn prompt that looks like a flag stays the prompt",
+			stateTurns: []workflow.Turn{},
+			prompt:     "-c",
+			wantArgs:   []string{"run", "--format", "json", "--", "-c"},
 		},
 	}
 
@@ -167,14 +207,8 @@ func TestOpenCodeProvider_buildConversationArgs_HappyPath(t *testing.T) {
 				Turns:     tt.stateTurns,
 			}
 			args, err := provider.buildConversationArgs(state, tt.prompt, tt.options)
-
-			if tt.wantErr {
-				assert.Error(t, err)
-			} else {
-				require.NoError(t, err, "should not return error")
-				require.NotNil(t, args, "args should not be nil")
-				assert.Equal(t, tt.wantArgs, args, "CLI arguments should match expected format")
-			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantArgs, args, "CLI arguments should match expected format")
 		})
 	}
 }
@@ -434,50 +468,63 @@ func TestOpenCodeProvider_ExecuteConversation_NilState_Error(t *testing.T) {
 }
 
 func TestOpenCodeProvider_validateOpenCodeOptions_InvalidTypes(t *testing.T) {
+	manyFiles := make([]any, opencodeMaxFiles+1)
+	for i := range manyFiles {
+		manyFiles[i] = "f.md"
+	}
+	editDeny := []any{map[string]any{"edit": "deny"}}
+
 	tests := []struct {
 		name    string
 		options map[string]any
-		wantErr bool
 		wantMsg string
 	}{
+		{name: "nil options", options: nil},
+		{name: "empty options", options: map[string]any{}},
+		{name: "options opencode does not use are ignored", options: map[string]any{"framework": "django", "verbose": "yes", "output_dir": 123}},
+		{name: "model is a string", options: map[string]any{"model": "anthropic/claude-sonnet-4"}},
+		{name: "model is not a string", options: map[string]any{"model": 42}, wantMsg: "model must be a string"},
+		{name: "agent is not a string", options: map[string]any{"agent": 42}, wantMsg: "agent must be a string"},
+		{name: "dangerously_skip_permissions is not a boolean", options: map[string]any{"dangerously_skip_permissions": "true"}, wantMsg: "dangerously_skip_permissions must be a boolean"},
+		{name: "archived is not a boolean", options: map[string]any{"archived": "yes"}, wantMsg: "archived must be a boolean"},
+		{name: "files is a list of strings", options: map[string]any{"files": []any{"a.md"}}},
+		{name: "files is not a list", options: map[string]any{"files": "a.md"}, wantMsg: "files must be a list of strings"},
+		{name: "files holds a non-string", options: map[string]any{"files": []any{"a.md", 3}}, wantMsg: "files must be a list of strings"},
+		{name: "files over the opencode limit", options: map[string]any{"files": manyFiles}, wantMsg: "files accepts at most 100 entries"},
 		{
-			name:    "valid options",
-			options: map[string]any{"framework": "django", "verbose": true, "output_dir": "/tmp"},
-			wantErr: false,
+			name: "ordered permissions with pattern rules",
+			options: map[string]any{"agent": "plan", "permissions": []any{
+				map[string]any{"*": "ask"},
+				map[string]any{"edit": "deny"},
+				map[string]any{"bash": []any{
+					map[string]any{"*": "deny"},
+					map[string]any{"git diff*": "allow"},
+				}},
+			}},
 		},
-		{
-			name:    "output_dir is not string",
-			options: map[string]any{"output_dir": 123},
-			wantErr: true,
-			wantMsg: "output_dir must be a string",
-		},
-		{
-			name:    "verbose is not bool",
-			options: map[string]any{"verbose": "yes"},
-			wantErr: true,
-			wantMsg: "verbose must be a boolean",
-		},
-		{
-			name:    "nil options",
-			options: nil,
-			wantErr: false,
-		},
-		{
-			name:    "empty options",
-			options: map[string]any{},
-			wantErr: false,
-		},
+		{name: "a single action for every tool", options: map[string]any{"agent": "plan", "permissions": "deny"}},
+		{name: "permissions need an agent", options: map[string]any{"permissions": editDeny}, wantMsg: "permissions requires agent"},
+		{name: "permissions as an unordered mapping", options: map[string]any{"agent": "plan", "permissions": map[string]any{"edit": "deny"}}, wantMsg: "permissions must be a non-empty list"},
+		{name: "unknown action", options: map[string]any{"agent": "plan", "permissions": "never"}, wantMsg: "permissions must be allow, ask, deny or a list of rules"},
+		{name: "empty permission list", options: map[string]any{"agent": "plan", "permissions": []any{}}, wantMsg: "permissions must be a non-empty list"},
+		{name: "rule with two keys", options: map[string]any{"agent": "plan", "permissions": []any{map[string]any{"edit": "deny", "bash": "deny"}}}, wantMsg: "permissions[0] must be a mapping with exactly one key"},
+		{name: "tool listed twice", options: map[string]any{"agent": "plan", "permissions": []any{map[string]any{"edit": "deny"}, map[string]any{"edit": "allow"}}}, wantMsg: `permissions lists "edit" twice`},
+		{name: "unknown rule action", options: map[string]any{"agent": "plan", "permissions": []any{map[string]any{"edit": "never"}}}, wantMsg: "permissions[0].edit must be allow, ask or deny"},
+		{name: "pattern rule with an unknown action", options: map[string]any{"agent": "plan", "permissions": []any{map[string]any{"bash": []any{map[string]any{"rm *": "nope"}}}}}, wantMsg: "permissions[0].bash[0].rm * must be allow, ask or deny"},
+		{name: "pattern rules nested twice", options: map[string]any{"agent": "plan", "permissions": []any{map[string]any{"bash": []any{map[string]any{"git *": []any{map[string]any{"x": "deny"}}}}}}}, wantMsg: "permissions.bash.git * must be allow, ask or deny"},
+		{name: "action-only tool with patterns", options: map[string]any{"agent": "plan", "permissions": []any{map[string]any{"websearch": []any{map[string]any{"*": "deny"}}}}}, wantMsg: "permissions.websearch must be allow, ask or deny"},
+		{name: "rule with the wrong type", options: map[string]any{"agent": "plan", "permissions": []any{map[string]any{"edit": true}}}, wantMsg: "permissions[0].edit must be allow, ask, deny or a list of pattern rules"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			err := validateOpenCodeOptions(tt.options)
-			if tt.wantErr {
-				assert.Error(t, err)
-				assert.Contains(t, err.Error(), tt.wantMsg)
-			} else {
+			if tt.wantMsg == "" {
 				assert.NoError(t, err)
+				return
 			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tt.wantMsg)
 		})
 	}
 }

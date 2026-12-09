@@ -108,16 +108,16 @@ func TestOpenCodeProvider_Execute_ValidationErrors(t *testing.T) {
 		wantErr string
 	}{
 		{
-			name:    "invalid output_dir type",
+			name:    "invalid agent type",
 			prompt:  "test",
-			options: map[string]any{"output_dir": 123},
-			wantErr: "output_dir must be a string",
+			options: map[string]any{"agent": 1},
+			wantErr: "agent must be a string",
 		},
 		{
-			name:    "invalid verbose type",
+			name:    "permissions without an agent",
 			prompt:  "test",
-			options: map[string]any{"verbose": "true"},
-			wantErr: "verbose must be a boolean",
+			options: map[string]any{"permissions": "deny"},
+			wantErr: "permissions requires agent",
 		},
 	}
 
@@ -431,7 +431,7 @@ func TestOpenCodeProvider_Execute_CLIArguments(t *testing.T) {
 			prompt:      "test prompt",
 			options:     nil,
 			wantCmdName: "opencode",
-			wantCmdArgs: []string{"run", "test prompt", "--format", "json"},
+			wantCmdArgs: []string{"run", "--format", "json", "--", "test prompt"},
 		},
 	}
 
