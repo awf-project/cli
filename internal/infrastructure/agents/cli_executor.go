@@ -27,11 +27,16 @@ func NewExecCLIExecutor() *ExecCLIExecutor {
 }
 
 func (e *ExecCLIExecutor) Run(ctx context.Context, name string, stdoutW, stderrW io.Writer, args ...string) (stdout, stderr []byte, err error) {
-	return e.RunWithEnv(ctx, name, nil, stdoutW, stderrW, args...)
+	return e.RunWithEnv(ctx, name, "", nil, stdoutW, stderrW, args...)
 }
 
-func (e *ExecCLIExecutor) RunWithEnv(ctx context.Context, name string, env map[string]string, stdoutW, stderrW io.Writer, args ...string) (stdout, stderr []byte, err error) {
+// RunWithEnv runs the binary in workingDir when it is set, with env merged over the
+// current environment. An empty workingDir inherits the process directory.
+func (e *ExecCLIExecutor) RunWithEnv(ctx context.Context, name, workingDir string, env map[string]string, stdoutW, stderrW io.Writer, args ...string) (stdout, stderr []byte, err error) {
 	cmd := exec.CommandContext(ctx, name, args...)
+	if workingDir != "" {
+		cmd.Dir = workingDir
+	}
 	if len(env) > 0 {
 		cmd.Env = os.Environ()
 		for key, value := range env {

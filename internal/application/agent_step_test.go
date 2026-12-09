@@ -1522,3 +1522,55 @@ func TestExecutionService_AgentStep_ResolvesOptionTemplates(t *testing.T) {
 	assert.Equal(t, "m1", captured["model"])
 	assert.Equal(t, "https://llm.example/v1", captured["extra"].(map[string]any)["endpoint"])
 }
+
+// The step's `dir` is the agent's working directory, not only a shell cwd: a CLI
+// provider has to run in the checkout for opencode to read its AGENTS.md and
+// skills. The value is interpolated like any other step field.
+func TestExecutionService_AgentStep_DirIsTheAgentWorkingDir(t *testing.T) {
+	checkout := t.TempDir()
+	t.Setenv("AWF_TEST_CHECKOUT", checkout)
+
+	var captured map[string]any
+	claude := mocks.NewMockAgentProvider("claude")
+	claude.SetExecuteFunc(func(ctx context.Context, prompt string, options map[string]any, stdout, stderr io.Writer) (*workflow.AgentResult, error) {
+		captured = options
+		return &workflow.AgentResult{Output: "ok", StartedAt: time.Now(), CompletedAt: time.Now()}, nil
+	})
+	registry := mocks.NewMockAgentRegistry()
+	_ = registry.Register(claude)
+
+	wf := &workflow.Workflow{
+		Name:    "agent-test",
+		Initial: "ask",
+		Steps: map[string]*workflow.Step{
+			"ask": {
+				Name: "ask",
+				Type: workflow.StepTypeAgent,
+				Dir:  "{{.env.AWF_TEST_CHECKOUT}}",
+				Agent: &workflow.AgentConfig{
+					Provider: "claude",
+					Prompt:   "Review this checkout",
+				},
+				OnSuccess: "done",
+			},
+			"done": {Name: "done", Type: workflow.StepTypeTerminal},
+		},
+	}
+
+	wfSvc := application.NewWorkflowService(newMockRepository(), newMockStateStore(), newMockExecutor(), &mockLogger{}, nil)
+	execSvc := application.NewExecutionService(
+		wfSvc,
+		newMockExecutor(),
+		newMockParallelExecutor(),
+		newMockStateStore(),
+		&mockLogger{},
+		interpolation.NewTemplateResolver(),
+		nil,
+	)
+	execSvc.SetAgentRegistry(registry)
+
+	_, err := execSvc.RunWithWorkflowAndRunID(context.Background(), wf, nil, "agent-test-run")
+	require.NoError(t, err)
+	require.NotNil(t, captured)
+	assert.Equal(t, checkout, captured[workflow.WorkingDirKey])
+}
