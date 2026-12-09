@@ -365,6 +365,10 @@ func (p *OpenCodeProvider) opencodeMCPInjector(_ context.Context, args []string,
 	if err != nil {
 		return nil, options, noopMCPCleanup, fmt.Errorf("opencode mcp config: get working directory: %w", err)
 	}
+	// The step may run opencode in another directory; its workspace config belongs there.
+	if dir, ok := getStringOption(options, workflow.WorkingDirKey); ok && dir != "" {
+		workspaceDir = dir
+	}
 
 	serveCmd := mcpServeCommand(mcpConfigPath)
 	removeCleanup, err := addOpenCodeMCPServer(workspaceDir, name, serveCmd)
