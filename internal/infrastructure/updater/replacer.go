@@ -42,7 +42,7 @@ func ReplaceBinary(execPath string, newData []byte) error {
 		return fmt.Errorf("close temp binary: %w", err)
 	}
 
-	if err := os.Chmod(tmpPath, binaryFileMode); err != nil {
+	if err := os.Chmod(tmpPath, binaryFileMode); err != nil { //nolint:gosec // G302: installed CLI must be executable by all users (0755).
 		_ = os.Remove(tmpPath) //nolint:errcheck // best-effort cleanup
 		return fmt.Errorf("chmod temp binary: %w", err)
 	}
@@ -88,7 +88,7 @@ func crossFSReplace(src, dst string) error {
 		return fmt.Errorf("close temp: %w", err)
 	}
 
-	if err := os.Chmod(tmpPath, binaryFileMode); err != nil {
+	if err := os.Chmod(tmpPath, binaryFileMode); err != nil { //nolint:gosec // G302: installed CLI must be executable by all users (0755).
 		_ = os.Remove(tmpPath) //nolint:errcheck // best-effort cleanup
 		return fmt.Errorf("chmod temp: %w", err)
 	}
