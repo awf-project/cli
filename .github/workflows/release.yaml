@@ -22,7 +22,7 @@ jobs:
 
       - uses: golangci/golangci-lint-action@v9
         with:
-          version: v2.15
+          version: v2.16
 
   test:
     runs-on: ubuntu-latest
