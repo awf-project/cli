@@ -708,3 +708,20 @@ func TestMockCLIExecutor_ProviderTimeoutScenario(t *testing.T) {
 	assert.Nil(t, stdout)
 	assert.Nil(t, stderr)
 }
+
+func TestMockCLIExecutor_RecordsCallsIndependentlyOfTheCallerSlices(t *testing.T) {
+	m := mocks.NewMockCLIExecutor()
+	args := []string{"run", "--format", "json"}
+	env := map[string]string{"KEY": "value"}
+
+	_, _, err := m.RunWithEnv(context.Background(), "opencode", "/work", env, nil, nil, args...)
+	require.NoError(t, err)
+	args[0] = "changed"
+	env["KEY"] = "changed"
+
+	calls := m.GetCalls()
+	require.Len(t, calls, 1)
+	assert.Equal(t, []string{"run", "--format", "json"}, calls[0].Args)
+	assert.Equal(t, "/work", calls[0].WorkingDir)
+	assert.Equal(t, map[string]string{"KEY": "value"}, calls[0].Env)
+}
