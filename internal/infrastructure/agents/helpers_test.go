@@ -271,3 +271,23 @@ func TestTryParseJSONResponse(t *testing.T) {
 		})
 	}
 }
+
+func TestToStringSlice(t *testing.T) {
+	tests := []struct {
+		name  string
+		input any
+		want  []string
+	}{
+		{name: "string slice", input: []string{"a", "b"}, want: []string{"a", "b"}},
+		{name: "any slice of strings", input: []any{"a", "b"}, want: []string{"a", "b"}},
+		{name: "non-string items dropped", input: []any{"a", 1, true, "b"}, want: []string{"a", "b"}},
+		{name: "empty any slice", input: []any{}, want: []string{}},
+		{name: "nil", input: nil, want: nil},
+		{name: "plain string", input: "a,b", want: nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, toStringSlice(tt.input))
+		})
+	}
+}
