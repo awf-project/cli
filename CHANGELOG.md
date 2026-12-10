@@ -16,6 +16,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   service directory. The value is interpolated like any other step field.
   `requires.agent_plugins` is still checked once, against the directory awf
   runs in, since `dir` can depend on the output of an earlier step.
+- `pi` agent provider for the [pi](https://github.com/earendil-works/pi) coding
+  agent CLI. A step runs `pi --mode json` and its output is the last assistant
+  reply. Conversation steps resume through `--session <id>`; when the session ID
+  is lost, a new session starts rather than continuing another one. Options:
+  `model`, `provider` (requires `model`), `thinking`, `allowed_tools` and
+  `denied_tools`; an allowlist without an `mcp__` entry also disables MCP tools,
+  and an empty list disables every tool. Token usage and cost are summed over
+  the run. Because pi exits 0 when a response fails, the step fails when the
+  final reply ends in error, is aborted, or hits the output token limit.
+  Before a run, readiness is checked with `pi auth check` for the step's
+  `model`, so a pi step must set `model`: pi's own default model cannot be
+  resolved from outside, and the step is rejected without it. `mcp_proxy` is
+  rejected for this provider.
 
 ## [0.13.1] - 2026-12-09
 
