@@ -47,3 +47,24 @@ func TestExecCLIExecutor_RunWithEnvRefusesAMissingWorkingDir(t *testing.T) {
 		t.Fatalf("expected an error for the missing working directory %s", missing)
 	}
 }
+
+// A tool that trusts $PWD (opencode does) must see the working directory even when env
+// overrides make the executor build the child environment itself.
+func TestExecCLIExecutor_RunWithEnvSetsPWDToTheWorkingDir(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PWD", t.TempDir())
+	printenv, err := exec.LookPath("printenv")
+	if err != nil {
+		t.Skip("printenv is not available")
+	}
+
+	var out bytes.Buffer
+	env := map[string]string{"AWF_TEST_ENV": "1"}
+	if _, _, err := NewExecCLIExecutor().RunWithEnv(context.Background(), printenv, dir, env, &out, nil, "PWD"); err != nil {
+		t.Fatalf("run in %s: %v", dir, err)
+	}
+
+	if got := strings.TrimSpace(out.String()); got != dir {
+		t.Fatalf("PWD = %q, want %q", got, dir)
+	}
+}

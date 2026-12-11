@@ -644,3 +644,52 @@ func TestConversationManager_ExecuteConversation_DirIsTheWorkingDir(t *testing.T
 	require.NotNil(t, captured)
 	assert.Equal(t, checkout, captured[workflow.WorkingDirKey])
 }
+
+// A conversation step's options are templates like a single-turn step's: an option
+// naming an input reaches the provider with the input's value, nested lists included.
+func TestConversationManager_ExecuteConversation_InterpolatesOptions(t *testing.T) {
+	var captured map[string]any
+	provider := newMockAgentProvider("opencode")
+	provider.conversationFunc = func(ctx context.Context, state *workflow.ConversationState, prompt string, options map[string]any, stdout, stderr io.Writer) (*workflow.ConversationResult, error) {
+		captured = options
+		result := workflow.NewConversationResult("opencode")
+		result.State = state
+		state.AddTurn(workflow.NewTurn(workflow.TurnRoleAssistant, "done"))
+		return result, nil
+	}
+	registry := newMockAgentRegistry()
+	_ = registry.Register(provider)
+
+	manager := application.NewConversationManager(&mockLogger{}, interpolation.NewTemplateResolver(), registry)
+	manager.SetUserInputReader(newMockUserInputReader(""))
+
+	step := &workflow.Step{
+		Name: "chat",
+		Type: workflow.StepTypeAgent,
+		Agent: &workflow.AgentConfig{
+			Provider: "opencode",
+			Prompt:   "Hello",
+			Options: map[string]any{
+				"agent": "{{.inputs.agent}}",
+				"files": []any{"{{.inputs.report}}"},
+			},
+		},
+	}
+	execCtx := workflow.NewExecutionContext("test-id", "test-workflow")
+	execCtx.States = make(map[string]workflow.StepState)
+	buildContext := func(*workflow.ExecutionContext) *interpolation.Context {
+		intCtx := interpolation.NewContext()
+		intCtx.Inputs = map[string]any{"agent": "plan", "report": "report.md"}
+		return intCtx
+	}
+
+	_, err := manager.ExecuteConversation(
+		context.Background(), step, &workflow.ConversationConfig{}, execCtx,
+		buildContext, "", io.Discard, io.Discard,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, captured)
+	assert.Equal(t, "plan", captured["agent"])
+	assert.Equal(t, []any{"report.md"}, captured["files"])
+	assert.Equal(t, "{{.inputs.agent}}", step.Agent.Options["agent"], "the step definition must not be rewritten")
+}

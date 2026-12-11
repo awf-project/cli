@@ -2999,7 +2999,7 @@ func (s *ExecutionService) executeAgentStep(
 
 	// Execute the agent
 	s.logger.Debug("executing agent step", "step", step.Name, "provider", resolvedProvider)
-	opts, err := s.resolveAgentOptions(stepOptions, intCtx)
+	opts, err := resolveAgentOptions(s.resolver, stepOptions, intCtx)
 	if err != nil {
 		return "", fmt.Errorf("step %s: resolve agent options: %w", step.Name, err)
 	}
@@ -3197,14 +3197,15 @@ func (s *ExecutionService) executeAgentStep(
 // agent turn and returns.
 // resolveAgentOptions renders string values in agent options with the same
 // interpolation context as the prompt, including nested maps and slices.
-func (s *ExecutionService) resolveAgentOptions(options map[string]any, intCtx *interpolation.Context) (map[string]any, error) {
+// Single-turn and conversation steps share it, so an option is a template in both.
+func resolveAgentOptions(resolver interpolation.Resolver, options map[string]any, intCtx *interpolation.Context) (map[string]any, error) {
 	if options == nil {
 		return nil, nil
 	}
 
 	resolved := make(map[string]any, len(options))
 	for key, value := range options {
-		resolvedValue, err := s.resolveAgentOptionValue(value, intCtx)
+		resolvedValue, err := resolveAgentOptionValue(resolver, value, intCtx)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", key, err)
 		}
@@ -3214,16 +3215,16 @@ func (s *ExecutionService) resolveAgentOptions(options map[string]any, intCtx *i
 	return resolved, nil
 }
 
-func (s *ExecutionService) resolveAgentOptionValue(value any, intCtx *interpolation.Context) (any, error) {
+func resolveAgentOptionValue(resolver interpolation.Resolver, value any, intCtx *interpolation.Context) (any, error) {
 	switch v := value.(type) {
 	case string:
-		return s.resolver.Resolve(v, intCtx)
+		return resolver.Resolve(v, intCtx)
 	case map[string]any:
-		return s.resolveAgentOptions(v, intCtx)
+		return resolveAgentOptions(resolver, v, intCtx)
 	case []any:
 		resolved := make([]any, len(v))
 		for i, item := range v {
-			itemValue, err := s.resolveAgentOptionValue(item, intCtx)
+			itemValue, err := resolveAgentOptionValue(resolver, item, intCtx)
 			if err != nil {
 				return nil, err
 			}

@@ -89,18 +89,14 @@ func TestOpenCodeProvider_Execute_InvalidOptions_Integration(t *testing.T) {
 		wantErr string
 	}{
 		{
-			name: "invalid output_dir",
-			options: map[string]any{
-				"output_dir": 123, // Should be string
-			},
-			wantErr: "output_dir",
+			name:    "invalid agent type",
+			options: map[string]any{"agent": 123},
+			wantErr: "agent must be a string",
 		},
 		{
-			name: "invalid verbose type",
-			options: map[string]any{
-				"verbose": "yes", // Should be bool
-			},
-			wantErr: "verbose",
+			name:    "permissions without an agent",
+			options: map[string]any{"permissions": "deny"},
+			wantErr: "permissions requires agent",
 		},
 	}
 
@@ -111,7 +107,7 @@ func TestOpenCodeProvider_Execute_InvalidOptions_Integration(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			result, err := provider.Execute(ctx, "Test", tt.options, nil, nil)
 
-			assert.Error(t, err)
+			require.Error(t, err)
 			assert.Nil(t, result)
 			assert.Contains(t, err.Error(), tt.wantErr)
 		})
