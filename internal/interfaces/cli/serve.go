@@ -68,7 +68,7 @@ func runServe(cmd *cobra.Command, host string, port int) error {
 		xdg.LocalPluginsDir(),
 		xdg.AWFPluginsDir(),
 	}
-	pluginResult, pluginErr := serveInitPluginSystem(ctx, pluginDirs, filepath.Join(storagePath, "plugins"), "", logger)
+	pluginResult, pluginErr := serveInitPluginSystem(ctx, pluginDirs, pluginmgr.PluginStateDirectory(storagePath), "", logger)
 
 	otelEndpoint := ""
 	otelServiceName := ""

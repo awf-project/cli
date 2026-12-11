@@ -1048,3 +1048,136 @@ func TestJSONPluginStateStore_RemoveState_ContextCancellation(t *testing.T) {
 	// Should either error or succeed quickly
 	_ = err
 }
+
+func TestPluginStateDirectory(t *testing.T) {
+	root := t.TempDir()
+	canonical := filepath.Join(root, "plugins")
+	assert.Equal(t, canonical, pluginmgr.PluginStateDirectory(root))
+
+	require.NoError(t, os.WriteFile(filepath.Join(root, "plugins.json"), []byte("{}"), 0o600))
+	assert.Equal(t, root, pluginmgr.PluginStateDirectory(root))
+
+	require.NoError(t, os.Mkdir(canonical, 0o700))
+	require.NoError(t, os.Symlink(filepath.Join(root, "missing"), filepath.Join(canonical, "plugins.json")))
+	assert.Equal(t, canonical, pluginmgr.PluginStateDirectory(root))
+}
+
+func TestJSONPluginStateStore_LoadForRuntime(t *testing.T) {
+	dir := t.TempDir()
+	store := pluginmgr.NewJSONPluginStateStore(dir)
+	require.NoError(t, store.LoadForRuntime(t.Context()))
+	path := filepath.Join(dir, "plugins.json")
+	require.NoError(t, os.Symlink(filepath.Join(dir, "absent"), path))
+	require.Error(t, store.LoadForRuntime(t.Context()))
+	require.NoError(t, os.Remove(path))
+	require.NoError(t, store.SetEnabled(t.Context(), "fixture", false))
+	for _, data := range []string{"", " ", "null", `{"fixture":null}`, "["} {
+		require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
+		require.Error(t, store.LoadForRuntime(t.Context()))
+		assert.False(t, store.IsEnabled("fixture"), "failed load must preserve prior state")
+	}
+}
+
+func TestJSONPluginStateStore_InstallationChecksums(t *testing.T) {
+	root := t.TempDir()
+	alias := filepath.Join(t.TempDir(), "alias")
+	require.NoError(t, os.Symlink(root, alias))
+	pluginDir := filepath.Join(root, "fixture")
+	require.NoError(t, os.Mkdir(pluginDir, 0o700))
+	global := filepath.Join(pluginDir, "awf-plugin-fixture")
+	local := filepath.Join(t.TempDir(), "fixture", "awf-plugin-fixture")
+	other := filepath.Join(t.TempDir(), "fixture", "awf-plugin-fixture")
+	stateDir := t.TempDir()
+	store := pluginmgr.NewJSONPluginStateStore(stateDir)
+	lookup := func(path, expected string) {
+		t.Helper()
+		got, found, err := store.GetInstallationChecksum("fixture", path)
+		require.NoError(t, err)
+		assert.Equal(t, expected, got)
+		assert.Equal(t, expected != "", found)
+	}
+	lookup(global, "")
+	require.NoError(t, store.SetInstallationChecksum("fixture", global, "first"))
+	require.NoError(t, store.SetInstallationChecksum("fixture", local, "second"))
+	require.NoError(t, store.Save(t.Context()))
+	store = pluginmgr.NewJSONPluginStateStore(stateDir)
+	require.NoError(t, store.LoadForRuntime(t.Context()))
+	lookup(filepath.Join(alias, "fixture", "awf-plugin-fixture"), "first")
+	lookup(local, "second")
+	_, found, err := store.GetInstallationChecksum("fixture", other)
+	require.ErrorIs(t, err, pluginmgr.ErrInstallationChecksumMissing)
+	assert.False(t, found)
+
+	// The slot stays pinned if the binary or its installation directory is replaced.
+	require.NoError(t, os.Symlink(local, global))
+	lookup(global, "first")
+	require.NoError(t, os.RemoveAll(pluginDir))
+	require.NoError(t, os.Symlink(filepath.Dir(local), pluginDir))
+	lookup(global, "first")
+	require.NoError(t, store.RemoveInstallationState(t.Context(), "fixture", local))
+	lookup(global, "first")
+	digest, _, ok := store.GetChecksum("fixture")
+	require.True(t, ok)
+	assert.Equal(t, "first", digest)
+	require.NoError(t, store.RemoveInstallationState(t.Context(), "fixture", global))
+	assert.Nil(t, store.GetState("fixture"))
+}
+
+func TestJSONPluginStateStore_InstallationChecksumLegacyMigration(t *testing.T) {
+	stateDir := t.TempDir()
+	path := filepath.Join(t.TempDir(), "fixture", "awf-plugin-fixture")
+	other := filepath.Join(t.TempDir(), "fixture", "awf-plugin-fixture")
+	legacyState := `{"fixture":{"enabled":false,"checksum":"original","checksum_at":31}}`
+	require.NoError(t, os.WriteFile(filepath.Join(stateDir, "plugins.json"), []byte(legacyState), 0o600))
+	store := pluginmgr.NewJSONPluginStateStore(stateDir)
+	require.NoError(t, store.LoadForRuntime(t.Context()))
+	check := func(path, expected string) {
+		t.Helper()
+		value, found, err := store.GetInstallationChecksum("fixture", path)
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.Equal(t, expected, value)
+	}
+	check(path, "original")
+	require.NoError(t, store.SetInstallationChecksum("fixture", path, "scoped"))
+	require.NoError(t, store.Save(t.Context()))
+	store = pluginmgr.NewJSONPluginStateStore(stateDir)
+	require.NoError(t, store.LoadForRuntime(t.Context()))
+	check(path, "scoped")
+	check(other, "original")
+	assert.False(t, store.IsEnabled("fixture"))
+	current, _, exists := store.GetChecksum("fixture")
+	require.True(t, exists)
+	assert.Equal(t, "scoped", current)
+
+	require.NoError(t, store.RemoveInstallationState(t.Context(), "fixture", path))
+	value, at, found := store.GetChecksum("fixture")
+	require.True(t, found)
+	assert.Equal(t, "original", value)
+	assert.Equal(t, int64(31), at)
+	check(other, "original")
+}
+
+func TestJSONPluginStateStore_ConcurrentInstallationChecksumSave(t *testing.T) {
+	store := pluginmgr.NewJSONPluginStateStore(t.TempDir())
+	root := t.TempDir()
+	start := make(chan struct{})
+	var group sync.WaitGroup
+	for i := range 3 {
+		group.Go(func() {
+			path := filepath.Join(root, fmt.Sprint(i), "fixture")
+			<-start
+			for range 12 {
+				if err := store.SetInstallationChecksum("fixture", path, "digest"); !assert.NoError(t, err) {
+					return
+				}
+				if err := store.Save(t.Context()); !assert.NoError(t, err) {
+					return
+				}
+			}
+		})
+	}
+	close(start)
+	group.Wait()
+	require.Len(t, store.GetState("fixture").InstallationChecksums, 3)
+}

@@ -116,7 +116,7 @@ func buildBridge(ctx context.Context) (*Bridge, *TUIInputReader, func(), error) 
 	}
 	// Use the caller's cancellable ctx (mirrors the M8 fix in cli/serve.go) so plugin
 	// initialization is interruptible rather than tied to context.Background().
-	pluginResult, pluginErr := pluginmgr.InitSystem(ctx, pluginDirs, filepath.Join(storagePath, "plugins"), "", &nopLogger{})
+	pluginResult, pluginErr := pluginmgr.InitSystem(ctx, pluginDirs, pluginmgr.PluginStateDirectory(storagePath), "", &nopLogger{})
 
 	// Initialize tracer (same as CLI).
 	otelCfg := infraotel.TracerConfig{

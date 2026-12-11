@@ -62,6 +62,36 @@ func TestPluginCommand_HasSubcommands(t *testing.T) {
 	}
 }
 
+func TestPluginInstallCommandDescribesGlobalInstallation(t *testing.T) {
+	root := cli.NewRootCommand()
+	installCmd, _, err := root.Find([]string{"plugin", "install"})
+	require.NoError(t, err)
+	require.NotNil(t, installCmd)
+
+	globalFlag := installCmd.Flags().Lookup("global")
+	require.NotNil(t, globalFlag)
+	assert.Equal(t, "false", globalFlag.DefValue)
+	assert.Equal(t, "install to the global XDG plugin directory", globalFlag.Usage)
+
+	var help bytes.Buffer
+	installCmd.SetOut(&help)
+	installCmd.SetErr(&help)
+	require.NoError(t, installCmd.Help())
+
+	assert.Contains(t, help.String(), "awf plugin install myorg/awf-plugin-jira --global")
+	assert.Contains(
+		t,
+		help.String(),
+		"AWF_PLUGINS_PATH controls runtime discovery and can exclude a global installation from loading.",
+	)
+
+	for _, name := range []string{"update", "remove", "enable", "disable"} {
+		sibling, _, findErr := root.Find([]string{"plugin", name})
+		require.NoError(t, findErr)
+		assert.Nilf(t, sibling.Flags().Lookup("global"), "plugin %s must not expose --global", name)
+	}
+}
+
 func TestPluginInitCommand_ReturnsACobraCommandForAwfPluginInitName(t *testing.T) {
 	cmd := cli.NewRootCommand()
 	initCmd, _, err := cmd.Find([]string{"plugin", "init"})
@@ -81,9 +111,11 @@ func TestPluginInitCommand_AwfPluginInitAwfPluginExampleKindOperationCreatesTheF
 
 	out, err := executePluginInitCommand(
 		t,
-		"plugin", "init", "awf-plugin-example",
-		"--kind", "operation",
-		"--output", outputDir,
+		[]string{
+			"plugin", "init", "awf-plugin-example",
+			"--kind", "operation",
+			"--output", outputDir,
+		}...,
 	)
 
 	require.NoError(t, err, "plugin init output:\n%s", out)
@@ -104,8 +136,10 @@ func TestPluginInitCommand_OmittedKindBehavesAsOperation(t *testing.T) {
 
 	out, err := executePluginInitCommand(
 		t,
-		"plugin", "init", "awf-plugin-example",
-		"--output", outputDir,
+		[]string{
+			"plugin", "init", "awf-plugin-example",
+			"--output", outputDir,
+		}...,
 	)
 
 	require.NoError(t, err, "plugin init output:\n%s", out)
@@ -119,9 +153,11 @@ func TestPluginInitCommand_OutputWritesToTheRequestedDestination(t *testing.T) {
 
 	out, err := executePluginInitCommand(
 		t,
-		"plugin", "init", "awf-plugin-example",
-		"--kind", "operation",
-		"--output", requestedOutput,
+		[]string{
+			"plugin", "init", "awf-plugin-example",
+			"--kind", "operation",
+			"--output", requestedOutput,
+		}...,
 	)
 
 	require.NoError(t, err, "plugin init output:\n%s", out)
@@ -134,9 +170,11 @@ func TestPluginInitCommand_OutputPathContainingNextStepTextIsNotRewritten(t *tes
 
 	out, err := executePluginInitCommand(
 		t,
-		"plugin", "init", "awf-plugin-example",
-		"--kind", "operation",
-		"--output", requestedOutput,
+		[]string{
+			"plugin", "init", "awf-plugin-example",
+			"--kind", "operation",
+			"--output", requestedOutput,
+		}...,
 	)
 
 	require.NoError(t, err, "plugin init output:\n%s", out)
@@ -159,10 +197,12 @@ func TestPluginInitCommand_ForceIsPassedThroughToRepositoryGeneration(t *testing
 
 	out, err := executePluginInitCommand(
 		t,
-		"plugin", "init", "awf-plugin-example",
-		"--kind", "operation",
-		"--output", outputDir,
-		"--force",
+		[]string{
+			"plugin", "init", "awf-plugin-example",
+			"--kind", "operation",
+			"--output", outputDir,
+			"--force",
+		}...,
 	)
 
 	require.NoError(t, err, "plugin init output:\n%s", out)
@@ -175,9 +215,11 @@ func TestPluginInitCommand_UnsupportedKindValidatorReturnsAnExplicitUnsupportedK
 
 	out, err := executePluginInitCommand(
 		t,
-		"plugin", "init", "awf-plugin-example",
-		"--kind", "validator",
-		"--output", outputDir,
+		[]string{
+			"plugin", "init", "awf-plugin-example",
+			"--kind", "validator",
+			"--output", outputDir,
+		}...,
 	)
 
 	require.Error(t, err, "plugin init output:\n%s", out)
@@ -229,8 +271,10 @@ func TestPluginInitCommand_InvalidPluginNamesReturnUserFacingValidationErrorsBef
 
 	out, err := executePluginInitCommand(
 		t,
-		"plugin", "init", "example",
-		"--output", outputDir,
+		[]string{
+			"plugin", "init", "example",
+			"--output", outputDir,
+		}...,
 	)
 
 	require.Error(t, err, "plugin init output:\n%s", out)

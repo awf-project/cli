@@ -2759,7 +2759,13 @@ func TestRPCPluginManager_VerifyChecksum_ChecksumMismatch(t *testing.T) {
 	}
 
 	checksumBytes, err := manager.verifyChecksum("test-plugin", binPath)
-
+	if err != nil {
+		actual := sha256.Sum256([]byte("real plugin binary content"))
+		for _, diagnostic := range []string{err.Error(), fmt.Sprintf("%+v", err)} {
+			assert.NotContains(t, diagnostic, wrongHash)
+			assert.NotContains(t, diagnostic, hex.EncodeToString(actual[:]))
+		}
+	}
 	if err == nil {
 		t.Fatal("verifyChecksum() error = nil, want EXECUTION.PLUGIN.CHECKSUM_MISMATCH error on hash mismatch")
 	}

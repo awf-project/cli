@@ -2,10 +2,12 @@ package pluginmgr
 
 import (
 	"context"
+	"fmt"
 	"os"
 
 	"github.com/awf-project/cli/internal/application"
 	"github.com/awf-project/cli/internal/domain/ports"
+	"github.com/awf-project/cli/pkg/httpx"
 )
 
 // SystemResult contains the initialized plugin system components.
@@ -45,10 +47,8 @@ func initSystem(
 	startup systemStartup,
 ) (*SystemResult, error) {
 	stateStore := NewJSONPluginStateStore(stateStorePath)
-	if err := stateStore.Load(ctx); err != nil {
-		if logger != nil {
-			logger.Warn("failed to load plugin states, using defaults", "error", err)
-		}
+	if err := stateStore.LoadForRuntime(ctx); err != nil {
+		return nil, fmt.Errorf("load plugin state before startup: %w", httpx.RedactError(err))
 	}
 
 	existingDirs := findExistingPluginDirs(pluginDirs)
@@ -65,6 +65,7 @@ func initSystem(
 	parser := NewManifestParser()
 	loader := NewFileSystemLoader(parser)
 	manager := NewRPCPluginManager(loader)
+	manager.SetStateStore(stateStore)
 	manager.SetPluginsDirs(existingDirs)
 	if hostVersion != "" {
 		manager.SetHostVersion(hostVersion)
@@ -94,11 +95,6 @@ func initSystem(
 		if err := service.ShutdownAll(shutdownCtx); err != nil {
 			if logger != nil {
 				logger.Error("failed to shutdown plugins", "error", err)
-			}
-		}
-		if err := service.SaveState(shutdownCtx); err != nil {
-			if logger != nil {
-				logger.Error("failed to save plugin state", "error", err)
 			}
 		}
 	}

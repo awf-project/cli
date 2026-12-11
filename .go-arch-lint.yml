@@ -808,6 +808,7 @@ deps:
       - domain-ports
       - domain-errors
       - infra-errors
+      - infra-repository
     canUse:
       - go-stdlib
       # StdinInputReader checks terminal availability without consuming input.

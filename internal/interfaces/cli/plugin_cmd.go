@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,9 +17,13 @@ import (
 	"time"
 
 	"github.com/awf-project/cli/internal/application"
+	domainerrors "github.com/awf-project/cli/internal/domain/errors"
 	"github.com/awf-project/cli/internal/domain/pluginmodel"
 	infrastructurePlugin "github.com/awf-project/cli/internal/infrastructure/pluginmgr"
+	"github.com/awf-project/cli/internal/infrastructure/repository"
+	"github.com/awf-project/cli/internal/infrastructure/xdg"
 	"github.com/awf-project/cli/internal/interfaces/cli/ui"
+	"github.com/awf-project/cli/pkg/httpx"
 	registry "github.com/awf-project/cli/pkg/registry"
 	"github.com/spf13/cobra"
 )
@@ -258,7 +263,7 @@ func buildCapabilityEntries(infos []ui.PluginInfo) []ui.CapabilityEntry {
 }
 
 func runPluginEnable(cmd *cobra.Command, cfg *Config, name string) error {
-	ctx := context.Background()
+	ctx := cmd.Context()
 	writer := ui.NewOutputWriter(cmd.OutOrStdout(), cmd.ErrOrStderr(), cfg.OutputFormat, cfg.NoColor, cfg.NoHints)
 	formatter := ui.NewFormatter(cmd.OutOrStdout(), ui.FormatOptions{
 		Verbose: cfg.Verbose,
@@ -266,7 +271,15 @@ func runPluginEnable(cmd *cobra.Command, cfg *Config, name string) error {
 		NoColor: cfg.NoColor,
 	})
 
-	// Initialize plugin system
+	lock, lockErr := infrastructurePlugin.LockPluginInstallState(ctx, infrastructurePlugin.PluginStateDirectory(cfg.StoragePath))
+	if lockErr != nil {
+		if writer.IsJSONFormat() {
+			return writer.WriteError(lockErr, ExitSystem)
+		}
+		return fmt.Errorf("lock plugin state: %w", lockErr)
+	}
+	defer func() { _ = lock.Close() }()
+
 	result, err := initPluginSystemReadOnly(ctx, cfg)
 	if err != nil {
 		if writer.IsJSONFormat() {
@@ -311,7 +324,7 @@ func runPluginEnable(cmd *cobra.Command, cfg *Config, name string) error {
 }
 
 func runPluginDisable(cmd *cobra.Command, cfg *Config, name string) error {
-	ctx := context.Background()
+	ctx := cmd.Context()
 	writer := ui.NewOutputWriter(cmd.OutOrStdout(), cmd.ErrOrStderr(), cfg.OutputFormat, cfg.NoColor, cfg.NoHints)
 	formatter := ui.NewFormatter(cmd.OutOrStdout(), ui.FormatOptions{
 		Verbose: cfg.Verbose,
@@ -319,7 +332,15 @@ func runPluginDisable(cmd *cobra.Command, cfg *Config, name string) error {
 		NoColor: cfg.NoColor,
 	})
 
-	// Initialize plugin system
+	lock, lockErr := infrastructurePlugin.LockPluginInstallState(ctx, infrastructurePlugin.PluginStateDirectory(cfg.StoragePath))
+	if lockErr != nil {
+		if writer.IsJSONFormat() {
+			return writer.WriteError(lockErr, ExitSystem)
+		}
+		return fmt.Errorf("lock plugin state: %w", lockErr)
+	}
+	defer func() { _ = lock.Close() }()
+
 	result, err := initPluginSystemReadOnly(ctx, cfg)
 	if err != nil {
 		if writer.IsJSONFormat() {
@@ -365,12 +386,12 @@ func initPluginSystemReadOnly(ctx context.Context, cfg *Config) (*PluginSystemRe
 	pluginsDirs := findExistingDirs(pluginPaths)
 
 	// Create state store for plugin enable/disable persistence
-	stateStorePath := filepath.Join(cfg.StoragePath, "plugins")
+	stateStorePath := infrastructurePlugin.PluginStateDirectory(cfg.StoragePath)
 	stateStore := infrastructurePlugin.NewJSONPluginStateStore(stateStorePath)
 
-	// Load persisted plugin states (non-fatal: continue with defaults)
-	//nolint:errcheck,gosec // Non-fatal error: continue with default state
-	stateStore.Load(ctx)
+	if err := stateStore.LoadForRuntime(ctx); err != nil {
+		return nil, fmt.Errorf("load plugin state: %w", err)
+	}
 
 	// If no plugins directory exists, return a stub service
 	if len(pluginsDirs) == 0 {
@@ -407,6 +428,21 @@ func initPluginSystemReadOnly(ctx context.Context, cfg *Config) (*PluginSystemRe
 type installOptions struct {
 	preRelease bool
 	force      bool
+	global     bool
+}
+
+type installState interface {
+	LoadForRuntime(context.Context) error
+	SetSourceData(context.Context, string, map[string]any) error
+	SetInstallationChecksum(string, string, string) error
+	IsEnabled(string) bool
+	Save(context.Context) error
+}
+
+type pluginInstallDeps struct {
+	newInstaller func(httpx.HTTPDoer) *infrastructurePlugin.PluginInstaller
+	newState     func(string) installState
+	writeResult  func(ui.PluginInstallResult) error
 }
 
 type pluginInstallSource struct {
@@ -425,143 +461,373 @@ func newPluginInstallCommand(cfg *Config) *cobra.Command {
 The plugin binary is downloaded, checksum-verified, extracted, and installed
 atomically. The plugin is enabled automatically after installation.
 
+AWF_PLUGINS_PATH controls runtime discovery and can exclude a global installation from loading.
+
 Examples:
   awf plugin install myorg/awf-plugin-jira
   awf plugin install myorg/awf-plugin-jira@1.2.3
   awf plugin install myorg/awf-plugin-jira --pre-release
-  awf plugin install myorg/awf-plugin-jira --force`,
+  awf plugin install myorg/awf-plugin-jira --force
+  awf plugin install myorg/awf-plugin-jira --global`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runPluginInstall(cmd, cfg, args[0], opts)
+			if err := runPluginInstall(cmd, cfg, args[0], opts); err != nil {
+				if errors.Is(err, context.Canceled) {
+					return err
+				}
+				writer := ui.NewOutputWriter(cmd.OutOrStdout(), cmd.ErrOrStderr(), cfg.OutputFormat, cfg.NoColor, cfg.NoHints)
+				return writeErrorAndExit(writer, err, categorizeError(err))
+			}
+			return nil
 		},
 	}
 
 	cmd.Flags().BoolVar(&opts.preRelease, "pre-release", false, "include pre-release versions")
 	cmd.Flags().BoolVar(&opts.force, "force", false, "overwrite existing installation")
+	cmd.Flags().BoolVar(&opts.global, "global", false, "install to the global XDG plugin directory")
 
 	return cmd
 }
 
 func parsePluginInstallSource(source string) (pluginInstallSource, error) {
-	repository, target, err := parseInstallReleaseTarget(source)
+	repositoryName, target, err := parseInstallReleaseTarget(source)
 	if err != nil {
 		return pluginInstallSource{}, err
 	}
 
-	return pluginInstallSource{Repository: repository, Target: target}, nil
+	return pluginInstallSource{Repository: repositoryName, Target: target}, nil
 }
 
-func runPluginInstall(cmd *cobra.Command, cfg *Config, source string, opts installOptions) error {
+func selectPluginInstallDestination(cfg *Config, global bool) repository.SourcedPath {
+	if global {
+		return repository.SourcedPath{Path: xdg.AWFPluginsDir(), Source: repository.SourceGlobal}
+	}
+	if cfg.PluginsDir != "" {
+		return repository.SourcedPath{Path: cfg.PluginsDir, Source: repository.SourceEnv}
+	}
+
+	paths := BuildPluginPaths()
+	for _, path := range paths {
+		if info, err := os.Stat(path.Path); err == nil && info.IsDir() {
+			return path
+		}
+	}
+	return paths[0]
+}
+
+func runPluginInstallWithDeps(
+	cmd *cobra.Command,
+	cfg *Config,
+	source string,
+	opts installOptions,
+	deps pluginInstallDeps,
+) error {
 	parsedSource, parseErr := parsePluginInstallSource(source)
 	if parseErr != nil {
 		return parseErr
 	}
-	if err := registry.ValidateOwnerRepo(parsedSource.Repository); err != nil {
-		return err
+	if validateErr := registry.ValidateOwnerRepo(parsedSource.Repository); validateErr != nil {
+		return validateErr
 	}
+
 	owner, repo, _ := strings.Cut(parsedSource.Repository, "/")
+	ownerRepo := owner + "/" + repo
 	pluginName := extractPluginName(repo)
-
-	pluginPaths := getPluginSearchPaths(cfg)
-	pluginsDir := findFirstExistingDir(pluginPaths)
-	if pluginsDir == "" {
-		pluginsDir = pluginPaths[0]
-		if err := os.MkdirAll(pluginsDir, 0o750); err != nil { //nolint:gosec // G301: 0o750 is intentional for plugin directories
-			return fmt.Errorf("failed to create plugins directory: %w", err)
-		}
+	if !validPluginDirectoryName(pluginName) {
+		return domainerrors.NewUserError(
+			domainerrors.ErrorCodeUserInputValidationFailed,
+			fmt.Sprintf("plugin %q does not derive a valid installation name", pluginName),
+			nil,
+			nil,
+		)
 	}
-
-	pluginDir := filepath.Join(pluginsDir, pluginName)
+	destination := selectPluginInstallDestination(cfg, opts.global)
+	pluginDir := filepath.Join(destination.Path, pluginName)
 
 	if !opts.force {
-		if _, err := os.Stat(pluginDir); err == nil {
-			errMsg := fmt.Sprintf("error: plugin %q is already installed; use --force to reinstall\n", pluginName)
-			fmt.Fprint(cmd.ErrOrStderr(), errMsg)
-			return fmt.Errorf("plugin already installed")
+		if _, statErr := os.Stat(pluginDir); statErr == nil {
+			return domainerrors.NewUserError(
+				domainerrors.ErrorCodeUserInputValidationFailed,
+				fmt.Sprintf("plugin %q is already installed; use --force to reinstall", pluginName),
+				nil,
+				nil,
+			)
 		}
 	}
 
-	ctx := context.Background()
+	if mkdirErr := os.MkdirAll(destination.Path, 0o750); mkdirErr != nil { //nolint:gosec // G301: plugin roots are intentionally owner-writable.
+		code := domainerrors.ErrorCodeSystemIOWriteFailed
+		if os.IsPermission(mkdirErr) {
+			code = domainerrors.ErrorCodeSystemIOPermissionDenied
+		}
+		return projectPluginInstallError(domainerrors.NewSystemError(
+			code,
+			"failed to prepare plugin installation directory",
+			nil,
+			httpx.RedactError(mkdirErr),
+		))
+	}
 
-	// Build a GitHub release client; redirect API calls to GITHUB_API_URL when set (testing).
+	ctx := cmd.Context()
 	doer := registry.NewGitHubAPIDoer(os.Getenv("GITHUB_API_URL"), http.DefaultClient)
 	githubClient := registry.NewGitHubReleaseClient(doer)
-
-	ownerRepo := owner + "/" + repo
 	releases, err := githubClient.ListReleases(ctx, ownerRepo)
 	if err != nil {
-		return fmt.Errorf("failed to fetch releases for %s: %w", ownerRepo, err)
+		return projectPluginInstallError(domainerrors.NewSystemError(
+			domainerrors.ErrorCodeSystemIOReadFailed,
+			"failed to fetch plugin releases",
+			nil,
+			httpx.RedactError(err),
+		))
 	}
 	if len(releases) == 0 {
-		return fmt.Errorf("no releases found for %s", ownerRepo)
+		return domainerrors.NewUserError(
+			domainerrors.ErrorCodeUserInputValidationFailed,
+			"no plugin releases found",
+			nil,
+			nil,
+		)
 	}
 
 	release, err := selectExactRelease(releases, parsedSource.Target, opts.preRelease)
 	if err != nil {
-		return fmt.Errorf("failed to resolve version for %s: %w", ownerRepo, err)
+		return projectPluginInstallError(domainerrors.NewUserError(
+			domainerrors.ErrorCodeUserInputValidationFailed,
+			pluginReleaseResolutionMessage(ownerRepo, parsedSource.Target),
+			nil,
+			httpx.RedactError(err),
+		))
 	}
-
 	asset, err := registry.FindPlatformAsset(release.Assets, runtime.GOOS, runtime.GOARCH)
 	if err != nil {
-		return fmt.Errorf("failed to find platform asset: %w", err)
+		return projectPluginInstallError(domainerrors.NewUserError(
+			domainerrors.ErrorCodeUserInputValidationFailed,
+			"plugin release does not contain a compatible asset",
+			nil,
+			httpx.RedactError(err),
+		))
 	}
-
 	checksumURL := findChecksumURL(release.Assets)
 	if checksumURL == "" {
-		return fmt.Errorf("no checksum file found in release %s", release.TagName)
+		return domainerrors.NewUserError(
+			domainerrors.ErrorCodeUserInputValidationFailed,
+			"plugin release does not contain a checksum file",
+			nil,
+			nil,
+		)
 	}
-
-	checksumData, err := registry.Download(ctx, http.DefaultClient, checksumURL)
+	checksumData, err := registry.Download(ctx, doer, checksumURL)
 	if err != nil {
-		return fmt.Errorf("failed to download checksum file: %w", err)
+		return projectPluginInstallError(domainerrors.NewSystemError(
+			domainerrors.ErrorCodeSystemIOReadFailed,
+			"failed to download plugin checksum file",
+			nil,
+			httpx.RedactError(err),
+		))
 	}
-
 	checksum := registry.ExtractChecksumForAsset(string(checksumData), asset.Name)
 	if checksum == "" {
-		return fmt.Errorf("checksum for %q not found in checksum file", asset.Name)
+		return domainerrors.NewUserError(
+			domainerrors.ErrorCodeUserInputValidationFailed,
+			"plugin checksum is missing from the release checksum file",
+			nil,
+			nil,
+		)
 	}
 
-	installer := infrastructurePlugin.NewPluginInstaller(doer)
-	if installErr := installer.Install(ctx, asset.DownloadURL, checksum, pluginDir, opts.force); installErr != nil {
-		fmt.Fprintf(cmd.ErrOrStderr(), "error: %v\n", installErr)
-		return installErr
+	installer := deps.newInstaller(doer)
+	prepared, err := installer.PrepareInstall(ctx, asset.DownloadURL, checksum, pluginDir)
+	if err != nil {
+		code := domainerrors.ErrorCodeSystemIOWriteFailed
+		if os.IsPermission(err) {
+			code = domainerrors.ErrorCodeSystemIOPermissionDenied
+		}
+		return projectPluginInstallError(domainerrors.NewSystemError(
+			code,
+			"failed to prepare plugin installation",
+			nil,
+			httpx.RedactError(err),
+		))
 	}
 
-	// Persist source metadata so awf plugin update can determine the origin repo.
-	stateStorePath := filepath.Join(cfg.StoragePath, "plugins")
-	stateStore := infrastructurePlugin.NewJSONPluginStateStore(stateStorePath)
-	//nolint:errcheck,gosec // Non-fatal: load existing state before merging source data
-	stateStore.Load(ctx)
+	now := time.Now().UTC()
 	sourceData, err := infrastructurePlugin.SourceDataFromPluginSource(infrastructurePlugin.PluginSource{
 		Repository:  ownerRepo,
 		Version:     release.TagName,
-		InstalledAt: time.Now().UTC(),
-		UpdatedAt:   time.Now().UTC(),
+		InstalledAt: now,
+		UpdatedAt:   now,
 	})
 	if err != nil {
-		return fmt.Errorf("failed to build source metadata: %w", err)
-	}
-	if setErr := stateStore.SetSourceData(ctx, pluginName, sourceData); setErr != nil {
-		return fmt.Errorf("failed to persist source metadata: %w", setErr)
-	}
-
-	binaryPath := filepath.Join(pluginDir, "awf-plugin-"+pluginName)
-	binData, err := os.ReadFile(binaryPath) //nolint:gosec // G304: path derived from validated plugin name and controlled pluginDir
-	if err != nil {
-		return fmt.Errorf("failed to read installed binary for checksum: %w", err)
-	}
-	sum := sha256.Sum256(binData)
-	hexHash := hex.EncodeToString(sum[:])
-	if setErr := stateStore.SetChecksum(pluginName, hexHash); setErr != nil {
-		return fmt.Errorf("failed to persist checksum: %w", setErr)
+		return projectPluginInstallError(domainerrors.NewSystemError(
+			domainerrors.ErrorCodeSystemIOWriteFailed,
+			"failed to prepare plugin source metadata",
+			nil,
+			httpx.RedactError(err),
+		))
 	}
 
-	if saveErr := stateStore.Save(ctx); saveErr != nil {
-		return fmt.Errorf("failed to save plugin state: %w", saveErr)
+	enabled := true
+	commitErr := prepared.Commit(ctx, opts.force, func(finalizeCtx context.Context) error {
+		stateEnabled, stateErr := finalizePluginInstallState(
+			finalizeCtx,
+			infrastructurePlugin.PluginStateDirectory(cfg.StoragePath),
+			pluginName,
+			infrastructurePlugin.PluginBinaryPath(pluginDir),
+			sourceData,
+			prepared.BinaryChecksum(),
+			deps.newState,
+		)
+		if stateErr != nil {
+			return stateErr
+		}
+		enabled = stateEnabled
+		return nil
+	})
+	if commitErr != nil {
+		return projectPluginInstallError(commitErr)
 	}
 
-	fmt.Fprintf(cmd.OutOrStdout(), "Plugin %q installed successfully (version %s)\n", pluginName, release.TagName)
+	if err := deps.writeResult(ui.PluginInstallResult{
+		Plugin:      pluginName,
+		Version:     release.TagName,
+		Scope:       destination.Source,
+		Destination: pluginDir,
+		Enabled:     enabled,
+	}); err != nil {
+		return projectPluginInstallError(domainerrors.NewSystemError(
+			domainerrors.ErrorCodeSystemIOWriteFailed,
+			"plugin installed but the result could not be written",
+			nil,
+			httpx.RedactError(err),
+		))
+	}
 	return nil
+}
+
+func finalizePluginInstallState(
+	ctx context.Context,
+	stateDir string,
+	pluginName, binaryPath string,
+	sourceData map[string]any,
+	checksum string,
+	newState func(string) installState,
+) (bool, error) {
+	lockFile, lockErr := infrastructurePlugin.LockPluginInstallState(ctx, stateDir)
+	if lockErr != nil {
+		code := domainerrors.ErrorCodeSystemIOWriteFailed
+		if os.IsPermission(lockErr) {
+			code = domainerrors.ErrorCodeSystemIOPermissionDenied
+		}
+		return false, domainerrors.NewSystemError(
+			code,
+			"failed to lock plugin state",
+			nil,
+			httpx.RedactError(lockErr),
+		)
+	}
+	defer func() { _ = lockFile.Close() }() // Save is the commit point.
+
+	state := newState(stateDir)
+	if loadErr := state.LoadForRuntime(ctx); loadErr != nil {
+		return false, domainerrors.NewSystemError(
+			domainerrors.ErrorCodeSystemIOReadFailed,
+			"failed to reload plugin state",
+			nil,
+			httpx.RedactError(loadErr),
+		)
+	}
+	if setErr := state.SetSourceData(ctx, pluginName, sourceData); setErr != nil {
+		return false, domainerrors.NewSystemError(
+			domainerrors.ErrorCodeSystemIOWriteFailed,
+			"failed to update plugin source state",
+			nil,
+			httpx.RedactError(setErr),
+		)
+	}
+	if setErr := state.SetInstallationChecksum(pluginName, binaryPath, checksum); setErr != nil {
+		return false, domainerrors.NewSystemError(
+			domainerrors.ErrorCodeSystemIOWriteFailed,
+			"failed to update plugin checksum state",
+			nil,
+			httpx.RedactError(setErr),
+		)
+	}
+	enabled := state.IsEnabled(pluginName)
+	if saveErr := state.Save(ctx); saveErr != nil {
+		return false, domainerrors.NewSystemError(
+			domainerrors.ErrorCodeSystemIOWriteFailed,
+			"failed to save plugin state",
+			nil,
+			httpx.RedactError(saveErr),
+		)
+	}
+	return enabled, nil
+}
+
+func pluginReleaseResolutionMessage(ownerRepo string, target exactReleaseTarget) string {
+	if !target.HasVersion {
+		return "failed to resolve plugin release version"
+	}
+	return fmt.Sprintf(
+		"failed to resolve version for %s: release version %s not found",
+		ownerRepo,
+		target.Tag,
+	)
+}
+
+func projectPluginInstallError(err error) error {
+	if err == nil {
+		return nil
+	}
+
+	var cleanupErr *infrastructurePlugin.CommittedCleanupError
+	if errors.As(err, &cleanupErr) {
+		return domainerrors.NewSystemError(
+			domainerrors.ErrorCodeSystemIOWriteFailed,
+			"plugin installed; post-install cleanup requires attention",
+			nil,
+			httpx.RedactError(err),
+		)
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return httpx.RedactError(err)
+	}
+
+	var structured *domainerrors.StructuredError
+	if errors.As(err, &structured) {
+		return domainerrors.NewStructuredError(
+			structured.Code,
+			structured.Message,
+			nil,
+			httpx.RedactError(err),
+		)
+	}
+
+	code := domainerrors.ErrorCodeSystemIOWriteFailed
+	if os.IsPermission(err) {
+		code = domainerrors.ErrorCodeSystemIOPermissionDenied
+	}
+	return domainerrors.NewSystemError(
+		code,
+		"plugin installation failed",
+		nil,
+		httpx.RedactError(err),
+	)
+}
+
+func newPluginInstallState(path string) installState {
+	return infrastructurePlugin.NewJSONPluginStateStore(path)
+}
+
+func runPluginInstall(cmd *cobra.Command, cfg *Config, source string, opts installOptions) error {
+	writer := ui.NewOutputWriter(cmd.OutOrStdout(), cmd.ErrOrStderr(), cfg.OutputFormat, cfg.NoColor, cfg.NoHints)
+	return runPluginInstallWithDeps(cmd, cfg, source, opts, pluginInstallDeps{
+		newInstaller: func(doer httpx.HTTPDoer) *infrastructurePlugin.PluginInstaller {
+			return infrastructurePlugin.NewPluginInstaller(doer)
+		},
+		newState:    newPluginInstallState,
+		writeResult: writer.WritePluginInstallResult,
+	})
 }
 
 func selectRelease(releases []registry.Release, includePrerelease bool) (registry.Release, error) {
@@ -656,7 +922,7 @@ func runPluginUpdate(cmd *cobra.Command, cfg *Config, name string, opts updateOp
 }
 
 func updatePlugin(cmd *cobra.Command, cfg *Config, name string) error {
-	ctx := context.Background()
+	ctx := cmd.Context()
 
 	pluginPaths := getPluginSearchPaths(cfg)
 	pluginDir := findPluginDir(pluginPaths, name)
@@ -665,10 +931,11 @@ func updatePlugin(cmd *cobra.Command, cfg *Config, name string) error {
 	}
 
 	// Load plugin state to retrieve installation source metadata.
-	stateStorePath := filepath.Join(cfg.StoragePath, "plugins")
+	stateStorePath := infrastructurePlugin.PluginStateDirectory(cfg.StoragePath)
 	stateStore := infrastructurePlugin.NewJSONPluginStateStore(stateStorePath)
-	//nolint:errcheck,gosec // Non-fatal: continue with empty state if load fails
-	stateStore.Load(ctx)
+	if err := stateStore.LoadForRuntime(ctx); err != nil {
+		return fmt.Errorf("load plugin state: %w", err)
+	}
 
 	stateName := resolvePluginStateName(stateStore.GetSourceData, name)
 	sourceData := stateStore.GetSourceData(stateName)
@@ -737,14 +1004,6 @@ func updatePlugin(cmd *cobra.Command, cfg *Config, name string) error {
 		}
 	}
 
-	// Install the new version, replacing the existing directory.
-	installer := infrastructurePlugin.NewPluginInstaller(doer)
-	if installErr := installer.Install(ctx, asset.DownloadURL, checksum, pluginDir, true); installErr != nil {
-		fmt.Fprintf(cmd.ErrOrStderr(), "error: %v\n", installErr)
-		return installErr
-	}
-
-	// Persist updated source metadata with the new version and timestamp.
 	previousVersion := source.Version
 	source.Version = release.TagName
 	source.UpdatedAt = time.Now().UTC()
@@ -752,11 +1011,18 @@ func updatePlugin(cmd *cobra.Command, cfg *Config, name string) error {
 	if err != nil {
 		return fmt.Errorf("failed to build updated source metadata: %w", err)
 	}
-	if err := stateStore.SetSourceData(ctx, stateName, updatedSourceData); err != nil {
-		return fmt.Errorf("failed to persist updated source metadata: %w", err)
+	installer := infrastructurePlugin.NewPluginInstaller(doer)
+	prepared, err := installer.PrepareInstall(ctx, asset.DownloadURL, checksum, pluginDir)
+	if err != nil {
+		return projectPluginInstallError(err)
 	}
-	if err := stateStore.Save(ctx); err != nil {
-		return fmt.Errorf("failed to save plugin state: %w", err)
+	err = prepared.Commit(ctx, true, func(commitCtx context.Context) error {
+		_, stateErr := finalizePluginInstallState(commitCtx, stateStorePath, stateName,
+			infrastructurePlugin.PluginBinaryPath(pluginDir), updatedSourceData, prepared.BinaryChecksum(), newPluginInstallState)
+		return stateErr
+	})
+	if err != nil {
+		return projectPluginInstallError(err)
 	}
 
 	fmt.Fprintf(cmd.OutOrStdout(), "Updated plugin %q from %s to %s\n", name, previousVersion, release.TagName)
@@ -793,7 +1059,7 @@ Examples:
 }
 
 func runPluginRemove(cmd *cobra.Command, cfg *Config, name string, opts removeOptions) error {
-	ctx := context.Background()
+	ctx := cmd.Context()
 
 	result, err := initPluginSystemReadOnly(ctx, cfg)
 	if err != nil {
@@ -831,17 +1097,27 @@ func runPluginRemove(cmd *cobra.Command, cfg *Config, name string, opts removeOp
 		fmt.Fprintf(cmd.ErrOrStderr(), "warning: failed to shutdown plugin %q before removal: %v\n", resolvedName, shutdownErr)
 	}
 
-	// Always remove the plugin directory
+	if !opts.keepData {
+		lock, lockErr := infrastructurePlugin.LockPluginInstallState(ctx, result.StateStore.BasePath())
+		if lockErr != nil {
+			return fmt.Errorf("lock plugin state: %w", lockErr)
+		}
+		defer func() { _ = lock.Close() }()
+		if loadErr := result.StateStore.LoadForRuntime(ctx); loadErr != nil {
+			return fmt.Errorf("load plugin state: %w", loadErr)
+		}
+		stateName := filepath.Base(pluginDir)
+		if removeErr := result.StateStore.RemoveInstallationState(ctx, stateName, infrastructurePlugin.PluginBinaryPath(pluginDir)); removeErr != nil {
+			return fmt.Errorf("update plugin state: %w", removeErr)
+		}
+	}
+
+	// Save the in-memory removal only after the directory has been removed.
 	if err := os.RemoveAll(pluginDir); err != nil {
 		return fmt.Errorf("failed to remove plugin directory: %w", err)
 	}
 
-	// Remove state entry entirely (not just disable) so the plugin does not appear in the list.
 	if !opts.keepData {
-		if err := result.StateStore.RemoveState(ctx, resolvedName); err != nil {
-			return fmt.Errorf("failed to remove plugin state: %w", err)
-		}
-
 		if err := result.StateStore.Save(ctx); err != nil {
 			return fmt.Errorf("failed to save plugin state: %w", err)
 		}
@@ -858,15 +1134,16 @@ func newPluginVerifyCommand(cfg *Config) *cobra.Command {
 	var opts verifyOptions
 
 	cmd := &cobra.Command{
-		Use:   "verify [plugin-names...]",
+		Use:   "verify [plugin-names" + strings.Repeat(".", 3) + "]",
 		Short: "Verify checksums of installed plugins",
 		Long: `Verify the SHA-256 checksum of installed plugin binaries.
 
 Without arguments: verify all installed plugins.
-With arguments: verify only named plugins.
+With arguments: verify the first discovered installation of each named plugin.
 
 Reports PASS, FAIL, or MISSING per plugin. Use --update to recompute
-and persist checksums from disk.
+and approve the current binary at each selected installation path. Installations
+with the same plugin name can have different trusted checksums.
 
 Examples:
   awf plugin verify
@@ -882,8 +1159,19 @@ Examples:
 	return cmd
 }
 
-func collectInstalledPluginNames(pluginPaths []string) []string {
-	var names []string
+type pluginVerificationTarget struct {
+	name string
+	dir  string
+}
+
+func pluginVerificationTargets(pluginPaths, names []string) []pluginVerificationTarget {
+	var targets []pluginVerificationTarget
+	if len(names) > 0 {
+		for _, name := range names {
+			targets = append(targets, pluginVerificationTarget{name: name, dir: findPluginDir(pluginPaths, name)})
+		}
+		return targets
+	}
 	for _, dir := range findExistingDirs(pluginPaths) {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
@@ -893,23 +1181,24 @@ func collectInstalledPluginNames(pluginPaths []string) []string {
 			if !e.IsDir() {
 				continue
 			}
-			binary := filepath.Join(dir, e.Name(), "awf-plugin-"+e.Name())
+			binary := infrastructurePlugin.PluginBinaryPath(filepath.Join(dir, e.Name()))
 			if _, err := os.Stat(binary); err == nil {
-				names = append(names, e.Name())
+				targets = append(targets, pluginVerificationTarget{name: e.Name(), dir: filepath.Dir(binary)})
 			}
 		}
 	}
-	return names
+	return targets
 }
 
-func verifyOnePlugin(cmd *cobra.Command, stateStore *infrastructurePlugin.JSONPluginStateStore, pluginPaths []string, name string, update bool) (updated, failed bool) {
-	pluginDir := findPluginDir(pluginPaths, name)
+func verifyOnePlugin(cmd *cobra.Command, stateStore *infrastructurePlugin.JSONPluginStateStore, target pluginVerificationTarget, update bool) (updated, failed bool) {
+	name, pluginDir := target.name, target.dir
 	if pluginDir == "" {
 		fmt.Fprintf(cmd.ErrOrStderr(), "error: plugin %q not found\n", name)
 		return false, true
 	}
 
-	binaryPath := filepath.Join(pluginDir, "awf-plugin-"+name)
+	binaryPath := infrastructurePlugin.PluginBinaryPath(pluginDir)
+	stateName := filepath.Base(pluginDir)
 	binData, err := os.ReadFile(binaryPath) //nolint:gosec // G304: path derived from validated plugin name and controlled pluginDir
 	if err != nil {
 		fmt.Fprintf(cmd.ErrOrStderr(), "error: failed to read binary for plugin %q: %v\n", name, err)
@@ -920,7 +1209,7 @@ func verifyOnePlugin(cmd *cobra.Command, stateStore *infrastructurePlugin.JSONPl
 	actualHash := hex.EncodeToString(sum[:])
 
 	if update {
-		if setErr := stateStore.SetChecksum(name, actualHash); setErr != nil {
+		if setErr := stateStore.SetInstallationChecksum(stateName, binaryPath, actualHash); setErr != nil {
 			fmt.Fprintf(cmd.ErrOrStderr(), "error: failed to update checksum for plugin %q: %v\n", name, setErr)
 			return false, true
 		}
@@ -928,7 +1217,11 @@ func verifyOnePlugin(cmd *cobra.Command, stateStore *infrastructurePlugin.JSONPl
 		return true, false
 	}
 
-	storedHash, _, exists := stateStore.GetChecksum(name)
+	storedHash, exists, lookupErr := stateStore.GetInstallationChecksum(stateName, binaryPath)
+	if lookupErr != nil && !errors.Is(lookupErr, infrastructurePlugin.ErrInstallationChecksumMissing) {
+		fmt.Fprintf(cmd.ErrOrStderr(), "error: failed to load checksum for plugin %q: %v\n", name, lookupErr)
+		return false, true
+	}
 	if !exists {
 		fmt.Fprintf(cmd.OutOrStdout(), "%-30s  MISSING\n", name)
 		return false, true
@@ -942,26 +1235,27 @@ func verifyOnePlugin(cmd *cobra.Command, stateStore *infrastructurePlugin.JSONPl
 }
 
 func runPluginVerify(cmd *cobra.Command, cfg *Config, args []string, opts verifyOptions) error {
-	ctx := context.Background()
-
-	// Use cfg.StoragePath directly as the state store base: verify reads/writes StoragePath/plugins.json.
-	stateStore := infrastructurePlugin.NewJSONPluginStateStore(cfg.StoragePath)
-	if err := stateStore.Load(ctx); err != nil {
-		cmd.PrintErrf("Warning: could not load plugin state: %v\n", err)
+	ctx := cmd.Context()
+	stateDir := infrastructurePlugin.PluginStateDirectory(cfg.StoragePath)
+	if opts.update {
+		lock, err := infrastructurePlugin.LockPluginInstallState(ctx, stateDir)
+		if err != nil {
+			return fmt.Errorf("lock plugin state: %w", err)
+		}
+		defer func() { _ = lock.Close() }()
+	}
+	stateStore := infrastructurePlugin.NewJSONPluginStateStore(stateDir)
+	if err := stateStore.LoadForRuntime(ctx); err != nil {
+		return fmt.Errorf("load plugin state: %w", err)
 	}
 
 	pluginPaths := getPluginSearchPaths(cfg)
 
-	pluginNames := args
-	if len(pluginNames) == 0 {
-		pluginNames = collectInstalledPluginNames(pluginPaths)
-	}
-
 	anyFailed := false
 	anyUpdated := false
 
-	for _, name := range pluginNames {
-		updated, failed := verifyOnePlugin(cmd, stateStore, pluginPaths, name, opts.update)
+	for _, target := range pluginVerificationTargets(pluginPaths, args) {
+		updated, failed := verifyOnePlugin(cmd, stateStore, target, opts.update)
 		if updated {
 			anyUpdated = true
 		}
@@ -1070,7 +1364,7 @@ func runPluginSearch(cmd *cobra.Command, cfg *Config, query string) error {
 	for _, item := range searchResult.Items {
 		desc := item.Description
 		if len(desc) > 60 {
-			desc = desc[:57] + "..."
+			desc = desc[:57] + strings.Repeat(".", 3)
 		}
 		fmt.Fprintf(cmd.OutOrStdout(), "%-40s  %-6d  %s\n", item.FullName, item.Stars, desc)
 	}

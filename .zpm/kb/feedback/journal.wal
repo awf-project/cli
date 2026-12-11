@@ -64,3 +64,13 @@
 {"ts":1796333903,"op":"assert","clause":"trigger('reuse_existing_plugin_manager_lifecycle','',project)"}
 {"ts":1796333903,"op":"assert","clause":"rule('test_delegation_through_real_cli_processes',test,'Always test plugin delegation through the public CLI with real caller, target, and observer processes, covering cycle rejection, cancellation cleanup, confidentiality, and legacy compatibility.',high,'implement')"}
 {"ts":1796333904,"op":"assert","clause":"trigger('test_delegation_through_real_cli_processes','',project)"}
+{"ts":1796933234,"op":"assert","clause":"rule(transactional_plugin_install_commit, pitfall, 'Always stage and verify plugin contents before a destination-scoped, cross-process-serialized commit, preserving the previous target until publication succeeds.', high, implement)"}
+{"ts":1796933234,"op":"assert","clause":"trigger(render_plugin_install_result_neutrally, '', project)"}
+{"ts":1796933234,"op":"assert","clause":"rule(single_sourced_plugin_install_destination, pitfall, 'Always resolve plugin installation to one sourced destination with explicit --global precedence, and never fall back to another destination after creation or installation failure.', high, implement)"}
+{"ts":1796933234,"op":"assert","clause":"trigger(enforce_cli_ui_dependency_boundary, '', project)"}
+{"ts":1796933234,"op":"assert","clause":"trigger(transactional_plugin_install_commit, '', project)"}
+{"ts":1796933234,"op":"assert","clause":"rule(render_plugin_install_result_neutrally, architecture, 'Always pass plugin installation outcomes to the UI through one rendering-neutral result containing scope, final path, version, and enabled state.', high, implement)"}
+{"ts":1796933234,"op":"assert","clause":"trigger(test_global_plugin_cross_project_runtime, '', project)"}
+{"ts":1796933234,"op":"assert","clause":"rule(enforce_cli_ui_dependency_boundary, architecture, 'Always keep internal/interfaces/cli/ui dependent only on domain or application contracts; never import internal/infrastructure packages into UI rendering code.', high, implement)"}
+{"ts":1796933234,"op":"assert","clause":"trigger(single_sourced_plugin_install_destination, '', project)"}
+{"ts":1796933234,"op":"assert","clause":"rule(test_global_plugin_cross_project_runtime, test, 'Always test global plugin installation through cli.NewRootCommand from two isolated projects against one isolated XDG root, executing the same real plugin from both projects.', high, implement)"}

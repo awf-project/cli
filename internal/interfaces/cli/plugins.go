@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/awf-project/cli/internal/application"
 	"github.com/awf-project/cli/internal/domain/ports"
@@ -28,7 +29,7 @@ type PluginSystemResult struct {
 // with an empty plugin service (graceful degradation).
 func initPluginSystem(ctx context.Context, cfg *Config, logger ports.Logger) (*PluginSystemResult, error) {
 	pluginDirs := getPluginSearchPaths(cfg)
-	stateStorePath := filepath.Join(cfg.StoragePath, "plugins")
+	stateStorePath := infrastructurePlugin.PluginStateDirectory(cfg.StoragePath)
 
 	sysResult, err := infrastructurePlugin.InitSystem(ctx, pluginDirs, stateStorePath, effectiveCLIVersion(), logger)
 	if err != nil {
@@ -93,6 +94,10 @@ func findFirstExistingDir(paths []string) string {
 	return ""
 }
 
+func validPluginDirectoryName(name string) bool {
+	return filepath.IsLocal(name) && name != "." && !strings.ContainsAny(name, "/\\\x00")
+}
+
 // findPluginDir locates an installed plugin by name across all search paths.
 // Tries the exact name first, then the short name (without "awf-plugin-" prefix)
 // to handle the mismatch between manifest names and install directory names.
@@ -105,6 +110,9 @@ func findPluginDir(paths []string, name string) string {
 
 	for _, dir := range findExistingDirs(paths) {
 		for _, candidate := range candidates {
+			if !validPluginDirectoryName(candidate) {
+				continue
+			}
 			pluginDir := filepath.Join(dir, candidate)
 			if info, err := os.Stat(pluginDir); err == nil && info.IsDir() {
 				return pluginDir
