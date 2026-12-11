@@ -1,9 +1,11 @@
 package ui
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"github.com/awf-project/cli/internal/domain/ports"
 	"github.com/awf-project/cli/internal/domain/workflow"
 	errfmt "github.com/awf-project/cli/internal/infrastructure/errors"
+	"github.com/awf-project/cli/internal/infrastructure/repository"
 )
 
 // Type aliases for error formatting interfaces
@@ -187,6 +190,14 @@ type PluginInfo struct {
 	Operations   []string `json:"operations,omitempty"`
 	StepTypes    []string `json:"step_types,omitempty"`
 	Source       string   `json:"source,omitempty"`
+}
+
+type PluginInstallResult struct {
+	Plugin      string
+	Version     string
+	Scope       repository.Source
+	Destination string
+	Enabled     bool
 }
 
 // OperationEntry represents an operation for operation listing.
@@ -564,6 +575,59 @@ func (w *OutputWriter) WritePlugins(plugins []PluginInfo) error {
 		return nil
 	default: // text
 		return w.writePluginsTable(plugins)
+	}
+}
+
+func (w *OutputWriter) WritePluginInstallResult(result PluginInstallResult) error {
+	scope := result.Scope.String()
+
+	switch w.format {
+	case FormatJSON:
+		return w.writeJSON(struct {
+			Plugin      string `json:"plugin"`
+			Version     string `json:"version"`
+			Scope       string `json:"scope"`
+			Destination string `json:"destination"`
+			Enabled     bool   `json:"enabled"`
+		}{
+			Plugin:      result.Plugin,
+			Version:     result.Version,
+			Scope:       scope,
+			Destination: result.Destination,
+			Enabled:     result.Enabled,
+		})
+	case FormatTable:
+		enabled := strconv.FormatBool(result.Enabled)
+		var tableOutput bytes.Buffer
+		table := newTableWriter(
+			&tableOutput,
+			max(len("PLUGIN"), len(result.Plugin)),
+			max(len("VERSION"), len(result.Version)),
+			max(len("SCOPE"), len(scope)),
+			max(len("DESTINATION"), len(result.Destination)),
+			max(len("ENABLED"), len(enabled)),
+		)
+		table.separator()
+		table.row("PLUGIN", "VERSION", "SCOPE", "DESTINATION", "ENABLED")
+		table.separator()
+		table.row(result.Plugin, result.Version, scope, result.Destination, enabled)
+		table.separator()
+		_, err := w.out.Write(tableOutput.Bytes())
+		return err
+	case FormatQuiet:
+		_, err := fmt.Fprintln(w.out, result.Destination)
+		return err
+	default:
+		_, err := fmt.Fprintf(
+			w.out,
+			"Plugin %q installed successfully (version %s, scope %s, destination %s, enabled %t)\n",
+			result.Plugin,
+			result.Version,
+			scope,
+			result.Destination,
+			result.Enabled,
+		)
+		return err
 	}
 }
 

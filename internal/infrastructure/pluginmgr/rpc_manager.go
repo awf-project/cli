@@ -448,6 +448,15 @@ func (m *RPCPluginManager) Init(ctx context.Context, name string, config map[str
 	return nil
 }
 
+// PluginBinaryPath returns the executable selected by runtime discovery for a plugin directory.
+func PluginBinaryPath(pluginDir string) string {
+	name := filepath.Base(pluginDir)
+	if !strings.HasPrefix(name, "awf-plugin-") {
+		name = "awf-plugin-" + name
+	}
+	return filepath.Join(pluginDir, name)
+}
+
 // resolvePluginBinary validates plugin state and resolves the binary path.
 func (m *RPCPluginManager) resolvePluginBinary(
 	name string,
@@ -483,13 +492,7 @@ func (m *RPCPluginManager) resolvePluginBinary(
 		return binaryPath, info, resolveErr
 	}
 
-	// Convention: binary is awf-plugin-<dirName> inside the plugin directory.
-	dirName := filepath.Base(pluginPath)
-	binName := "awf-plugin-" + dirName
-	if strings.HasPrefix(dirName, "awf-plugin-") {
-		binName = dirName
-	}
-	resolvedPath := filepath.Join(pluginPath, binName)
+	resolvedPath := PluginBinaryPath(pluginPath)
 
 	binaryInfo, err := os.Stat(resolvedPath)
 	if err != nil {
@@ -1187,51 +1190,52 @@ func (m *RPCPluginManager) SetZapLogger(zapLogger *zap.Logger) {
 	m.zapLogger = zapLogger
 }
 
-// verifyChecksum reads the plugin binary, computes SHA-256, and compares with the stored hash.
-// Returns (nil, nil) when no state store is configured or no checksum is stored for the plugin.
-// Returns (checksumBytes, nil) on a hash match; returns (nil, error) on mismatch.
+// verifyChecksum selects the expected digest for the discovered executable and
+// passes verified bytes to go-plugin for its second check at process startup.
 func (m *RPCPluginManager) verifyChecksum(pluginName, binaryPath string) ([]byte, error) {
-	var checksum []byte
-	if m.stateStore == nil {
-		return checksum, nil
+	m.mu.RLock()
+	store := m.stateStore
+	m.mu.RUnlock()
+	if store == nil {
+		return nil, nil
 	}
 
-	hexHash, _, exists := m.stateStore.GetChecksum(pluginName)
-	if !exists {
-		return checksum, nil
+	// Install records use the distribution directory name. Older verify records
+	// can be keyed by the manifest name, which can differ from the directory.
+	installation := filepath.Base(filepath.Dir(binaryPath))
+	expected, exists, err := store.GetInstallationChecksum(installation, binaryPath)
+	if err == nil && !exists && installation != pluginName {
+		expected, exists, err = store.GetInstallationChecksum(pluginName, binaryPath)
 	}
-
-	realPath, err := filepath.EvalSymlinks(binaryPath)
-	if err != nil {
-		realPath = binaryPath
-	}
-
-	data, err := os.ReadFile(realPath) //nolint:gosec // path validated by resolvePluginBinary
-	if err != nil {
-		return nil, WrapRPCManagerError("init", pluginName, fmt.Errorf("failed to read plugin binary for checksum: %w", err))
-	}
-
-	actualSum := sha256.Sum256(data)
-	actualHex := hex.EncodeToString(actualSum[:])
-
-	if actualHex != hexHash {
+	if errors.Is(err, ErrInstallationChecksumMissing) {
 		return nil, domainerrors.NewStructuredError(
 			domainerrors.ErrorCodeExecutionPluginChecksumMismatch,
-			fmt.Sprintf("CHECKSUM_MISMATCH: plugin %q binary hash mismatch (expected %s, got %s)", pluginName, hexHash, actualHex),
-			map[string]any{
-				"plugin":   pluginName,
-				"expected": hexHash,
-				"actual":   actualHex,
-			},
-			nil,
+			fmt.Sprintf("plugin %q has no checksum recorded for this installation", pluginName),
+			map[string]any{"plugin": pluginName}, ErrInstallationChecksumMissing,
 		)
 	}
-
-	decoded, err := hex.DecodeString(hexHash)
 	if err != nil {
-		return nil, WrapRPCManagerError("init", pluginName, fmt.Errorf("invalid stored checksum hex: %w", err))
+		return nil, WrapRPCManagerError("init", pluginName, fmt.Errorf("resolve installation checksum: %w", err))
+	}
+	if !exists {
+		return nil, nil
 	}
 
+	actual, err := fileSHA256(binaryPath)
+	if err != nil {
+		return nil, WrapRPCManagerError("init", pluginName, fmt.Errorf("read plugin binary for checksum: %w", err))
+	}
+	if actual != expected {
+		return nil, domainerrors.NewStructuredError(
+			domainerrors.ErrorCodeExecutionPluginChecksumMismatch,
+			fmt.Sprintf("plugin %q binary checksum mismatch", pluginName),
+			map[string]any{"plugin": pluginName}, nil,
+		)
+	}
+	decoded, err := hex.DecodeString(expected)
+	if err != nil {
+		return nil, WrapRPCManagerError("init", pluginName, fmt.Errorf("decode installation checksum: %w", err))
+	}
 	return decoded, nil
 }
 

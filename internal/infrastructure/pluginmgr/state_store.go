@@ -3,7 +3,9 @@ package pluginmgr
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"sync"
@@ -14,6 +16,22 @@ import (
 )
 
 const pluginsFileName = "plugins.json"
+
+// ErrInstallationChecksumMissing reports that another copy of this plugin is
+// enrolled but the selected installation has no trusted checksum.
+var ErrInstallationChecksumMissing = errors.New("no checksum registered for this plugin installation")
+
+// PluginStateDirectory selects the shared plugin state directory for a storage root.
+// Older versions of plugin verify wrote plugins.json directly in the storage root.
+func PluginStateDirectory(storageRoot string) string {
+	canonical := filepath.Join(storageRoot, "plugins")
+	if _, err := os.Lstat(filepath.Join(canonical, pluginsFileName)); os.IsNotExist(err) {
+		if _, legacyErr := os.Lstat(filepath.Join(storageRoot, pluginsFileName)); !os.IsNotExist(legacyErr) {
+			return storageRoot
+		}
+	}
+	return canonical
+}
 
 // JSONPluginStateStore persists plugin states to a JSON file.
 // Implements ports.PluginStateStore interface.
@@ -31,6 +49,35 @@ func NewJSONPluginStateStore(basePath string) *JSONPluginStateStore {
 	}
 }
 
+// LockPluginInstallState serializes install finalizers across the load/modify/save
+// sequence. The containing directory stays in place when Save replaces the file.
+func LockPluginInstallState(ctx context.Context, stateDir string) (*os.File, error) {
+	if err := os.MkdirAll(stateDir, 0o750); err != nil {
+		return nil, fmt.Errorf("create plugin state directory: %w", err)
+	}
+	path, err := pluginStateWritePath(filepath.Join(stateDir, pluginsFileName))
+	if err != nil {
+		return nil, err
+	}
+	return acquireInstallDirectoryLock(ctx, filepath.Dir(path))
+}
+
+// Resolve a file symlink before both locking and atomic replacement so saving
+// through an alias updates the shared file and preserves the link itself.
+func pluginStateWritePath(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return path, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return filepath.EvalSymlinks(path)
+	}
+	return path, nil
+}
+
 // Save persists all plugin states to storage with atomic write.
 func (s *JSONPluginStateStore) Save(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
@@ -40,20 +87,7 @@ func (s *JSONPluginStateStore) Save(ctx context.Context) error {
 	s.mu.RLock()
 	snapshot := make(map[string]pluginmodel.PluginState, len(s.states))
 	for k, v := range s.states {
-		copied := *v
-		if v.Config != nil {
-			copied.Config = make(map[string]any, len(v.Config))
-			for ck, cv := range v.Config {
-				copied.Config[ck] = cv
-			}
-		}
-		if v.SourceData != nil {
-			copied.SourceData = make(map[string]any, len(v.SourceData))
-			for sk, sv := range v.SourceData {
-				copied.SourceData[sk] = sv
-			}
-		}
-		snapshot[k] = copied
+		snapshot[k] = clonePluginState(v)
 	}
 	s.mu.RUnlock()
 
@@ -61,7 +95,10 @@ func (s *JSONPluginStateStore) Save(ctx context.Context) error {
 		return fmt.Errorf("create directory: %w", err)
 	}
 
-	finalPath := s.filePath()
+	finalPath, err := pluginStateWritePath(s.filePath())
+	if err != nil {
+		return fmt.Errorf("resolve plugin state file: %w", err)
+	}
 	tmpPath := fmt.Sprintf("%s.%d.%d.tmp", finalPath, os.Getpid(), time.Now().UnixNano())
 
 	data, err := json.MarshalIndent(snapshot, "", "  ")
@@ -105,42 +142,53 @@ func (s *JSONPluginStateStore) Save(ctx context.Context) error {
 
 // Load reads plugin states from storage.
 func (s *JSONPluginStateStore) Load(ctx context.Context) error {
+	return s.load(ctx, false)
+}
+
+// LoadForRuntime requires a valid state object when a state file is present.
+// A missing file still permits the first run with an empty state store.
+func (s *JSONPluginStateStore) LoadForRuntime(ctx context.Context) error {
+	return s.load(ctx, true)
+}
+
+func (s *JSONPluginStateStore) load(ctx context.Context, strict bool) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("load: %w", err)
 	}
 
 	filePath := s.filePath()
 
+	loadedStates := make(map[string]*pluginmodel.PluginState)
 	data, err := os.ReadFile(filePath)
 	if err != nil {
-		if os.IsNotExist(err) {
-			// No file = no persisted state, start fresh
-			s.mu.Lock()
-			s.states = make(map[string]*pluginmodel.PluginState)
-			s.mu.Unlock()
-			return nil
+		if !os.IsNotExist(err) {
+			return fmt.Errorf("read state file: %w", err)
 		}
-		return fmt.Errorf("read state file: %w", err)
-	}
-
-	// Handle empty file
-	if len(data) == 0 {
-		s.mu.Lock()
-		s.states = make(map[string]*pluginmodel.PluginState)
-		s.mu.Unlock()
-		return nil
-	}
-
-	var loadedStates map[string]*pluginmodel.PluginState
-	if err := json.Unmarshal(data, &loadedStates); err != nil {
-		return fmt.Errorf("unmarshal state: %w", err)
+		// An existing dangling symlink represents an inaccessible state file.
+		if strict {
+			if _, linkErr := os.Lstat(filePath); !os.IsNotExist(linkErr) {
+				return fmt.Errorf("read state file: %w", err)
+			}
+		}
+	} else if strict || len(data) != 0 {
+		if decodeErr := json.Unmarshal(data, &loadedStates); decodeErr != nil {
+			return fmt.Errorf("unmarshal state: %w", decodeErr)
+		}
+		if loadedStates == nil {
+			if strict {
+				return errors.New("plugin state must contain a JSON object")
+			}
+			loadedStates = make(map[string]*pluginmodel.PluginState)
+		}
+		for _, state := range loadedStates {
+			if state == nil {
+				return errors.New("plugin state entry must contain a JSON object")
+			}
+		}
 	}
 
 	s.mu.Lock()
 	s.states = loadedStates
-	if s.states == nil {
-		s.states = make(map[string]*pluginmodel.PluginState)
-	}
 	s.mu.Unlock()
 
 	return nil
@@ -222,7 +270,24 @@ func (s *JSONPluginStateStore) SetConfig(ctx context.Context, name string, confi
 func (s *JSONPluginStateStore) GetState(name string) *pluginmodel.PluginState {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.states[name]
+	state := s.states[name]
+	if state == nil {
+		return nil
+	}
+	copied := clonePluginState(state)
+	return &copied
+}
+
+func clonePluginState(state *pluginmodel.PluginState) pluginmodel.PluginState {
+	copied := *state
+	copied.Config = maps.Clone(state.Config)
+	copied.SourceData = maps.Clone(state.SourceData)
+	copied.InstallationChecksums = maps.Clone(state.InstallationChecksums)
+	if state.LegacyChecksum != nil {
+		legacy := *state.LegacyChecksum
+		copied.LegacyChecksum = &legacy
+	}
+	return copied
 }
 
 // ListDisabled returns names of all explicitly disabled plugins.
@@ -295,6 +360,11 @@ func (s *JSONPluginStateStore) SetChecksum(pluginName, hexHash string) error {
 
 	state.Checksum = hexHash
 	state.ChecksumAt = time.Now().Unix()
+	if hexHash == "" {
+		state.LegacyChecksum = nil
+	} else if len(state.InstallationChecksums) != 0 {
+		state.LegacyChecksum = &pluginmodel.PluginChecksum{Hash: hexHash, At: state.ChecksumAt}
+	}
 
 	return nil
 }
@@ -311,6 +381,125 @@ func (s *JSONPluginStateStore) GetChecksum(pluginName string) (hexHash string, c
 	}
 
 	return state.Checksum, state.ChecksumAt, true
+}
+
+// installationChecksumPath identifies an installation slot under its discovery
+// root. Resolve aliases of the root while keeping both replaceable components
+// (plugin directory and executable) stable across updates and removal.
+func installationChecksumPath(binaryPath string) (string, error) {
+	if binaryPath == "" {
+		return "", errors.New("plugin binary path is required")
+	}
+	absolute, err := filepath.Abs(binaryPath)
+	if err != nil {
+		return "", fmt.Errorf("resolve plugin binary path: %w", err)
+	}
+	directory := filepath.Dir(absolute)
+	root, err := filepath.EvalSymlinks(filepath.Dir(directory))
+	if err != nil {
+		return "", fmt.Errorf("resolve plugin discovery root: %w", err)
+	}
+	return filepath.Join(root, filepath.Base(directory), filepath.Base(absolute)), nil
+}
+
+// SetInstallationChecksum records the checksum established for a specific
+// installation and updates the name-only view used by older readers.
+func (s *JSONPluginStateStore) SetInstallationChecksum(pluginName, binaryPath, hexHash string) error {
+	if hexHash == "" {
+		return errors.New("installation checksum is required")
+	}
+	path, err := installationChecksumPath(binaryPath)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	state := s.states[pluginName]
+	if state == nil {
+		state = pluginmodel.NewPluginState()
+		s.states[pluginName] = state
+	}
+	if len(state.InstallationChecksums) == 0 {
+		if state.Checksum != "" {
+			state.LegacyChecksum = &pluginmodel.PluginChecksum{Hash: state.Checksum, At: state.ChecksumAt}
+		}
+		state.InstallationChecksums = make(map[string]pluginmodel.PluginChecksum)
+	}
+	state.Checksum = hexHash
+	state.ChecksumAt = time.Now().Unix()
+	state.InstallationChecksums[path] = pluginmodel.PluginChecksum{Hash: hexHash, At: state.ChecksumAt}
+	return nil
+}
+
+// GetInstallationChecksum selects the expected checksum for the binary.
+// Historical name-only state continues to require its previously trusted hash.
+func (s *JSONPluginStateStore) GetInstallationChecksum(pluginName, binaryPath string) (hexHash string, found bool, lookupErr error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	state := s.states[pluginName]
+	if state == nil {
+		return "", false, nil
+	}
+	if len(state.InstallationChecksums) == 0 {
+		return state.Checksum, state.Checksum != "", nil
+	}
+	path, err := installationChecksumPath(binaryPath)
+	if err != nil {
+		return "", false, err
+	}
+	if pin, ok := state.InstallationChecksums[path]; ok {
+		if pin.Hash == "" {
+			return "", false, ErrInstallationChecksumMissing
+		}
+		return pin.Hash, true, nil
+	}
+	if state.LegacyChecksum != nil && state.LegacyChecksum.Hash != "" {
+		return state.LegacyChecksum.Hash, true, nil
+	}
+	return "", false, ErrInstallationChecksumMissing
+}
+
+// RemoveInstallationState forgets one installation. Unrelated copies and
+// their shared plugin settings survive a removal of a single enrolled path.
+func (s *JSONPluginStateStore) RemoveInstallationState(ctx context.Context, pluginName, binaryPath string) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("remove plugin installation state: %w", err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	state := s.states[pluginName]
+	if state == nil || len(state.InstallationChecksums) == 0 {
+		delete(s.states, pluginName)
+		return nil
+	}
+	path, err := installationChecksumPath(binaryPath)
+	if err != nil {
+		return err
+	}
+	if _, ok := state.InstallationChecksums[path]; !ok {
+		return nil
+	}
+	delete(state.InstallationChecksums, path)
+	if len(state.InstallationChecksums) == 0 {
+		if state.LegacyChecksum == nil {
+			delete(s.states, pluginName)
+		} else {
+			state.Checksum, state.ChecksumAt = state.LegacyChecksum.Hash, state.LegacyChecksum.At
+			state.LegacyChecksum = nil
+		}
+		return nil
+	}
+	// Preserve a deterministic name-only view when two installations were
+	// verified within the same second.
+	var latest pluginmodel.PluginChecksum
+	var latestPath string
+	for installation, pin := range state.InstallationChecksums {
+		if pin.At > latest.At || pin.At == latest.At && installation > latestPath {
+			latest, latestPath = pin, installation
+		}
+	}
+	state.Checksum, state.ChecksumAt = latest.Hash, latest.At
+	return nil
 }
 
 // RemoveState removes all state entries for a plugin name.

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/awf-project/cli/internal/infrastructure/repository"
 	"github.com/awf-project/cli/internal/interfaces/cli/ui"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -580,6 +581,157 @@ func TestOutputFormat_String(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.want, func(t *testing.T) {
 			assert.Equal(t, tt.want, tt.format.String())
+		})
+	}
+}
+
+func TestOutputWriterWritesPluginInstallResult(t *testing.T) {
+	//nolint:gosec // Controlled test canaries intentionally resemble sensitive values.
+	confidentialityCanaries := map[string]string{
+		"checksum":       "sha256:checksum-canary",
+		"source data":    "source-data-canary",
+		"download URL":   "https://downloads.example.test/plugin-canary.tgz",
+		"archive data":   "archive-data-canary",
+		"credentials":    "credential-canary",
+		"temporary path": "/tmp/plugin-stage-canary",
+		"backup path":    "/backup/plugin-canary",
+	}
+	borderedTableRows := func(output string) [][]string {
+		rows := make([][]string, 0, 2)
+		for line := range strings.SplitSeq(output, "\n") {
+			if !strings.HasPrefix(line, "|") {
+				continue
+			}
+
+			cells := strings.Split(strings.Trim(line, "|"), "|")
+			for i := range cells {
+				cells[i] = strings.TrimSpace(cells[i])
+			}
+			rows = append(rows, cells)
+		}
+		return rows
+	}
+
+	tests := []struct {
+		name     string
+		format   ui.OutputFormat
+		result   ui.PluginInstallResult
+		validate func(t *testing.T, output string)
+	}{
+		{
+			name:   "text renders environment scope and exact destination",
+			format: ui.FormatText,
+			result: ui.PluginInstallResult{
+				Plugin:      "acme/text-plugin",
+				Version:     "1.2.3",
+				Scope:       repository.SourceEnv,
+				Destination: "/env/plugins/acme-text",
+				Enabled:     true,
+			},
+			validate: func(t *testing.T, output string) {
+				t.Helper()
+				assert.Equal(t, "Plugin \"acme/text-plugin\" installed successfully (version 1.2.3, scope env, destination /env/plugins/acme-text, enabled true)\n", output)
+			},
+		},
+		{
+			name:   "JSON renders local scope with exact keys and value types",
+			format: ui.FormatJSON,
+			result: ui.PluginInstallResult{
+				Plugin:      "acme/json-plugin",
+				Version:     "2.0.0",
+				Scope:       repository.SourceLocal,
+				Destination: ".awf/plugins/acme-json",
+				Enabled:     false,
+			},
+			validate: func(t *testing.T, output string) {
+				t.Helper()
+				var got map[string]any
+				require.NoError(t, json.Unmarshal([]byte(output), &got))
+				assert.Equal(t, map[string]any{
+					"plugin":      "acme/json-plugin",
+					"version":     "2.0.0",
+					"scope":       "local",
+					"destination": ".awf/plugins/acme-json",
+					"enabled":     false,
+				}, got)
+			},
+		},
+		{
+			name:   "table renders global scope with one result row",
+			format: ui.FormatTable,
+			result: ui.PluginInstallResult{
+				Plugin:      "acme/table-plugin",
+				Version:     "3.4.5",
+				Scope:       repository.SourceGlobal,
+				Destination: "/data/awf/plugins/acme-table",
+				Enabled:     true,
+			},
+			validate: func(t *testing.T, output string) {
+				t.Helper()
+				assert.Equal(t, [][]string{
+					{"PLUGIN", "VERSION", "SCOPE", "DESTINATION", "ENABLED"},
+					{"acme/table-plugin", "3.4.5", "global", "/data/awf/plugins/acme-table", "true"},
+				}, borderedTableRows(output))
+			},
+		},
+		{
+			name:   "quiet renders only the exact destination",
+			format: ui.FormatQuiet,
+			result: ui.PluginInstallResult{
+				Plugin:      "acme/quiet-plugin",
+				Version:     "4.0.0",
+				Scope:       repository.SourceGlobal,
+				Destination: "/script/output/acme-quiet",
+				Enabled:     true,
+			},
+			validate: func(t *testing.T, output string) {
+				t.Helper()
+				assert.Equal(t, "/script/output/acme-quiet\n", output)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			buf := new(bytes.Buffer)
+			writer := ui.NewOutputWriter(buf, buf, tt.format, true, false)
+
+			err := writer.WritePluginInstallResult(tt.result)
+			require.NoError(t, err)
+
+			output := buf.String()
+			tt.validate(t, output)
+			for label, canary := range confidentialityCanaries {
+				assert.NotContains(t, output, canary, label)
+			}
+		})
+	}
+}
+
+func TestOutputWriterPluginInstallResultPropagatesWriteErrors(t *testing.T) {
+	writeErr := errors.New("plugin result write failed")
+	formats := []ui.OutputFormat{
+		ui.FormatText,
+		ui.FormatJSON,
+		ui.FormatTable,
+		ui.FormatQuiet,
+	}
+	result := ui.PluginInstallResult{
+		Plugin:      "acme/plugin",
+		Version:     "1.0.0",
+		Scope:       repository.SourceLocal,
+		Destination: ".awf/plugins/acme",
+		Enabled:     true,
+	}
+
+	for _, format := range formats {
+		t.Run(format.String(), func(t *testing.T) {
+			failWriter := &failingWriter{err: writeErr}
+			writer := ui.NewOutputWriter(failWriter, failWriter, format, true, false)
+
+			err := writer.WritePluginInstallResult(result)
+
+			assert.ErrorIs(t, err, writeErr)
 		})
 	}
 }
