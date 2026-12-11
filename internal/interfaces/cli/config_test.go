@@ -37,44 +37,109 @@ var errAdapterFailure = errors.New("adapter failure")
 
 type failingNotifierAdapter struct {
 	failure    error
+	result     *pluginmodel.OperationResult
+	responses  []notifierAdapterResponse
 	mu         sync.Mutex
 	calls      []map[string]any
 	lastResult *pluginmodel.OperationResult
 	lastErr    error
+	outcomes   []notifierAdapterResponse
+	selected   *recordingNotifierProvider
+	fallback   *recordingNotifierProvider
 }
 
-func (*failingNotifierAdapter) GetOperation(name string) (*pluginmodel.OperationSchema, bool) {
-	if name != "adapter.send" {
-		return nil, false
-	}
+type recordingNotifierProvider struct {
+	mu     sync.Mutex
+	calls  int
+	result *pluginmodel.OperationResult
+}
+
+func (*recordingNotifierProvider) GetOperation(name string) (*pluginmodel.OperationSchema, bool) {
 	return &pluginmodel.OperationSchema{Name: name, PluginName: "adapter"}, true
 }
 
+func (p *recordingNotifierProvider) ListOperations() []*pluginmodel.OperationSchema {
+	operation, _ := p.GetOperation("adapter.send")
+	return []*pluginmodel.OperationSchema{operation}
+}
+
+func (p *recordingNotifierProvider) Execute(
+	_ context.Context,
+	_ string,
+	_ map[string]any,
+) (*pluginmodel.OperationResult, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.calls++
+	return p.result, nil
+}
+
+func (p *recordingNotifierProvider) callCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.calls
+}
+
+type notifierAdapterResponse struct {
+	result *pluginmodel.OperationResult
+	err    error
+}
+
+func (*failingNotifierAdapter) GetOperation(name string) (*pluginmodel.OperationSchema, bool) {
+	if name != "notifier.send" {
+		return nil, false
+	}
+	return &pluginmodel.OperationSchema{Name: name, PluginName: "notifier"}, true
+}
+
 func (a *failingNotifierAdapter) ListOperations() []*pluginmodel.OperationSchema {
-	operation, _ := a.GetOperation("adapter.send")
+	operation, _ := a.GetOperation("notifier.send")
 	return []*pluginmodel.OperationSchema{operation}
 }
 
 func (a *failingNotifierAdapter) Execute(
-	_ context.Context,
-	_ string,
+	ctx context.Context,
+	name string,
 	inputs map[string]any,
 ) (*pluginmodel.OperationResult, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.calls = append(a.calls, inputs)
-	a.lastResult = nil
+	recordedInputs := make(map[string]any, len(inputs))
+	for key, value := range inputs {
+		recordedInputs[key] = value
+	}
+	a.calls = append(a.calls, recordedInputs)
+	a.lastResult = a.result
 	a.lastErr = a.failure
-	if a.lastErr == nil {
+	if len(a.responses) > 0 {
+		a.lastResult = a.responses[0].result
+		a.lastErr = a.responses[0].err
+		a.responses = a.responses[1:]
+	}
+	a.outcomes = append(a.outcomes, notifierAdapterResponse{result: a.lastResult, err: a.lastErr})
+	if a.lastErr == nil && a.selected != nil {
+		a.lastResult, a.lastErr = a.selected.Execute(ctx, name, inputs)
+	}
+	// Deliberately mutate the provider-owned map. A later invocation must still
+	// receive the workflow's original values, proving the overlay is copy-on-write.
+	inputs["backend"] = "mutated-backend"
+	inputs["channel"] = "mutated-channel"
+	if a.lastResult == nil && a.lastErr == nil {
 		a.lastErr = errAdapterFailure
 	}
 	return a.lastResult, a.lastErr
 }
 
-func (a *failingNotifierAdapter) recordedOutcome() (*pluginmodel.OperationResult, error) {
+// recordedBoundaryOutcome is the observation made by the injected provider after the
+// public server command has selected and invoked it.  Keeping an outcome per request
+// prevents a later successful request from masking a routing failure in the test.
+func (a *failingNotifierAdapter) recordedBoundaryOutcome(index int) (*pluginmodel.OperationResult, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.lastResult, a.lastErr
+	if index < 0 || index >= len(a.outcomes) {
+		return nil, fmt.Errorf("missing recorded notifier outcome %d", index)
+	}
+	return a.outcomes[index].result, a.outcomes[index].err
 }
 
 func (a *failingNotifierAdapter) recordedCalls() []map[string]any {
@@ -83,13 +148,31 @@ func (a *failingNotifierAdapter) recordedCalls() []map[string]any {
 	return append([]map[string]any(nil), a.calls...)
 }
 
-func TestServeWiringPropagatesNotifierDefaultsAndFailures(t *testing.T) {
+func TestHTTPServerNotifierWiringPropagatesDefaultsResultsAndFailures(t *testing.T) {
 	const (
 		defaultChannel = "serve-default-channel-output-canary"
 		payload        = "serve-payload-output-canary"
+		token          = "serve-token-output-canary"
+		encodedInput   = "c2VydmUtZW5jb2RlZC1pbnB1dC1jYW5hcnk="
+		businessError  = "serve-business-error-output-canary"
+		rawTransport   = "serve-raw-transport-output-canary"
 	)
 	root, workflowPath, hostLog := writeNotifierServerFixture(t, defaultChannel, payload)
-	adapter := &failingNotifierAdapter{}
+	successResult := &pluginmodel.OperationResult{
+		Success: true,
+		Error:   businessError,
+		Outputs: map[string]any{"delivery_id": "accepted"},
+	}
+	routingFailures := notifierRoutingFailures(false)
+	responses := make([]notifierAdapterResponse, 0, len(routingFailures)+2)
+	responses = append(responses, notifierAdapterResponse{result: successResult})
+	for i := range routingFailures {
+		responses = append(responses, notifierAdapterResponse{err: routingFailures[i].err})
+	}
+	responses = append(responses, notifierAdapterResponse{result: successResult})
+	selected := &recordingNotifierProvider{result: successResult}
+	fallback := &recordingNotifierProvider{}
+	adapter := &failingNotifierAdapter{responses: responses, selected: selected, fallback: fallback}
 	service := application.NewPluginService(nil, nil, nil)
 	originalInit := serveInitPluginSystem
 	serveInitPluginSystem = func(context.Context, []string, string, string, ports.Logger) (*pluginmgr.SystemResult, error) {
@@ -110,48 +193,39 @@ func TestServeWiringPropagatesNotifierDefaultsAndFailures(t *testing.T) {
 
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
 	waitForHTTPServer(t, baseURL+"/docs")
-	requestBody := strings.NewReader(`{"inputs":{}}`)
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost,
-		baseURL+"/api/workflows/local/"+strings.TrimSuffix(filepath.Base(workflowPath), filepath.Ext(workflowPath))+"/run", requestBody)
-	require.NoError(t, err)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
-	require.NoError(t, err)
-	responseBody, err := io.ReadAll(resp.Body)
-	require.NoError(t, err)
-	require.NoError(t, resp.Body.Close())
-	assert.Equal(t, http.StatusAccepted, resp.StatusCode)
-	var accepted struct {
-		Body struct {
-			ExecutionID string `json:"execution_id"`
-		} `json:"body"`
+	workflowName := strings.TrimSuffix(filepath.Base(workflowPath), filepath.Ext(workflowPath))
+	var captured bytes.Buffer
+	successExecutionID := runHTTPNotifierWorkflow(t, baseURL, workflowName, "completed", &captured,
+		token, encodedInput, rawTransport)
+	for i := range routingFailures {
+		t.Run(routingFailures[i].name, func(t *testing.T) {
+			runHTTPNotifierWorkflow(t, baseURL, workflowName, "failed", &captured,
+				token, encodedInput, rawTransport)
+			assertRecordedDelegationBoundary(t, adapter, i+1, routingFailures[i])
+			assert.Equal(t, 1, selected.callCount(), "routing failure must stop before selecting the target provider")
+			assert.Zero(t, fallback.callCount(), "routing failure must not invoke fallback")
+		})
 	}
-	require.NoError(t, json.Unmarshal(responseBody, &accepted))
-	require.NotEmpty(t, accepted.Body.ExecutionID)
+	runHTTPNotifierWorkflow(t, baseURL, "notifier-explicit", "completed", &captured,
+		token, encodedInput, rawTransport)
 
-	require.Eventually(t, func() bool { return len(adapter.recordedCalls()) == 1 }, 3*time.Second, 10*time.Millisecond)
 	calls := adapter.recordedCalls()
-	assert.Equal(t, map[string]any{"channel": defaultChannel, "text": payload}, calls[0])
-	outcomeResult, executionErr := adapter.recordedOutcome()
-	assert.Nil(t, outcomeResult)
-	require.Error(t, executionErr)
-	assert.ErrorIs(t, executionErr, errAdapterFailure)
+	require.Len(t, calls, len(responses))
+	assertProviderObservationCanariesAbsent(t, calls, token, encodedInput, businessError, rawTransport)
+	for i := 0; i < len(responses)-1; i++ {
+		assert.Equal(t, map[string]any{"text": payload}, calls[i])
+	}
+	assert.Equal(t, map[string]any{"backend": "explicit-adapter", "channel": "explicit-channel", "text": payload}, calls[len(calls)-1])
+	outcomeResult, executionErr := adapter.recordedBoundaryOutcome(0)
+	assert.Same(t, successResult, outcomeResult)
+	assert.Equal(t, map[string]any{"delivery_id": "accepted"}, outcomeResult.Outputs)
+	require.NoError(t, executionErr)
+	assertPersistedOperationResult(t, successExecutionID, successResult)
 
-	var statusBody []byte
-	require.Eventually(t, func() bool {
-		statusResp, getErr := http.Get(baseURL + "/api/executions/" + accepted.Body.ExecutionID) //nolint:noctx // bounded test polling against a local server.
-		if getErr != nil {
-			return false
-		}
-		defer statusResp.Body.Close()
-		statusBody, getErr = io.ReadAll(statusResp.Body)
-		return getErr == nil && strings.Contains(strings.ToLower(string(statusBody)), "failed")
-	}, 3*time.Second, 10*time.Millisecond)
-
-	combined := commandOutput.String() + string(responseBody) + string(statusBody)
+	combined := commandOutput.String() + captured.String()
 	assert.NotContains(t, strings.ToLower(combined), "workflow completed")
-	assertCanariesAbsent(t, combined, defaultChannel, payload)
-	assertHostLogCanariesAbsent(t, hostLog, defaultChannel, payload)
+	assertCanariesAbsent(t, combined, defaultChannel, payload, token, encodedInput, businessError, rawTransport)
+	assertHostLogCanariesAbsent(t, hostLog, defaultChannel, payload, token, encodedInput, businessError, rawTransport)
 
 	cancel()
 	select {
@@ -163,16 +237,32 @@ func TestServeWiringPropagatesNotifierDefaultsAndFailures(t *testing.T) {
 	_ = root
 }
 
-func TestACPServeWiringPropagatesNotifierDefaultsAndFailures(t *testing.T) {
+func TestACPServerNotifierWiringPropagatesDefaultsResultsAndFailures(t *testing.T) {
 	const (
 		defaultChannel = "acp-default-channel-output-canary"
 		payload        = "acp-payload-output-canary"
+		authMaterial   = "acp-auth-output-canary"
+		encodedInput   = "YWNwLWVuY29kZWQtaW5wdXQtY2FuYXJ5"
+		businessError  = "acp-business-error-output-canary"
+		rawTransport   = "acp-raw-transport-output-canary"
 	)
 	_, workflowPath, hostLog := writeNotifierServerFixture(t, defaultChannel, payload)
 	const errorCanary = "acp-adapter-error-output-canary"
-	adapter := &failingNotifierAdapter{
-		failure: errors.Join(errAdapterFailure, errors.New(errorCanary)),
+	successResult := &pluginmodel.OperationResult{
+		Success: true,
+		Error:   businessError,
+		Outputs: map[string]any{"delivery_id": "accepted"},
 	}
+	routingFailures := notifierRoutingFailures(true)
+	responses := make([]notifierAdapterResponse, 0, len(routingFailures)+2)
+	responses = append(responses, notifierAdapterResponse{result: successResult})
+	for i := range routingFailures {
+		responses = append(responses, notifierAdapterResponse{err: errors.Join(routingFailures[i].err, errors.New(errorCanary))})
+	}
+	responses = append(responses, notifierAdapterResponse{result: successResult})
+	selected := &recordingNotifierProvider{result: successResult}
+	fallback := &recordingNotifierProvider{}
+	adapter := &failingNotifierAdapter{responses: responses, selected: selected, fallback: fallback}
 	service := application.NewPluginService(nil, nil, nil)
 	originalInit := acpServeInitPluginSystem
 	acpServeInitPluginSystem = func(context.Context, *Config, ports.Logger) (*PluginSystemResult, error) {
@@ -193,7 +283,12 @@ func TestACPServeWiringPropagatesNotifierDefaultsAndFailures(t *testing.T) {
 	t.Cleanup(func() { os.Stdin, os.Stdout, os.Stderr = oldStdin, oldStdout, oldStderr })
 
 	frames := make(chan map[string]any, 32)
-	go scanJSONRPCFrames(stdoutR, frames)
+	var protocolCapture bytes.Buffer
+	protocolScannerDone := make(chan struct{})
+	go func() {
+		scanJSONRPCFrames(stdoutR, frames, &protocolCapture)
+		close(protocolScannerDone)
+	}()
 	var stderr bytes.Buffer
 	stderrDone := make(chan struct{})
 	go func() { _, _ = io.Copy(&stderr, stderrR); close(stderrDone) }()
@@ -211,18 +306,48 @@ func TestACPServeWiringPropagatesNotifierDefaultsAndFailures(t *testing.T) {
 	require.True(t, ok)
 	sessionID, ok := result["sessionId"].(string)
 	require.True(t, ok)
-	writeJSONRPCRequest(t, stdinW, 3, acpsdk.AgentMethodSessionPrompt, map[string]any{
+	requestID := 3
+	writeJSONRPCRequest(t, stdinW, requestID, acpsdk.AgentMethodSessionPrompt, map[string]any{
 		"sessionId": sessionID,
 		"prompt":    []map[string]any{{"type": "text", "text": "/notifier-wiring"}},
+		"auth":      authMaterial,
+		"encoded":   encodedInput,
+		"transport": rawTransport,
 	})
-	assertJSONRPCResponse(t, frames, 3, true, defaultChannel, payload)
-	require.Eventually(t, func() bool { return len(adapter.recordedCalls()) == 1 }, 3*time.Second, 10*time.Millisecond)
+	promptResponse := assertJSONRPCResponse(t, frames, requestID, false, defaultChannel, payload, authMaterial, encodedInput, businessError, rawTransport)
+	assert.Equal(t, "end_turn", promptResponse["result"].(map[string]any)["stopReason"])
+	for i := range routingFailures {
+		requestID++
+		writeJSONRPCRequest(t, stdinW, requestID, acpsdk.AgentMethodSessionPrompt, map[string]any{
+			"sessionId": sessionID,
+			"prompt":    []map[string]any{{"type": "text", "text": "/notifier-wiring"}},
+			"auth":      authMaterial,
+			"encoded":   encodedInput,
+			"transport": rawTransport,
+		})
+		assertJSONRPCResponse(t, frames, requestID, true, defaultChannel, payload, authMaterial, encodedInput, businessError, rawTransport, errorCanary)
+		assertRecordedDelegationBoundary(t, adapter, i+1, routingFailures[i])
+		assert.Equal(t, 1, selected.callCount(), "routing failure must stop before selecting the target provider")
+		assert.Zero(t, fallback.callCount(), "routing failure must not invoke fallback")
+	}
+	requestID++
+	writeJSONRPCRequest(t, stdinW, requestID, acpsdk.AgentMethodSessionPrompt, map[string]any{
+		"sessionId": sessionID,
+		"prompt":    []map[string]any{{"type": "text", "text": "/notifier-explicit"}},
+	})
+	assertJSONRPCResponse(t, frames, requestID, false, defaultChannel, payload)
+	require.Eventually(t, func() bool { return len(adapter.recordedCalls()) == len(responses) }, 3*time.Second, 10*time.Millisecond)
 	calls := adapter.recordedCalls()
-	assert.Equal(t, map[string]any{"channel": defaultChannel, "text": payload}, calls[0])
-	outcomeResult, executionErr := adapter.recordedOutcome()
-	assert.Nil(t, outcomeResult)
-	require.Error(t, executionErr)
-	assert.ErrorIs(t, executionErr, errAdapterFailure)
+	assertProviderObservationCanariesAbsent(t, calls, authMaterial, encodedInput, businessError, rawTransport, errorCanary)
+	for i := 0; i < len(responses)-1; i++ {
+		assert.Equal(t, map[string]any{"text": payload}, calls[i])
+	}
+	assert.Equal(t, map[string]any{"backend": "explicit-adapter", "channel": "explicit-channel", "text": payload}, calls[len(calls)-1])
+	outcomeResult, executionErr := adapter.recordedBoundaryOutcome(0)
+	assert.Same(t, successResult, outcomeResult)
+	assert.Equal(t, map[string]any{"delivery_id": "accepted"}, outcomeResult.Outputs)
+	require.NoError(t, executionErr)
+	assertPersistedOperationResultInDir(t, acpSessionStateDir(sessionID), successResult)
 
 	require.NoError(t, stdinW.Close())
 	select {
@@ -240,11 +365,175 @@ func TestACPServeWiringPropagatesNotifierDefaultsAndFailures(t *testing.T) {
 		require.NoError(t, marshalErr)
 		protocolOutput.Write(encoded)
 	}
+	<-protocolScannerDone
+	protocolOutput.Write(protocolCapture.Bytes())
 	assert.NotContains(t, strings.ToLower(protocolOutput.String()), "workflow completed")
-	assertCanariesAbsent(t, protocolOutput.String(), defaultChannel, payload, errorCanary)
-	assertCanariesAbsent(t, stderr.String(), defaultChannel, payload, errorCanary)
+	assertCanariesAbsent(t, protocolOutput.String(), defaultChannel, payload, authMaterial, encodedInput, businessError, rawTransport, errorCanary)
+	assertCanariesAbsent(t, stderr.String(), defaultChannel, payload, authMaterial, encodedInput, businessError, rawTransport, errorCanary)
 	assert.Contains(t, stderr.String(), "operation failed")
-	assertHostLogCanariesAbsent(t, hostLog, defaultChannel, payload, errorCanary)
+	assertHostLogCanariesAbsent(t, hostLog, defaultChannel, payload, authMaterial, encodedInput, businessError, rawTransport, errorCanary)
+}
+
+func assertRecordedDelegationBoundary(t *testing.T, adapter *failingNotifierAdapter, index int, want notifierRoutingFailure) {
+	t.Helper()
+	result, err := adapter.recordedBoundaryOutcome(index)
+	assert.Nil(t, result, "routing failures must not produce a successful operation result")
+	require.Error(t, err)
+	var delegationErr *sdk.DelegationError
+	require.ErrorAs(t, err, &delegationErr)
+	assert.Equal(t, want.code, delegationErr.Code)
+	assert.Equal(t, want.message, delegationErr.Message)
+	if want.code == sdk.DelegationErrorCodeCanceled {
+		assert.ErrorIs(t, err, context.Canceled)
+	}
+	if want.code == sdk.DelegationErrorCodeDeadlineExceeded {
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+	}
+}
+
+type notifierRoutingFailure struct {
+	name    string
+	code    sdk.DelegationErrorCode
+	message string
+	err     error
+}
+
+func notifierRoutingFailures(includeContextFailures bool) []notifierRoutingFailure {
+	rows := []notifierRoutingFailure{
+		{name: "target missing", code: sdk.DelegationErrorCodeTargetMissing, message: "plugin delegation target is unavailable"},
+		{name: "disabled", code: sdk.DelegationErrorCodeDisabled, message: "plugin delegation target is disabled"},
+		{name: "operation unknown", code: sdk.DelegationErrorCodeOperationUnknown, message: "plugin delegation operation is unknown"},
+		{name: "denied", code: sdk.DelegationErrorCodeDenied, message: "plugin delegation is denied"},
+		{name: "target unavailable", code: sdk.DelegationErrorCodeTargetUnavailable, message: "delegation target is unavailable"},
+	}
+	if includeContextFailures {
+		rows = append(rows,
+			notifierRoutingFailure{name: "canceled", code: sdk.DelegationErrorCodeCanceled, message: "delegation was canceled"},
+			notifierRoutingFailure{name: "deadline exceeded", code: sdk.DelegationErrorCodeDeadlineExceeded, message: "delegation deadline was exceeded"},
+		)
+	}
+	for i := range rows {
+		delegationErr := &sdk.DelegationError{Code: rows[i].code, Message: rows[i].message}
+		switch rows[i].code {
+		case sdk.DelegationErrorCodeCanceled:
+			rows[i].err = errors.Join(delegationErr, context.Canceled)
+		case sdk.DelegationErrorCodeDeadlineExceeded:
+			rows[i].err = errors.Join(delegationErr, context.DeadlineExceeded)
+		default:
+			rows[i].err = delegationErr
+		}
+	}
+	return rows
+}
+
+func runHTTPNotifierWorkflow(
+	t *testing.T,
+	baseURL, workflowName, wantStatus string,
+	captured *bytes.Buffer,
+	privateCanaries ...string,
+) string {
+	t.Helper()
+	requestPayload := map[string]any{"inputs": map[string]any{}}
+	body, err := json.Marshal(requestPayload)
+	require.NoError(t, err)
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost,
+		baseURL+"/api/workflows/local/"+workflowName+"/run", bytes.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	if len(privateCanaries) > 0 {
+		req.Header.Set("Authorization", "Bearer "+privateCanaries[0])
+	}
+	if len(privateCanaries) > 2 {
+		req.Header.Set("X-Raw-Transport", privateCanaries[2])
+	}
+	if len(privateCanaries) > 1 {
+		query := req.URL.Query()
+		query.Set("encoded_input", privateCanaries[1])
+		req.URL.RawQuery = query.Encode()
+	}
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	responseBody, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	assert.Equal(t, http.StatusAccepted, resp.StatusCode)
+	var accepted struct {
+		Body struct {
+			ExecutionID string `json:"execution_id"`
+		} `json:"body"`
+	}
+	require.NoError(t, json.Unmarshal(responseBody, &accepted))
+	require.NotEmpty(t, accepted.Body.ExecutionID)
+	var statusBody []byte
+	require.Eventually(t, func() bool {
+		statusReq, requestErr := http.NewRequestWithContext(context.Background(), http.MethodGet,
+			baseURL+"/api/executions/"+accepted.Body.ExecutionID, http.NoBody)
+		if requestErr != nil {
+			return false
+		}
+		statusResp, requestErr := http.DefaultClient.Do(statusReq)
+		if requestErr != nil {
+			return false
+		}
+		defer statusResp.Body.Close()
+		statusBody, requestErr = io.ReadAll(statusResp.Body)
+		return requestErr == nil && strings.Contains(strings.ToLower(string(statusBody)), wantStatus)
+	}, 3*time.Second, 10*time.Millisecond)
+	captured.Write(responseBody)
+	captured.Write(statusBody)
+	return accepted.Body.ExecutionID
+}
+
+func assertPersistedOperationResult(t *testing.T, executionID string, want *pluginmodel.OperationResult) {
+	t.Helper()
+	statePath := filepath.Join(os.Getenv("XDG_DATA_HOME"), "awf", "states", executionID+".json")
+	contents, err := os.ReadFile(statePath) //nolint:gosec // test-owned XDG state path and server-returned execution ID.
+	require.NoError(t, err)
+	assertSerializedOperationResult(t, contents, want)
+}
+
+func assertPersistedOperationResultInDir(t *testing.T, stateDir string, want *pluginmodel.OperationResult) {
+	t.Helper()
+	statePaths, err := filepath.Glob(filepath.Join(stateDir, "*.json"))
+	require.NoError(t, err)
+	require.NotEmpty(t, statePaths)
+	for _, statePath := range statePaths {
+		contents, readErr := os.ReadFile(statePath) //nolint:gosec // test-owned ACP session state directory.
+		require.NoError(t, readErr)
+		if serializedOperationResultMatches(t, contents, want) {
+			return
+		}
+	}
+	t.Fatalf("no ACP execution state preserved the exact operation result %#v", want.Outputs)
+}
+
+func assertSerializedOperationResult(t *testing.T, contents []byte, want *pluginmodel.OperationResult) {
+	t.Helper()
+	assert.True(t, serializedOperationResultMatches(t, contents, want),
+		"publicly triggered execution must persist the exact operation result")
+}
+
+func serializedOperationResultMatches(t *testing.T, contents []byte, want *pluginmodel.OperationResult) bool {
+	t.Helper()
+	var state struct {
+		States map[string]struct {
+			Status   workflow.ExecutionStatus `json:"Status"`
+			Error    string                   `json:"Error"`
+			Response map[string]any           `json:"Response"`
+		} `json:"States"`
+	}
+	require.NoError(t, json.Unmarshal(contents, &state))
+	operationState, ok := state.States["send"]
+	require.True(t, ok)
+	wantStatus := workflow.StatusFailed
+	wantPublicError := want.Error
+	if want.Success {
+		wantStatus = workflow.StatusCompleted
+		wantPublicError = ""
+	}
+	return operationState.Status == wantStatus &&
+		operationState.Error == wantPublicError &&
+		assert.ObjectsAreEqual(want.Outputs, operationState.Response)
 }
 
 func writeNotifierServerFixture(t *testing.T, defaultChannel, payload string) (string, string, string) {
@@ -257,6 +546,8 @@ func writeNotifierServerFixture(t *testing.T, defaultChannel, payload string) (s
 		"notifier:\n  backend: adapter\n  default_channel: "+defaultChannel+"\n"), 0o600))
 	require.NoError(t, os.WriteFile(workflowPath, []byte(
 		"name: notifier-wiring\nversion: \"1.0\"\nstates:\n  initial: send\n  send:\n    type: operation\n    operation: notifier.send\n    inputs:\n      text: "+payload+"\n    on_success: done\n  done:\n    type: terminal\n    status: success\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "notifier-explicit.yaml"), []byte(
+		"name: notifier-explicit\nversion: \"1.0\"\nstates:\n  initial: send\n  send:\n    type: operation\n    operation: notifier.send\n    inputs:\n      backend: explicit-adapter\n      channel: explicit-channel\n      text: "+payload+"\n    on_success: done\n  done:\n    type: terminal\n    status: success\n"), 0o600))
 	t.Chdir(root)
 	t.Setenv("AWF_WORKFLOWS_PATH", root)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "xdg-config"))
@@ -299,12 +590,15 @@ func writeJSONRPCRequest(t *testing.T, w io.Writer, id int, method string, param
 	require.NoError(t, err)
 }
 
-func scanJSONRPCFrames(r io.Reader, frames chan<- map[string]any) {
+func scanJSONRPCFrames(r io.Reader, frames chan<- map[string]any, captured *bytes.Buffer) {
 	defer close(frames)
 	scanner := bufio.NewScanner(r)
 	for scanner.Scan() {
 		var frame map[string]any
 		if json.Unmarshal(scanner.Bytes(), &frame) == nil {
+			if captured != nil {
+				captured.Write(scanner.Bytes())
+			}
 			frames <- frame
 		}
 	}
@@ -351,6 +645,13 @@ func assertCanariesAbsent(t *testing.T, output string, canaries ...string) {
 	for _, canary := range canaries {
 		assert.NotContains(t, output, canary)
 	}
+}
+
+func assertProviderObservationCanariesAbsent(t *testing.T, calls []map[string]any, canaries ...string) {
+	t.Helper()
+	encoded, err := json.Marshal(calls)
+	require.NoError(t, err)
+	assertCanariesAbsent(t, string(encoded), canaries...)
 }
 
 func assertHostLogCanariesAbsent(t *testing.T, path string, canaries ...string) {
@@ -405,7 +706,7 @@ func (*validationNotifierTestPlugin) HandleOperation(
 	return sdk.NewSuccessResult("send", nil), nil
 }
 
-func TestValidateCommandAcceptsNotifierOperationWithDiscoveredAdapter(t *testing.T) {
+func TestValidateCommandDoesNotSynthesizeNotifierFromDiscoveredAdapter(t *testing.T) {
 	const (
 		configuredChannel = "configured-channel-output-canary"
 		explicitChannel   = "explicit-channel-output-canary"
@@ -420,8 +721,8 @@ func TestValidateCommandAcceptsNotifierOperationWithDiscoveredAdapter(t *testing
 		wantError      bool
 	}{
 		{name: "omitted_without_default", wantError: true},
-		{name: "omitted_with_default", defaultChannel: configuredChannel},
-		{name: "explicit_nonblank_override", defaultChannel: configuredChannel, channelYAML: "      channel: " + explicitChannel + "\n"},
+		{name: "omitted_with_default", defaultChannel: configuredChannel, wantError: true},
+		{name: "explicit_nonblank_override", defaultChannel: configuredChannel, channelYAML: "      channel: " + explicitChannel + "\n", wantError: true},
 		{name: "explicit_blank", defaultChannel: configuredChannel, channelYAML: "      channel: \"\"\n", wantError: true},
 	}
 
@@ -499,7 +800,7 @@ func TestValidateCommandAcceptsNotifierOperationWithDiscoveredAdapter(t *testing
 			require.ErrorAs(t, err, &structured)
 			assert.Equal(t, domainerrors.ErrorCodeUserInputValidationFailed, structured.Code)
 			assert.Equal(t, 1, structured.ExitCode())
-			assert.Contains(t, structured.Error(), "channel")
+			assert.Contains(t, structured.Error(), `operation "notifier.send" not found`)
 			assert.NotContains(t, stdout.String(), validLine)
 		})
 	}

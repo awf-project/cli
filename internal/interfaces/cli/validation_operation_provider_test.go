@@ -12,7 +12,6 @@ import (
 	"github.com/awf-project/cli/internal/domain/pluginmodel"
 	"github.com/awf-project/cli/internal/domain/ports"
 	"github.com/awf-project/cli/internal/infrastructure/pluginmgr"
-	"github.com/awf-project/cli/internal/interfaces/notifierwiring"
 )
 
 var errUnexpectedExternalExecution = errors.New("external operation execution is not part of validation composition")
@@ -47,20 +46,16 @@ func (p *validationExternalOperationProvider) Execute(
 	return nil, errUnexpectedExternalExecution
 }
 
-func TestValidationProviderComposesNotifierWithDiscoveredAdapters(t *testing.T) {
+func TestValidationProviderUsesDiscoveredOperations(t *testing.T) {
 	external := &validationExternalOperationProvider{operation: &pluginmodel.OperationSchema{
 		Name:       "recording.send",
 		PluginName: "recording",
 	}}
 	pluginService := application.NewPluginService(nil, nil, ports.NopLogger{})
 
-	provider := buildValidationOperationProvider(pluginService, external, ports.NopLogger{}, notifierwiring.Settings{})
+	provider := buildValidationOperationProvider(pluginService, external, ports.NopLogger{})
 
 	for _, name := range []string{
-		"notifier.send",
-		"notifier.update",
-		"notifier.react",
-		"notifier.upload",
 		"recording.send",
 	} {
 		operation, found := provider.GetOperation(name)
@@ -68,16 +63,18 @@ func TestValidationProviderComposesNotifierWithDiscoveredAdapters(t *testing.T) 
 		require.NotNil(t, operation)
 		assert.Equal(t, name, operation.Name)
 	}
+	_, found := provider.GetOperation("notifier.send")
+	assert.False(t, found, "the adapter alone must not expose Notifier operations")
 	assert.Zero(t, external.executions)
 }
 
-func TestValidationProviderRoutesNotifierOnlyToDiscoveredAdapters(t *testing.T) {
+func TestValidationProviderCannotExecuteMissingNotifier(t *testing.T) {
 	external := &validationExternalOperationProvider{operation: &pluginmodel.OperationSchema{
 		Name:       "notify.send",
 		PluginName: "notify",
 	}}
 	pluginService := application.NewPluginService(nil, nil, ports.NopLogger{})
-	provider := buildValidationOperationProvider(pluginService, external, ports.NopLogger{}, notifierwiring.Settings{})
+	provider := buildValidationOperationProvider(pluginService, external, ports.NopLogger{})
 
 	result, err := provider.Execute(context.Background(), "notifier.send", map[string]any{
 		"backend": "notify",
@@ -85,14 +82,14 @@ func TestValidationProviderRoutesNotifierOnlyToDiscoveredAdapters(t *testing.T) 
 		"text":    "routing-canary",
 	})
 
-	require.ErrorIs(t, err, errUnexpectedExternalExecution)
+	require.ErrorContains(t, err, "operation not found: notifier.send")
 	assert.Nil(t, result)
-	assert.Equal(t, 1, external.executions)
+	assert.Zero(t, external.executions)
 }
 
 func TestBuildValidationOperationProvider_IncludesEnabledBuiltins(t *testing.T) {
 	pluginService := application.NewPluginService(nil, nil, ports.NopLogger{})
-	provider := buildValidationOperationProvider(pluginService, nil, ports.NopLogger{}, notifierwiring.Settings{})
+	provider := buildValidationOperationProvider(pluginService, nil, ports.NopLogger{})
 	require.NotNil(t, provider, "validation composition should return an operation provider")
 
 	expectedOwners := map[string]string{
@@ -106,10 +103,6 @@ func TestBuildValidationOperationProvider_IncludesEnabledBuiltins(t *testing.T) 
 		"github.batch":         "github",
 		"notify.send":          "notify",
 		"http.request":         "http",
-		"notifier.send":        "notifier",
-		"notifier.update":      "notifier",
-		"notifier.react":       "notifier",
-		"notifier.upload":      "notifier",
 	}
 
 	listed := provider.ListOperations()
@@ -138,7 +131,7 @@ func TestBuildValidationOperationProvider_IncludesDiscoveredExternalProvider(t *
 	external := &validationExternalOperationProvider{operation: externalOperation}
 	pluginService := application.NewPluginService(nil, nil, ports.NopLogger{})
 
-	provider := buildValidationOperationProvider(pluginService, external, ports.NopLogger{}, notifierwiring.Settings{})
+	provider := buildValidationOperationProvider(pluginService, external, ports.NopLogger{})
 	require.NotNil(t, provider, "validation composition should return an operation provider")
 
 	assert.Contains(t, provider.ListOperations(), externalOperation)
@@ -152,7 +145,7 @@ func TestBuildValidationOperationProvider_ExcludesDisabledBuiltin(t *testing.T) 
 	require.NoError(t, stateStore.SetEnabled(context.Background(), "github", false))
 	pluginService := application.NewPluginService(nil, stateStore, ports.NopLogger{})
 
-	provider := buildValidationOperationProvider(pluginService, nil, ports.NopLogger{}, notifierwiring.Settings{})
+	provider := buildValidationOperationProvider(pluginService, nil, ports.NopLogger{})
 	require.NotNil(t, provider, "validation composition should return an operation provider")
 
 	for _, operation := range provider.ListOperations() {

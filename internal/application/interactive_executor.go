@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 	"time"
 
 	"github.com/awf-project/cli/internal/domain/ports"
@@ -32,6 +33,10 @@ type InteractiveExecutor struct {
 	stderrWriter     io.Writer
 	awfPaths         map[string]string
 	process          processSnapshot // environment, working dir, user and hostname, read once
+	operationMu      sync.Mutex
+	operationFactory func(context.Context) (ports.OperationProvider, func(), error)
+	operationExec    *ExecutionService
+	operationCleanup func()
 }
 
 // NewInteractiveExecutor creates a new interactive executor.
@@ -45,7 +50,7 @@ func NewInteractiveExecutor(
 	evaluator ports.ExpressionEvaluator,
 	prompt ports.InteractivePrompt,
 ) *InteractiveExecutor {
-	return &InteractiveExecutor{
+	interactive := &InteractiveExecutor{
 		wfSvc:            wfSvc,
 		executor:         executor,
 		parallelExecutor: parallelExecutor,
@@ -57,6 +62,20 @@ func NewInteractiveExecutor(
 		loopExecutor:     NewLoopExecutor(logger, evaluator, resolver),
 		prompt:           prompt,
 	}
+	interactive.operationExec = NewExecutionServiceWithEvaluator(
+		wfSvc, executor, parallelExecutor, store, logger, resolver, nil, evaluator,
+	)
+	return interactive
+}
+
+// SetOperationProviderFactory configures lazy operation infrastructure. The
+// factory is called only after the user confirms an operation step.
+func (e *InteractiveExecutor) SetOperationProviderFactory(
+	factory func(context.Context) (ports.OperationProvider, func(), error),
+) {
+	e.operationMu.Lock()
+	defer e.operationMu.Unlock()
+	e.operationFactory = factory
 }
 
 // SetTemplateService configures the template service for workflow expansion.
@@ -94,6 +113,7 @@ func (e *InteractiveExecutor) SetOutputWriters(stdout, stderr io.Writer) {
 //
 //nolint:gocognit // Complexity 40: interactive execution loop handles user prompts, breakpoints, step inspection, state persistence. Interactive debugging requires this complexity.
 func (e *InteractiveExecutor) Run(ctx context.Context, workflowName string, inputs map[string]any) (*workflow.ExecutionContext, error) {
+	defer e.cleanupOperationProvider()
 	// Check for context cancellation
 	select {
 	case <-ctx.Done():
@@ -416,6 +436,14 @@ func (e *InteractiveExecutor) executeStep(
 	step *workflow.Step,
 	execCtx *workflow.ExecutionContext,
 ) (string, error) {
+	if step.Type == workflow.StepTypeOperation {
+		_, err := e.operationProvider(ctx)
+		if err != nil {
+			return "", err
+		}
+		return e.operationExec.executePluginOperation(ctx, step, execCtx)
+	}
+
 	startTime := time.Now()
 
 	stepCtx, cancel, _ := deriveExecutionContext(ctx, step.Timeout)
@@ -498,6 +526,41 @@ func (e *InteractiveExecutor) executeStep(
 	// Rebuild interpolation context after state update
 	intCtx = e.buildInterpolationContext(execCtx)
 	return e.HandleSuccess(stepCtx, step, &state, intCtx)
+}
+
+func (e *InteractiveExecutor) operationProvider(ctx context.Context) (ports.OperationProvider, error) {
+	e.operationMu.Lock()
+	defer e.operationMu.Unlock()
+
+	if e.operationExec.operationProvider != nil {
+		return e.operationExec.operationProvider, nil
+	}
+	if e.operationFactory == nil {
+		return nil, ErrNoOperationProvider
+	}
+	provider, cleanup, err := e.operationFactory(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if provider == nil {
+		if cleanup != nil {
+			cleanup()
+		}
+		return nil, ErrNoOperationProvider
+	}
+	e.operationCleanup = cleanup
+	e.operationExec.SetOperationProvider(provider)
+	return provider, nil
+}
+
+func (e *InteractiveExecutor) cleanupOperationProvider() {
+	e.operationMu.Lock()
+	cleanup := e.operationCleanup
+	e.operationCleanup = nil
+	e.operationMu.Unlock()
+	if cleanup != nil {
+		cleanup()
+	}
 }
 
 // resolveNextStep determines the next step using transitions or legacy OnSuccess/OnFailure.

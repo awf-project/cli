@@ -22,13 +22,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestSingleStepCommandDispatchesNotifierThroughDiscoveredAdapter(t *testing.T) {
+func TestSingleStepCommandDispatchesNotifierThroughAutonomousPlugin(t *testing.T) {
 	fixture := newNotifierRunFixture(t, []string{"send"})
 	const (
 		defaultChannel = "single-step-default-channel-canary"
 		payload        = "single-step-payload-canary"
 	)
-	fixture.writeConfig(t, fixture.pluginID, defaultChannel)
+	fixture.writePluginDefaults(t, fixture.pluginID, defaultChannel)
 	fixture.writeSingleOperationWorkflow(t, "notifier.send", "      text: "+payload+"\n")
 
 	cmd, cleanup := cli.NewRootCommandAutoFacade()
@@ -57,6 +57,13 @@ func TestSingleStepCommandDispatchesNotifierThroughDiscoveredAdapter(t *testing.
 	assert.Equal(t, "send", records[0].Operation)
 	assert.Equal(t, defaultChannel, records[0].Inputs["channel"])
 	assert.Equal(t, payload, records[0].Inputs["text"])
+	execution := fixture.loadExecution(t)
+	assert.Equal(t, map[string]any{
+		"message_id": "message-001",
+		"channel":    defaultChannel,
+		"permalink":  "https://recording.invalid/message-001",
+		"output":     "sent",
+	}, execution.States["invoke"].Response)
 	recordInfo, statErr := os.Stat(fixture.recordPath)
 	require.NoError(t, statErr)
 	assert.LessOrEqual(t, recordInfo.Size(), int64(64*1024))

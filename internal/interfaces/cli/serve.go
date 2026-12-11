@@ -20,7 +20,6 @@ import (
 	"github.com/awf-project/cli/internal/infrastructure/workflowpkg"
 	"github.com/awf-project/cli/internal/infrastructure/xdg"
 	"github.com/awf-project/cli/internal/interfaces/api"
-	"github.com/awf-project/cli/internal/interfaces/notifierwiring"
 	"github.com/spf13/cobra"
 )
 
@@ -64,11 +63,18 @@ func runServe(cmd *cobra.Command, host string, port int) error {
 		projectCfg = nil
 	}
 
-	pluginDirs := []string{
-		xdg.LocalPluginsDir(),
-		xdg.AWFPluginsDir(),
+	pluginPaths := BuildPluginPaths()
+	pluginDirs := make([]string, 0, len(pluginPaths))
+	for _, pluginPath := range pluginPaths {
+		pluginDirs = append(pluginDirs, pluginPath.Path)
 	}
-	pluginResult, pluginErr := serveInitPluginSystem(ctx, pluginDirs, filepath.Join(storagePath, "plugins"), "", logger)
+	pluginResult, pluginErr := serveInitPluginSystem(
+		ctx,
+		pluginDirs,
+		filepath.Join(storagePath, "plugins"),
+		effectiveCLIVersion(),
+		logger,
+	)
 
 	otelEndpoint := ""
 	otelServiceName := ""
@@ -136,18 +142,8 @@ func runServe(cmd *cobra.Command, host string, port int) error {
 			application.WithPluginState(pluginResult.Service),
 			application.WithPluginService(pluginResult.Service),
 		)
-		notifierSettings := notifierwiring.Settings{}
-		if projectCfg != nil {
-			notifierSettings.Backend = projectCfg.Notifier.Backend
-			notifierSettings.DefaultChannel = projectCfg.Notifier.DefaultChannel
-		}
-		pluginProviders := application.PluginProviders{
-			Operations: notifierwiring.ComposeOperationProvider(
-				notifierSettings,
-				pluginResult.Service.IsPluginEnabled("notifier"),
-				pluginResult.Manager,
-			),
-		}
+		operationProvider := pluginResult.Manager
+		pluginProviders := application.PluginProviders{Operations: operationProvider}
 		if pluginResult.RPCManager != nil {
 			pluginProviders.Validators = pluginResult.RPCManager.ValidatorProvider(0)
 			pluginProviders.StepTypes = pluginResult.RPCManager.StepTypeProvider(logger)

@@ -103,6 +103,11 @@ func TestCategorizeError_StringFallback(t *testing.T) {
 			wantCode: ExitUser,
 		},
 		{
+			name:     "plugin routing invalid response maps to ExitExecution",
+			err:      errors.New("EXECUTION.PLUGIN.DELEGATION_TARGET_UNAVAILABLE: invalid delegation response"),
+			wantCode: ExitExecution,
+		},
+		{
 			name:     "invalid string maps to ExitWorkflow",
 			err:      errors.New("invalid YAML syntax at line 10"),
 			wantCode: ExitWorkflow,

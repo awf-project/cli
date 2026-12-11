@@ -1,5 +1,6 @@
 //go:build integration
 
+// Feature: F113
 package cli_test
 
 import (
@@ -25,17 +26,23 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestResumeCommandDispatchesNotifierThroughDiscoveredAdapter(t *testing.T) {
+func TestResumeCommandDispatchesNotifierThroughAutonomousPlugin(t *testing.T) {
 	fixture := newNotifierRunFixture(t, []string{"send"})
 	const (
 		defaultChannel = "resume-default-channel-canary"
 		payload        = "resume-payload-canary"
 	)
-	fixture.writeConfig(t, fixture.pluginID, defaultChannel)
+	fixture.writePluginDefaults(t, fixture.pluginID, defaultChannel)
 	readyPath := filepath.Join(fixture.root, "resume-ready")
 	releasePath := filepath.Join(fixture.root, "resume-release")
 	sideEffectPath := filepath.Join(fixture.root, "completed-side-effect")
-	fixture.writeWorkflow(t, fmt.Sprintf(`
+	workflowSource := fmt.Sprintf(`name: %s
+version: "1.0"
+inputs:
+  - name: payload
+    type: string
+    required: true
+states:
   initial: prepare
   prepare:
     type: command
@@ -49,13 +56,16 @@ func TestResumeCommandDispatchesNotifierThroughDiscoveredAdapter(t *testing.T) {
     type: operation
     operation: notifier.send
     inputs:
-      text: %s
+      text: '%s'
     on_success: done
   done:
     type: terminal
     status: success
-`, interpolation.ShellEscape(sideEffectPath), interpolation.ShellEscape(readyPath),
-		interpolation.ShellEscape(releasePath), payload))
+`, fixture.workflowName, interpolation.ShellEscape(sideEffectPath), interpolation.ShellEscape(readyPath),
+		interpolation.ShellEscape(releasePath), "{{inputs.payload}}")
+	require.NoError(t, os.WriteFile(
+		filepath.Join(fixture.workflowDir, fixture.workflowName+".yaml"), []byte(workflowSource), 0o600,
+	))
 
 	type commandOutcome struct {
 		stdout string
@@ -81,7 +91,7 @@ func TestResumeCommandDispatchesNotifierThroughDiscoveredAdapter(t *testing.T) {
 	defer cancelRun()
 	runDone := make(chan commandOutcome, 1)
 	go func() {
-		runDone <- execute(runCtx, "run", fixture.workflowName)
+		runDone <- execute(runCtx, "run", fixture.workflowName, "--input=payload="+payload)
 	}()
 	readyTimer := time.NewTimer(10 * time.Second)
 	defer readyTimer.Stop()
@@ -114,6 +124,7 @@ func TestResumeCommandDispatchesNotifierThroughDiscoveredAdapter(t *testing.T) {
 
 	checkpoint := fixture.loadExecution(t)
 	assertPersistedExecution(t, checkpoint, workflow.StatusCancelled)
+	require.Equal(t, payload, checkpoint.Inputs["payload"])
 	preparedBeforeResume, found := checkpoint.GetStepState("prepare")
 	require.True(t, found)
 	require.Equal(t, workflow.StatusCompleted, preparedBeforeResume.Status)
