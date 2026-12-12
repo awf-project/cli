@@ -558,6 +558,7 @@ func mapConversationConfig(y *yamlConversationConfig) *workflow.ConversationConf
 	}
 	return &workflow.ConversationConfig{
 		ContinueFrom: y.ContinueFrom,
+		Session:      y.Session,
 	}
 }
 

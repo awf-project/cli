@@ -445,6 +445,56 @@ func TestWorkflow_Validate_ContinueFrom(t *testing.T) {
 			},
 			wantErr: false,
 		},
+		{
+			name: "session alone is valid",
+			wf: &workflow.Workflow{
+				Name:    "test",
+				Initial: "step1",
+				Steps: map[string]*workflow.Step{
+					"step1": {
+						Name: "step1", Type: workflow.StepTypeAgent,
+						Agent: &workflow.AgentConfig{
+							Provider: "claude", Prompt: "test",
+							Conversation: &workflow.ConversationConfig{Session: "ses_seeded"},
+						},
+						OnSuccess: "done",
+					},
+					"done": {Name: "done", Type: workflow.StepTypeTerminal, Status: "success"},
+				},
+			},
+			wantErr: false,
+		},
+		{
+			name: "session and continue_from are mutually exclusive",
+			wf: &workflow.Workflow{
+				Name:    "test",
+				Initial: "step1",
+				Steps: map[string]*workflow.Step{
+					"step1": {
+						Name: "step1", Type: workflow.StepTypeAgent,
+						Agent: &workflow.AgentConfig{
+							Provider: "claude", Prompt: "test",
+							Conversation: &workflow.ConversationConfig{},
+						},
+						OnSuccess: "step2",
+					},
+					"step2": {
+						Name: "step2", Type: workflow.StepTypeAgent,
+						Agent: &workflow.AgentConfig{
+							Provider: "claude", Prompt: "test",
+							Conversation: &workflow.ConversationConfig{
+								ContinueFrom: "step1",
+								Session:      "ses_seeded",
+							},
+						},
+						OnSuccess: "done",
+					},
+					"done": {Name: "done", Type: workflow.StepTypeTerminal, Status: "success"},
+				},
+			},
+			wantErr: true,
+			errMsg:  "step 'step2': session and continue_from are mutually exclusive",
+		},
 	}
 
 	for _, tt := range tests {

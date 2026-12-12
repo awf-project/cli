@@ -843,3 +843,96 @@ func TestConversationManager_ExecuteConversation_InterpolatesOptions(t *testing.
 	assert.Equal(t, []any{"report.md"}, captured["files"])
 	assert.Equal(t, "{{.inputs.agent}}", step.Agent.Options["agent"], "the step definition must not be rewritten")
 }
+
+func TestConversationManager_ExecuteConversation_SeededSession(t *testing.T) {
+	tests := []struct {
+		name          string
+		session       string
+		inputs        map[string]any
+		provider      string
+		wantSessionID string
+		wantErr       string
+	}{
+		{
+			name:          "literal session id",
+			session:       "ses_seeded",
+			wantSessionID: "ses_seeded",
+		},
+		{
+			name:          "session id resolved from an input",
+			session:       "{{.inputs.review_session}}",
+			inputs:        map[string]any{"review_session": "ses_from_input"},
+			wantSessionID: "ses_from_input",
+		},
+		{
+			name:          "empty session starts a new conversation",
+			session:       "{{.inputs.review_session}}",
+			inputs:        map[string]any{"review_session": ""},
+			wantSessionID: "",
+		},
+		{
+			name:     "http provider cannot start on a session id",
+			session:  "ses_seeded",
+			provider: "openai_compatible",
+			wantErr:  "openai_compatible",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			providerName := tt.provider
+			if providerName == "" {
+				providerName = "claude"
+			}
+			var gotSessionID string
+			var gotTurns int
+			provider := newMockAgentProvider(providerName)
+			provider.conversationFunc = func(ctx context.Context, state *workflow.ConversationState, prompt string, options map[string]any, stdout, stderr io.Writer) (*workflow.ConversationResult, error) {
+				gotSessionID = state.SessionID
+				gotTurns = len(state.Turns)
+				result := workflow.NewConversationResult("claude")
+				result.State = state
+				state.AddTurn(workflow.NewTurn(workflow.TurnRoleAssistant, "done"))
+				return result, nil
+			}
+			registry := newMockAgentRegistry()
+			_ = registry.Register(provider)
+
+			manager := application.NewConversationManager(&mockLogger{}, interpolation.NewTemplateResolver(), registry)
+			manager.SetUserInputReader(newMockUserInputReader("")) // end the conversation at once
+
+			step := &workflow.Step{
+				Name: "review",
+				Type: workflow.StepTypeAgent,
+				Agent: &workflow.AgentConfig{
+					Provider: providerName,
+					Prompt:   "Hello",
+				},
+			}
+			execCtx := workflow.NewExecutionContext("test-id", "test-workflow")
+			execCtx.States = make(map[string]workflow.StepState)
+			execCtx.Inputs = tt.inputs
+			buildContext := func(ec *workflow.ExecutionContext) *interpolation.Context {
+				intCtx := interpolation.NewContext()
+				intCtx.Inputs = ec.Inputs
+				return intCtx
+			}
+
+			_, err := manager.ExecuteConversation(
+				context.Background(), step, &workflow.ConversationConfig{Session: tt.session}, execCtx,
+				buildContext, "", io.Discard, io.Discard,
+			)
+
+			if tt.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tt.wantErr)
+				assert.Contains(t, err.Error(), "review", "the error names the step")
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantSessionID, gotSessionID)
+			assert.Zero(t, gotTurns, "a seeded state carries no turns")
+		})
+	}
+}
