@@ -236,3 +236,51 @@ func TestOpenCodeProvider_ExecuteConversation_CLIExecutionFailure(t *testing.T) 
 	assert.Error(t, err)
 	assert.Nil(t, result)
 }
+
+func TestOpenCodeProvider_ExecuteConversation_ForkOption(t *testing.T) {
+	tests := []struct {
+		name      string
+		sessionID string
+		options   map[string]any
+		wantFork  bool
+	}{
+		{name: "session with fork true", sessionID: "ses_fork123", options: map[string]any{"fork": true}, wantFork: true},
+		{name: "session with fork false", sessionID: "ses_fork123", options: map[string]any{"fork": false}},
+		{name: "session with fork unset", sessionID: "ses_fork123"},
+		{name: "no session with fork true", options: map[string]any{"fork": true}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockExec := mocks.NewMockCLIExecutor()
+			mockExec.SetOutput([]byte(`{"type":"step_start","sessionID":"ses_fork123"}`), nil)
+
+			provider := NewOpenCodeProviderWithOptions(WithOpenCodeExecutor(mockExec))
+			state := workflow.NewConversationState("")
+			state.SessionID = tt.sessionID
+			if tt.sessionID != "" {
+				state.Turns = []workflow.Turn{
+					*workflow.NewTurn(workflow.TurnRoleUser, "first prompt"),
+					*workflow.NewTurn(workflow.TurnRoleAssistant, "first response"),
+				}
+			}
+
+			_, err := provider.ExecuteConversation(context.Background(), state, "next prompt", tt.options, nil, nil)
+			require.NoError(t, err)
+
+			calls := mockExec.GetCalls()
+			require.Len(t, calls, 1)
+			if tt.wantFork {
+				assert.Contains(t, calls[0].Args, "--fork")
+			} else {
+				assert.NotContains(t, calls[0].Args, "--fork", "--fork needs a session to fork")
+			}
+			if tt.sessionID != "" {
+				assert.Contains(t, calls[0].Args, "-s")
+				assert.Contains(t, calls[0].Args, tt.sessionID)
+			} else {
+				assert.NotContains(t, calls[0].Args, "-s", "-s needs a session id")
+			}
+		})
+	}
+}

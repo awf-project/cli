@@ -149,6 +149,11 @@ func (p *OpenCodeProvider) buildConversationArgs(state *workflow.ConversationSta
 
 	switch {
 	case state.SessionID != "":
+		// --fork copies the session instead of appending to it, so an
+		// interrupted attempt stays intact and can be retried on its own.
+		if forkSession, ok := getBoolOption(options, "fork"); ok && forkSession {
+			args = append(args, "--fork")
+		}
 		args = append(args, "-s", state.SessionID)
 	case len(state.Turns) > 0:
 		// Prior turns exist but session ID was lost (extraction failed); use -c to continue last session.
