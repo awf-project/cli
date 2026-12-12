@@ -3,11 +3,16 @@ package application_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/awf-project/cli/internal/application"
 	"github.com/awf-project/cli/internal/domain/ports"
+	"github.com/awf-project/cli/internal/domain/transcript"
 	"github.com/awf-project/cli/internal/domain/workflow"
+	infraexpr "github.com/awf-project/cli/internal/infrastructure/expression"
 	testmocks "github.com/awf-project/cli/internal/testutil/mocks"
 	"github.com/awf-project/cli/pkg/interpolation"
 	"github.com/stretchr/testify/assert"
@@ -15,6 +20,53 @@ import (
 )
 
 type fakePluginVersions map[string]string
+
+type countingResolver struct {
+	delegate  interpolation.Resolver
+	templates []string
+}
+
+func (r *countingResolver) Resolve(template string, ctx *interpolation.Context) (string, error) {
+	r.templates = append(r.templates, template)
+	return r.delegate.Resolve(template, ctx)
+}
+
+func (r *countingResolver) count(template string) int {
+	count := 0
+	for _, resolvedTemplate := range r.templates {
+		if resolvedTemplate == template {
+			count++
+		}
+	}
+	return count
+}
+
+type requirementRecorder struct {
+	mu     sync.Mutex
+	events []transcript.ExchangeEvent
+}
+
+func (r *requirementRecorder) Record(_ context.Context, event transcript.ExchangeEvent) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, event)
+	return nil
+}
+
+func (r *requirementRecorder) Subscribe() (<-chan transcript.ExchangeEvent, func()) {
+	ch := make(chan transcript.ExchangeEvent)
+	return ch, func() { close(ch) }
+}
+
+func (r *requirementRecorder) Close() error { return nil }
+
+func (r *requirementRecorder) Events() []transcript.ExchangeEvent {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	events := make([]transcript.ExchangeEvent, len(r.events))
+	copy(events, r.events)
+	return events
+}
 
 func (f fakePluginVersions) EnabledPluginVersion(name string) (string, bool) {
 	version, ok := f[name]
@@ -126,8 +178,56 @@ func TestValidateRequirements_NotCheckedWithoutLookups(t *testing.T) {
 	require.NoError(t, svc.ValidateLoadedWorkflow(context.Background(), wf, "needs", ports.ValidateOptions{}))
 }
 
+const (
+	childStartCommand   = "echo child-start-hook"
+	childFailureCommand = "echo child-failure-hook"
+	childFirstCommand   = "echo child-first-command"
+	parentFallback      = "echo parent-fallback"
+	childInputTemplate  = "{{.inputs.sentinel_input}}"
+)
+
+type callWorkflowServicesFixture struct {
+	execution              *application.ExecutionService
+	parent                 *workflow.Workflow
+	executor               *testmocks.MockCommandExecutor
+	logger                 *testmocks.MockLogger
+	parentRecorder         *requirementRecorder
+	childRecorderCreations int
+	resolver               *countingResolver
+}
+
+func (f *callWorkflowServicesFixture) commandCount(command string) int {
+	count := 0
+	for _, program := range commandPrograms(f.executor.GetCalls()) {
+		if program == command {
+			count++
+		}
+	}
+	return count
+}
+
+func (f *callWorkflowServicesFixture) assertNoChildActivity(t *testing.T) {
+	t.Helper()
+	assert.Zero(t, f.childRecorderCreations)
+	assert.Zero(t, f.resolver.count(childInputTemplate))
+	assert.Zero(t, f.commandCount(childStartCommand))
+	assert.Zero(t, f.commandCount(childFailureCommand))
+	assert.Zero(t, f.commandCount(childFirstCommand))
+	events := f.parentRecorder.Events()
+	for eventIndex := range events {
+		event := &events[eventIndex]
+		assert.NotEqual(t, transcript.EventTypeStepCallWorkflowStarted, event.Type)
+		assert.NotEqual(t, transcript.EventTypeStepCallWorkflowCompleted, event.Type)
+	}
+	for _, message := range f.logger.GetMessages() {
+		assert.NotEqual(t, "executing sub-workflow", message.Msg)
+		assert.NotEqual(t, "child recorder creation failed", message.Msg)
+		assert.NotEqual(t, "child recorder close failed", message.Msg)
+	}
+}
+
 // A parent that calls a child through call_workflow; only the pack loader knows the child, which requires plugins.
-func callWorkflowServices(t *testing.T, childRequires workflow.Requirements, versions ports.PluginVersionLookup) (*application.ExecutionService, *workflow.Workflow, *testmocks.MockCommandExecutor) {
+func callWorkflowServices(t *testing.T, childRequires workflow.Requirements, versions ports.PluginVersionLookup) *callWorkflowServicesFixture {
 	t.Helper()
 	logger := testmocks.NewMockLogger()
 	executor := testmocks.NewMockCommandExecutor()
@@ -135,16 +235,22 @@ func callWorkflowServices(t *testing.T, childRequires workflow.Requirements, ver
 	store := testmocks.NewMockStateStore()
 	wfSvc := application.NewWorkflowService(testmocks.NewMockWorkflowRepository(), store, executor, logger, nil)
 	wfSvc.SetPluginVersionLookup(versions)
+	resolver := &countingResolver{delegate: interpolation.NewTemplateResolver()}
 	execSvc := application.NewExecutionService(wfSvc, executor, application.NewParallelExecutor(logger), store, logger,
-		interpolation.NewTemplateResolver(), application.NewHistoryService(testmocks.NewMockHistoryStore(), logger))
+		resolver, application.NewHistoryService(testmocks.NewMockHistoryStore(), logger))
 	execSvc.SetAgentRegistry(testmocks.NewMockAgentRegistry())
+	execSvc.SetEvaluator(infraexpr.NewExprEvaluator())
 
 	child := &workflow.Workflow{
 		Name:     "helper",
 		Initial:  "work",
 		Requires: childRequires,
+		Hooks: workflow.WorkflowHooks{
+			WorkflowStart: workflow.Hook{{Command: childStartCommand}},
+			WorkflowError: workflow.Hook{{Command: childFailureCommand}},
+		},
 		Steps: map[string]*workflow.Step{
-			"work": {Name: "work", Type: workflow.StepTypeCommand, Command: "echo child", OnSuccess: "done"},
+			"work": {Name: "work", Type: workflow.StepTypeCommand, Command: childFirstCommand, OnSuccess: "done"},
 			"done": {Name: "done", Type: workflow.StepTypeTerminal},
 		},
 	}
@@ -158,34 +264,137 @@ func callWorkflowServices(t *testing.T, childRequires workflow.Requirements, ver
 		Name:    "parent",
 		Initial: "call",
 		Steps: map[string]*workflow.Step{
-			"call": {Name: "call", Type: workflow.StepTypeCallWorkflow, CallWorkflow: &workflow.CallWorkflowConfig{Workflow: "utils/helper"}, OnSuccess: "done"},
+			"call": {
+				Name: "call", Type: workflow.StepTypeCallWorkflow,
+				CallWorkflow: &workflow.CallWorkflowConfig{
+					Workflow: "utils/helper",
+					Inputs:   map[string]string{"probe": childInputTemplate},
+				},
+				OnSuccess: "done",
+			},
 			"done": {Name: "done", Type: workflow.StepTypeTerminal},
 		},
 	}
-	return execSvc, parent, executor
+	parentRecorder := &requirementRecorder{}
+	execSvc.SetRecorder(parentRecorder)
+	fixture := &callWorkflowServicesFixture{
+		execution:      execSvc,
+		parent:         parent,
+		executor:       executor,
+		logger:         logger,
+		parentRecorder: parentRecorder,
+		resolver:       resolver,
+	}
+	execSvc.SetRecorderFactory(func(string) (ports.Recorder, error) {
+		fixture.childRecorderCreations++
+		return &requirementRecorder{}, nil
+	})
+	return fixture
 }
 
 func TestExecuteCallWorkflowStep_ChecksTheRequirementsOfTheChild(t *testing.T) {
 	requires := workflow.Requirements{Plugins: map[string]string{"nexus": ">=0.1.0"}}
 
-	t.Run("a missing plugin stops the call before the child runs", func(t *testing.T) {
-		execSvc, parent, executor := callWorkflowServices(t, requires, fakePluginVersions{})
+	t.Run("a missing plugin preserves the validation error without child activity", func(t *testing.T) {
+		fixture := callWorkflowServices(t, requires, fakePluginVersions{})
+		//nolint:gosec // Deliberate non-secret test canaries verify redaction from diagnostics.
+		inputs := map[string]any{
+			"sentinel_configuration": "CONFIGURATION_CANARY",
+			"sentinel_input":         "INPUT_CANARY",
+			"sentinel_token":         "TOKEN_CANARY",
+			"sentinel_secret":        "SECRET_CANARY",
+			"sentinel_credential":    "CREDENTIAL_CANARY",
+		}
 
-		_, err := execSvc.RunWithWorkflowAndRunID(context.Background(), parent, nil, "parent-run")
+		execCtx, err := fixture.execution.RunWithWorkflowAndRunID(context.Background(), fixture.parent, inputs, "parent-run")
 
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), `sub-workflow "utils/helper"`)
-		assert.Contains(t, err.Error(), `awf plugin "nexus", which is not installed or not enabled`)
-		assert.Empty(t, executor.GetCalls(), "no step of the child runs")
+		var validationErr workflow.ValidationError
+		require.ErrorAs(t, err, &validationErr)
+		assert.Equal(t, workflow.ValidationLevelError, validationErr.Level)
+		assert.Equal(t, workflow.ErrRequirementNotMet, validationErr.Code)
+		assert.Equal(t, "requires.plugins.nexus", validationErr.Path)
+		assert.Contains(t, validationErr.Message, "nexus")
+		assert.Contains(t, validationErr.Message, "awf plugin enable nexus")
+
+		callState, ok := execCtx.GetStepState("call")
+		require.True(t, ok)
+		assert.Equal(t, workflow.StatusFailed, callState.Status)
+		assert.Equal(t, 1, callState.Attempt)
+		for _, canary := range []string{"CONFIGURATION_CANARY", "INPUT_CANARY", "TOKEN_CANARY", "SECRET_CANARY", "CREDENTIAL_CANARY"} {
+			assert.NotContains(t, err.Error(), canary)
+			assert.NotContains(t, callState.Error, canary)
+			for _, message := range fixture.logger.GetMessages() {
+				assert.NotContains(t, fmt.Sprint(message.Msg, message.Fields), canary)
+			}
+		}
+		fixture.assertNoChildActivity(t)
 	})
 
-	t.Run("an installed plugin lets the child run", func(t *testing.T) {
-		execSvc, parent, executor := callWorkflowServices(t, requires, fakePluginVersions{"nexus": "0.2.0"})
+	t.Run("a missing plugin follows the parent failure transition", func(t *testing.T) {
+		fixture := callWorkflowServices(t, requires, fakePluginVersions{})
+		fixture.parent.Steps["call"].OnFailure = "fallback"
+		fixture.parent.Steps["fallback"] = &workflow.Step{Name: "fallback", Type: workflow.StepTypeCommand, Command: parentFallback, OnSuccess: "done"}
 
-		execCtx, err := execSvc.RunWithWorkflowAndRunID(context.Background(), parent, nil, "parent-run")
+		execCtx, err := fixture.execution.RunWithWorkflowAndRunID(context.Background(), fixture.parent, nil, "parent-run")
 
 		require.NoError(t, err)
 		assert.Equal(t, workflow.StatusCompleted, execCtx.Status)
-		assert.NotEmpty(t, executor.GetCalls())
+		assert.Equal(t, "done", execCtx.CurrentStep)
+		callState, ok := execCtx.GetStepState("call")
+		require.True(t, ok)
+		assert.Equal(t, workflow.StatusFailed, callState.Status)
+		assert.Equal(t, 1, callState.Attempt)
+		assert.Equal(t, 1, fixture.commandCount(parentFallback))
+		fixture.assertNoChildActivity(t)
+	})
+
+	t.Run("an installed plugin lets the child run", func(t *testing.T) {
+		fixture := callWorkflowServices(t, requires, fakePluginVersions{"nexus": "0.2.0"})
+		inputs := map[string]any{"sentinel_input": "resolved"}
+
+		execCtx, err := fixture.execution.RunWithWorkflowAndRunID(context.Background(), fixture.parent, inputs, "parent-run")
+
+		require.NoError(t, err)
+		assert.Equal(t, workflow.StatusCompleted, execCtx.Status)
+		assert.Equal(t, 1, fixture.commandCount(childStartCommand))
+		assert.Equal(t, 1, fixture.commandCount(childFirstCommand))
+		assert.Zero(t, fixture.commandCount(childFailureCommand))
+		assert.Equal(t, 1, fixture.resolver.count(childInputTemplate))
+	})
+
+	t.Run("independent calls take their own failure transitions", func(t *testing.T) {
+		fixture := callWorkflowServices(t, requires, fakePluginVersions{})
+		fixture.parent.Steps["call"].OnFailure = "first-fallback"
+		fixture.parent.Steps["first-fallback"] = &workflow.Step{Name: "first-fallback", Type: workflow.StepTypeCommand, Command: "echo first-fallback", OnSuccess: "second-call"}
+		fixture.parent.Steps["second-call"] = &workflow.Step{
+			Name: "second-call", Type: workflow.StepTypeCallWorkflow,
+			CallWorkflow: &workflow.CallWorkflowConfig{
+				Workflow: "utils/helper",
+				Inputs:   map[string]string{"probe": childInputTemplate},
+			},
+			OnSuccess: "done", OnFailure: "second-fallback",
+		}
+		fixture.parent.Steps["second-fallback"] = &workflow.Step{Name: "second-fallback", Type: workflow.StepTypeCommand, Command: "echo second-fallback", OnSuccess: "done"}
+
+		execCtx, err := fixture.execution.RunWithWorkflowAndRunID(context.Background(), fixture.parent, nil, "parent-run")
+
+		require.NoError(t, err)
+		assert.Equal(t, workflow.StatusCompleted, execCtx.Status)
+		for _, stepName := range []string{"call", "second-call"} {
+			state, ok := execCtx.GetStepState(stepName)
+			require.True(t, ok)
+			assert.Equal(t, workflow.StatusFailed, state.Status)
+			assert.Equal(t, 1, state.Attempt)
+		}
+		assert.Equal(t, 1, fixture.commandCount("echo first-fallback"))
+		assert.Equal(t, 1, fixture.commandCount("echo second-fallback"))
+		assert.Equal(t, []string{"echo first-fallback", "echo second-fallback"}, commandPrograms(fixture.executor.GetCalls()))
+		fixture.assertNoChildActivity(t)
+		for _, message := range fixture.logger.GetMessages() {
+			rendered := fmt.Sprint(message.Fields)
+			assert.False(t, strings.Contains(rendered, childFirstCommand))
+		}
 	})
 }
