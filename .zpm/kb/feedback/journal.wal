@@ -74,3 +74,9 @@
 {"ts":1796933234,"op":"assert","clause":"rule(enforce_cli_ui_dependency_boundary, architecture, 'Always keep internal/interfaces/cli/ui dependent only on domain or application contracts; never import internal/infrastructure packages into UI rendering code.', high, implement)"}
 {"ts":1796933234,"op":"assert","clause":"trigger(single_sourced_plugin_install_destination, '', project)"}
 {"ts":1796933234,"op":"assert","clause":"rule(test_global_plugin_cross_project_runtime, test, 'Always test global plugin installation through cli.NewRootCommand from two isolated projects against one isolated XDG root, executing the same real plugin from both projects.', high, implement)"}
+{"ts":1797112106,"op":"assert","clause":"rule('reject_unbound_http_session_input_reads',pitfall,'Always reject runtime reads from an unbound HTTP session-input capability explicitly instead of silently blocking or returning empty input.',high,'implement')"}
+{"ts":1797112106,"op":"assert","clause":"trigger('reject_unbound_http_session_input_reads','',project)"}
+{"ts":1797112106,"op":"assert","clause":"rule('test_session_scoped_interactive_http_routes',test,'Always test interactive HTTP conversations through the public root command using real run, SSE, respond, and status routes with session-scoped input.',high,'implement')"}
+{"ts":1797112106,"op":"assert","clause":"trigger('test_session_scoped_interactive_http_routes','tests/integration/cli/*_test.go',file)"}
+{"ts":1797112107,"op":"assert","clause":"rule('preserve_declared_task_file_ownership',pitfall,'Never modify files outside the task\\'s declared ownership; remove unplanned documentation or configuration changes before completion.',high,'implement')"}
+{"ts":1797112107,"op":"assert","clause":"trigger('preserve_declared_task_file_ownership','',project)"}

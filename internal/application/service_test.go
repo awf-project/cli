@@ -221,6 +221,29 @@ func TestNewWorkflowService(t *testing.T) {
 	}
 }
 
+func TestWorkflowServiceLastValidationWarnings(t *testing.T) {
+	svc := application.NewWorkflowService(nil, nil, nil, &mockLogger{}, nil)
+	wf := &workflow.Workflow{
+		Name: "chat",
+		Steps: map[string]*workflow.Step{
+			"ask": {
+				Name:     "ask",
+				Agent:    &workflow.AgentConfig{Provider: "codex"},
+				MCPProxy: &workflow.MCPProxyConfig{Enable: true},
+			},
+		},
+	}
+	require.NoError(t, svc.ValidateLoadedWorkflow(t.Context(), wf, wf.Name, ports.ValidateOptions{}))
+	warnings := svc.LastValidationWarnings()
+	require.Len(t, warnings, 1)
+	warnings[0].Path = "changed by caller"
+	require.Equal(t, "states.ask.mcp_proxy", svc.LastValidationWarnings()[0].Path)
+
+	wf.Steps["ask"].MCPProxy = nil
+	require.NoError(t, svc.ValidateLoadedWorkflow(t.Context(), wf, wf.Name, ports.ValidateOptions{}))
+	require.Nil(t, svc.LastValidationWarnings())
+}
+
 func TestWorkflowServiceListWorkflows(t *testing.T) {
 	repo := newMockRepository()
 	repo.workflows["wf1"] = &workflow.Workflow{Name: "wf1"}
