@@ -37,6 +37,7 @@ type WorkflowService struct {
 	skillRepo              ports.SkillRepository
 	pluginVersions         ports.PluginVersionLookup
 	agentPlugins           ports.AgentPluginRegistry
+	validationWarningsMu   sync.RWMutex
 	lastValidationWarnings []workflow.ValidationError
 }
 
@@ -100,12 +101,18 @@ func (s *WorkflowService) SetSkillRepository(repo ports.SkillRepository) {
 	s.skillRepo = repo
 }
 
-// LastValidationWarnings returns the structured ValidationError warnings from the most
-// recent ValidateWorkflow call. Warnings do not fail validation but are surfaced here
-// for callers that want to display or log them (e.g. UNSUPPORTED_PROVIDER).
-// The slice is replaced on each ValidateWorkflow invocation; nil means no warnings.
+// LastValidationWarnings returns a copy of the latest completed MCP proxy check's
+// warnings. This snapshot is service-wide and may come from another concurrent run.
 func (s *WorkflowService) LastValidationWarnings() []workflow.ValidationError {
-	return s.lastValidationWarnings
+	s.validationWarningsMu.RLock()
+	defer s.validationWarningsMu.RUnlock()
+	return slices.Clone(s.lastValidationWarnings)
+}
+
+func (s *WorkflowService) setValidationWarnings(warnings []workflow.ValidationError) {
+	s.validationWarningsMu.Lock()
+	defer s.validationWarningsMu.Unlock()
+	s.lastValidationWarnings = warnings
 }
 
 func (s *WorkflowService) ListAllWorkflows(ctx context.Context) ([]workflow.WorkflowEntry, error) {
@@ -1050,9 +1057,7 @@ func (s *WorkflowService) validateWithPluginProvider(ctx context.Context, wf *wo
 func (s *WorkflowService) validateMCPProxy(wf *workflow.Workflow) error {
 	knownPlugins := s.buildKnownPluginSet()
 
-	// Reset warnings from previous calls.
-	s.lastValidationWarnings = nil
-
+	var warnings []workflow.ValidationError
 	var allErrs []error
 	for _, step := range wf.Steps {
 		if step.MCPProxy == nil || !step.MCPProxy.Enable {
@@ -1061,7 +1066,7 @@ func (s *WorkflowService) validateMCPProxy(wf *workflow.Workflow) error {
 
 		// Accumulate warning (non-fatal) for unsupported providers.
 		if warn := s.warnIfUnsupportedProvider(step); warn != nil {
-			s.lastValidationWarnings = append(s.lastValidationWarnings, *warn)
+			warnings = append(warnings, *warn)
 		}
 
 		if s.opProvider == nil {
@@ -1071,6 +1076,7 @@ func (s *WorkflowService) validateMCPProxy(wf *workflow.Workflow) error {
 		allErrs = slices.Concat(allErrs, s.validateMCPProxyPluginTools(step, knownPlugins))
 	}
 
+	s.setValidationWarnings(warnings)
 	return joinErrors(allErrs)
 }
 

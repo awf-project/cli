@@ -285,6 +285,7 @@ func buildHTTPFacade(result *application.SetupResult, repo ports.WorkflowReposit
 		infraTranscript.NewNopRecorder(),
 		registry,
 	)
+	adapter.SetUserInputReader(&httpSessionInputCapability{})
 	adapter.SetRunRecorderFactory(func(runID string) (ports.Recorder, error) {
 		rec, _, err := WireTranscript(runID, storagePath)
 		return rec, err
