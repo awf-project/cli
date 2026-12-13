@@ -62,7 +62,7 @@ func (p *MistralVibeProvider) newBase() *baseCLIProvider {
 
 func (p *MistralVibeProvider) Execute(ctx context.Context, prompt string, options map[string]any, stdout, stderr io.Writer) (*workflow.AgentResult, error) {
 	result, rawOutput, err := p.base.execute(ctx, prompt, options, stdout, stderr)
-	if err != nil {
+	if result == nil {
 		return nil, err
 	}
 
@@ -79,24 +79,24 @@ func (p *MistralVibeProvider) Execute(ctx context.Context, prompt string, option
 	}
 
 	result.Output = strings.TrimSpace(output)
-	return result, nil
+	return result, err
 }
 
 func (p *MistralVibeProvider) ExecuteConversation(ctx context.Context, state *workflow.ConversationState, prompt string, options map[string]any, stdout, stderr io.Writer) (*workflow.ConversationResult, error) {
 	result, rawOutput, err := p.base.executeConversation(ctx, state, prompt, options, stdout, stderr)
-	if err != nil {
+	if result == nil {
 		return nil, err
 	}
 
 	output := strings.TrimSpace(extractMistralVibeTextContent(rawOutput))
 	result.Output = output
 	if result.State == nil || len(result.State.Turns) == 0 {
-		return result, nil
+		return result, err
 	}
 
 	lastTurn := &result.State.Turns[len(result.State.Turns)-1]
 	if lastTurn.Role != workflow.TurnRoleAssistant {
-		return result, nil
+		return result, err
 	}
 
 	lastTurn.Content = output
@@ -106,7 +106,7 @@ func (p *MistralVibeProvider) ExecuteConversation(ctx context.Context, state *wo
 		result.TokensOutput = tokens
 		result.TokensTotal = result.TokensInput + tokens
 	}
-	return result, nil
+	return result, err
 }
 
 func (p *MistralVibeProvider) Name() string {

@@ -61,7 +61,7 @@ func (p *CodexProvider) newBase() *baseCLIProvider {
 
 func (p *CodexProvider) Execute(ctx context.Context, prompt string, options map[string]any, stdout, stderr io.Writer) (*workflow.AgentResult, error) {
 	result, rawOutput, err := p.base.execute(ctx, prompt, options, stdout, stderr)
-	if err != nil {
+	if result == nil {
 		return nil, err
 	}
 
@@ -84,12 +84,12 @@ func (p *CodexProvider) Execute(ctx context.Context, prompt string, options map[
 		}
 	}
 
-	return result, nil
+	return result, err
 }
 
 func (p *CodexProvider) ExecuteConversation(ctx context.Context, state *workflow.ConversationState, prompt string, options map[string]any, stdout, stderr io.Writer) (*workflow.ConversationResult, error) {
 	result, rawOutput, err := p.base.executeConversation(ctx, state, prompt, options, stdout, stderr)
-	if err != nil {
+	if result == nil {
 		return nil, err
 	}
 	if text, hadText := p.extractCodexAssistantText(rawOutput); hadText {
@@ -122,7 +122,7 @@ func (p *CodexProvider) ExecuteConversation(ctx context.Context, state *workflow
 			result.Response = jsonResp
 		}
 	}
-	return result, nil
+	return result, err
 }
 
 func (p *CodexProvider) Name() string {

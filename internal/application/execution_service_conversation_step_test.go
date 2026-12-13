@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/awf-project/cli/internal/domain/workflow"
+	testmocks "github.com/awf-project/cli/internal/testutil/mocks"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -28,66 +29,118 @@ import (
 // - Edge Cases: Minimal config, empty responses, single turn
 // - Error Handling: Nil manager, invalid config, provider errors
 
-// TestExecuteConversationStep_T009_HappyPath_SingleTurnSuccess tests that
-// executeConversationStep successfully delegates a single-turn conversation
-// to ConversationManager and maps the result to StepState.
-func TestExecuteConversationStep_T009_HappyPath_SingleTurnSuccess(t *testing.T) {
-	step := &workflow.Step{
-		Name: "chat",
-		Type: workflow.StepTypeAgent,
-		Agent: &workflow.AgentConfig{
-			Provider:     "claude",
-			Mode:         "conversation",
-			SystemPrompt: "You are helpful",
-			Prompt:       "Hello",
-			Conversation: &workflow.ConversationConfig{},
-		},
+func TestExecutionServicePersistsConversationCost(t *testing.T) {
+	providerErr := errors.New("provider authentication failed after reporting usage")
+	tests := []struct {
+		name        string
+		mode        string
+		interactive bool
+		nilResult   bool
+		unreported  bool
+		resultErr   error
+		wantStatus  workflow.ExecutionStatus
+	}{
+		{name: "single turn conversation", wantStatus: workflow.StatusCompleted},
+		{name: "single turn without reported cost", unreported: true, wantStatus: workflow.StatusCompleted},
+		{name: "interactive conversation", mode: "conversation", interactive: true, wantStatus: workflow.StatusCompleted},
+		{name: "result plus error", mode: "conversation", interactive: true, resultErr: providerErr, wantStatus: workflow.StatusFailed},
+		{name: "nil result failure", mode: "conversation", interactive: true, nilResult: true, resultErr: providerErr, wantStatus: workflow.StatusFailed},
 	}
-	execCtx := workflow.NewExecutionContext("test-wf", "test-workflow")
-	execCtx.Status = workflow.StatusRunning
-	// Mock ConversationManager that returns successful result
-	convState := &workflow.ConversationState{
-		Turns: []workflow.Turn{
-			{Role: workflow.TurnRoleUser, Content: "Hello"},
-			{Role: workflow.TurnRoleAssistant, Content: "Hi there!"},
-		},
-		TotalTurns:  1,
-		TotalTokens: 50,
-		StoppedBy:   workflow.StopReasonUserExit,
-	}
-	mockConvMgr := &mockConversationManagerT009{
-		result: &workflow.ConversationResult{
-			Provider:     "claude",
-			State:        convState,
-			Output:       "Hi there!",
-			TokensInput:  25,
-			TokensOutput: 25,
-			TokensTotal:  50,
-			StartedAt:    time.Now(),
-			CompletedAt:  time.Now(),
-		},
-	}
-	svc := &ExecutionService{
-		conversationMgr: mockConvMgr,
-		logger:          newMockLogger(),
-		resolver:        newMockResolver(),
-	}
-	nextStep, err := svc.executeConversationStep(context.Background(), &workflow.Workflow{}, step, execCtx)
 
-	require.NoError(t, err)
-	assert.Equal(t, "", nextStep) // Empty string means use OnSuccess transition
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reportedCost := 0.0042
+			convState := &workflow.ConversationState{
+				Turns: []workflow.Turn{
+					{Role: workflow.TurnRoleUser, Content: "Hello"},
+					{Role: workflow.TurnRoleAssistant, Content: "Hi there!"},
+				},
+				TotalTurns:  1,
+				TotalTokens: 50,
+				StoppedBy:   workflow.StopReasonUserExit,
+			}
+			result := &workflow.ConversationResult{
+				Provider:     "claude",
+				State:        convState,
+				Output:       "Hi there!",
+				TokensInput:  25,
+				TokensOutput: 25,
+				TokensTotal:  50,
+				CostUSD:      &reportedCost,
+				StartedAt:    time.Now(),
+				CompletedAt:  time.Now(),
+			}
+			if tt.unreported {
+				result.CostUSD = nil
+			}
+			if tt.nilResult {
+				result = nil
+			}
+			wf := &workflow.Workflow{
+				Name:    "conversation-cost",
+				Initial: "chat",
+				Steps: map[string]*workflow.Step{
+					"chat": {
+						Name: "chat",
+						Type: workflow.StepTypeAgent,
+						Agent: &workflow.AgentConfig{
+							Provider:     "claude",
+							Mode:         tt.mode,
+							Prompt:       "Hello",
+							Conversation: &workflow.ConversationConfig{},
+						},
+						OnSuccess: "done",
+					},
+					"done": {Name: "done", Type: workflow.StepTypeTerminal},
+				},
+			}
+			registry := testmocks.NewMockAgentRegistry()
+			provider := testmocks.NewMockAgentProvider("claude")
+			provider.SetConversationFunc(func(context.Context, *workflow.ConversationState, string, map[string]any, io.Writer, io.Writer) (*workflow.ConversationResult, error) {
+				return result, tt.resultErr
+			})
+			require.NoError(t, registry.Register(provider))
+			store := testmocks.NewMockStateStore()
+			executor := testmocks.NewMockCommandExecutor()
+			wfSvc := NewWorkflowService(testmocks.NewMockWorkflowRepository(), store, executor, newMockLogger(), nil)
+			svc := NewExecutionService(
+				wfSvc, executor, nil, store,
+				newMockLogger(), newMockResolver(), nil,
+			)
+			svc.SetAgentRegistry(registry)
+			if tt.interactive {
+				svc.SetConversationManager(&mockConversationManagerT009{result: result, err: tt.resultErr})
+			}
 
-	// Verify step state was updated in execution context
-	state, exists := execCtx.GetStepState("chat")
-	require.True(t, exists)
-	assert.Equal(t, workflow.StatusCompleted, state.Status)
-	assert.Equal(t, "Hi there!", state.Output)
-	assert.Equal(t, 50, state.TokensUsed)
-
-	// Verify conversation state was persisted
-	assert.NotNil(t, state.Conversation)
-	assert.Len(t, state.Conversation.Turns, 2)
-	assert.Equal(t, workflow.StopReasonUserExit, state.Conversation.StoppedBy)
+			execCtx, err := svc.RunWithWorkflowAndRunID(context.Background(), wf, nil, "conversation-cost-run")
+			if tt.resultErr != nil {
+				require.ErrorIs(t, err, tt.resultErr)
+			} else {
+				require.NoError(t, err)
+			}
+			state, exists := execCtx.GetStepState("chat")
+			require.True(t, exists)
+			assert.Equal(t, tt.wantStatus, state.Status)
+			if tt.nilResult {
+				assert.Empty(t, state.Output)
+				assert.Zero(t, state.TokensUsed)
+				assert.Nil(t, state.CostUSD)
+			} else {
+				assert.Equal(t, "Hi there!", state.Output)
+				assert.Equal(t, 50, state.TokensUsed)
+				if tt.unreported {
+					assert.Nil(t, state.CostUSD)
+				} else {
+					require.NotNil(t, state.CostUSD)
+					assert.Same(t, result.CostUSD, state.CostUSD)
+					assert.InDelta(t, reportedCost, *state.CostUSD, 1e-9)
+				}
+			}
+			if tt.resultErr != nil {
+				assert.Contains(t, state.Error, tt.resultErr.Error())
+			}
+		})
+	}
 }
 
 // TestExecuteConversationStep_T009_HappyPath_MultiTurnSuccess tests that
@@ -381,36 +434,6 @@ func TestExecuteConversationStep_T009_Error_NilAgentConfig(t *testing.T) {
 	assert.Contains(t, err.Error(), "agent config is nil")
 }
 
-// TestExecuteConversationStep_T009_Error_ConversationManagerFailure tests that
-// executeConversationStep propagates errors from ConversationManager.
-func TestExecuteConversationStep_T009_Error_ConversationManagerFailure(t *testing.T) {
-	step := &workflow.Step{
-		Name: "chat",
-		Type: workflow.StepTypeAgent,
-		Agent: &workflow.AgentConfig{
-			Provider:     "claude",
-			Mode:         "conversation",
-			Prompt:       "Hello",
-			Conversation: &workflow.ConversationConfig{},
-		},
-	}
-	execCtx := workflow.NewExecutionContext("test-wf", "test-workflow")
-	execCtx.Status = workflow.StatusRunning
-	// Mock manager that returns error
-	mockConvMgr := &mockConversationManagerT009{
-		err: errors.New("provider authentication failed"),
-	}
-	svc := &ExecutionService{
-		conversationMgr: mockConvMgr,
-		logger:          newMockLogger(),
-		resolver:        newMockResolver(),
-	}
-	_, err := svc.executeConversationStep(context.Background(), &workflow.Workflow{}, step, execCtx)
-
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "provider authentication failed")
-}
-
 // TestExecuteConversationStep_T009_Error_ProviderNotFound tests error handling
 // when agent provider is not registered in the registry.
 func TestExecuteConversationStep_T009_Error_ProviderNotFound(t *testing.T) {
@@ -486,10 +509,7 @@ func (m *mockConversationManagerT009) ExecuteConversation(
 	workflowDir string,
 	stdoutW, stderrW io.Writer,
 ) (*workflow.ConversationResult, error) {
-	if m.err != nil {
-		return nil, m.err
-	}
-	return m.result, nil
+	return m.result, m.err
 }
 
 // mockConversationManagerWithContextT009 allows testing context cancellation.

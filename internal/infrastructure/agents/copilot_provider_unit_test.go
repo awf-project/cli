@@ -219,7 +219,8 @@ func TestCopilotProvider_Execute_CLIError(t *testing.T) {
 			result, err := provider.Execute(context.Background(), "test", nil, nil, nil)
 
 			assert.Error(t, err)
-			assert.Nil(t, result)
+			require.NotNil(t, result)
+			assert.Equal(t, " ", result.Output)
 			assert.Contains(t, err.Error(), tt.wantErr)
 		})
 	}
@@ -377,7 +378,8 @@ func TestCopilotProvider_ExecuteConversation_CLIError(t *testing.T) {
 	result, err := provider.ExecuteConversation(context.Background(), state, "test", nil, nil, nil)
 
 	assert.Error(t, err)
-	assert.Nil(t, result)
+	require.NotNil(t, result)
+	assert.Equal(t, " ", result.Output)
 	assert.Contains(t, err.Error(), "copilot execution failed")
 }
 

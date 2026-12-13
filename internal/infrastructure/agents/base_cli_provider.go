@@ -18,8 +18,9 @@ import (
 )
 
 var (
-	execPathOnce sync.Once
-	execPath     string
+	execPathOnce                         sync.Once
+	execPath                             string
+	errCLIProviderEnvironmentUnsupported = errors.New("CLI executor does not support provider environment overrides or working directories")
 )
 
 const cliProviderEnvOptionKey = "__awf_cli_provider_env"
@@ -120,7 +121,7 @@ func runCLIWithProviderEnv(ctx context.Context, executor ports.CLIExecutor, bina
 	}
 	envExec, ok := executor.(cliEnvExecutor)
 	if !ok {
-		err = fmt.Errorf("CLI executor does not support provider environment overrides or working directories")
+		err = errCLIProviderEnvironmentUnsupported
 		return
 	}
 	return envExec.RunWithEnv(ctx, binary, workingDir, env, stdout, stderr, args...)
@@ -143,7 +144,7 @@ type tokenUsage struct {
 	InputTokens  int
 	OutputTokens int
 	TotalTokens  int
-	CostUSD      float64
+	CostUSD      *float64
 }
 
 // noopMCPCleanup is a no-op cleanup for providers that have no MCP side-effects.
@@ -242,6 +243,26 @@ func (b *baseCLIProvider) applyStreamFilter(ctx context.Context, stdout io.Write
 	return f, f
 }
 
+func (b *baseCLIProvider) applyConversationAssistantOutput(result *workflow.ConversationResult, output string) {
+	result.Output = output
+	if result.TokensEstimated {
+		tokens, _ := b.tokenizer.CountTokens(output) //nolint:errcheck // ApproximationTokenizer never errors with a valid ratio
+		result.TokensOutput = tokens
+		result.TokensTotal = result.TokensInput + tokens
+	}
+	if result.State == nil || len(result.State.Turns) == 0 {
+		return
+	}
+	lastTurn := &result.State.Turns[len(result.State.Turns)-1]
+	if lastTurn.Role != workflow.TurnRoleAssistant {
+		return
+	}
+	lastTurn.Content = output
+	if result.TokensEstimated {
+		lastTurn.Tokens = result.TokensOutput
+	}
+}
+
 // execute runs the provider-specific CLI command and returns the AgentResult,
 // the raw output string (for Response field population by callers), and any error.
 func (b *baseCLIProvider) execute(ctx context.Context, prompt string, options map[string]any, stdout, stderr io.Writer) (*workflow.AgentResult, string, error) {
@@ -292,14 +313,13 @@ func (b *baseCLIProvider) execute(ctx context.Context, prompt string, options ma
 		return nil, "", envErr
 	}
 	workingDir, _ := getStringOption(options, workflow.WorkingDirKey)
-	stdoutBytes, stderrBytes, err := runCLIWithProviderEnv(ctx, b.executor, b.binary, workingDir, env, wrappedStdout, stderr, args...)
+	stdoutBytes, stderrBytes, commandErr := runCLIWithProviderEnv(ctx, b.executor, b.binary, workingDir, env, wrappedStdout, stderr, args...)
+	if errors.Is(commandErr, errCLIProviderEnvironmentUnsupported) {
+		return nil, "", commandErr
+	}
 	completedAt := time.Now()
 	if filter != nil {
 		_ = filter.Flush()
-	}
-
-	if err != nil {
-		return nil, "", fmt.Errorf("%s execution failed: %w", b.name, err)
 	}
 
 	rawOutput := combineOutput(stdoutBytes, stderrBytes)
@@ -315,16 +335,17 @@ func (b *baseCLIProvider) execute(ctx context.Context, prompt string, options ma
 	}
 
 	var outputTokens int
-	var costUSD float64
-	hasRealTokens := false
+	var costUSD *float64
+	// Failed commands may emit only diagnostics. Keep reported usage, but never estimate it.
+	shouldEstimate := commandErr == nil
 	if b.hooks.extractTokenUsage != nil {
 		if usage := b.hooks.extractTokenUsage(rawOutput); usage != nil {
 			outputTokens = usage.TotalTokens
 			costUSD = usage.CostUSD
-			hasRealTokens = true
+			shouldEstimate = false
 		}
 	}
-	if !hasRealTokens {
+	if shouldEstimate {
 		outputTokens, _ = b.tokenizer.CountTokens(outputStr) //nolint:errcheck // ApproximationTokenizer never errors with a valid ratio
 	}
 
@@ -336,8 +357,12 @@ func (b *baseCLIProvider) execute(ctx context.Context, prompt string, options ma
 		StartedAt:       startedAt,
 		CompletedAt:     completedAt,
 		Tokens:          outputTokens,
-		TokensEstimated: !hasRealTokens && b.tokenizer.IsEstimate(),
+		TokensEstimated: shouldEstimate && b.tokenizer.IsEstimate(),
 		CostUSD:         costUSD,
+	}
+
+	if commandErr != nil {
+		return result, rawOutput, fmt.Errorf("%s execution failed: %w", b.name, commandErr)
 	}
 
 	return result, rawOutput, nil
@@ -410,14 +435,13 @@ func (b *baseCLIProvider) executeConversation(ctx context.Context, state *workfl
 		return nil, "", envErr
 	}
 	workingDir, _ := getStringOption(options, workflow.WorkingDirKey)
-	stdoutBytes, stderrBytes, err := runCLIWithProviderEnv(ctx, b.executor, b.binary, workingDir, env, wrappedStdout, stderr, args...)
+	stdoutBytes, stderrBytes, commandErr := runCLIWithProviderEnv(ctx, b.executor, b.binary, workingDir, env, wrappedStdout, stderr, args...)
+	if errors.Is(commandErr, errCLIProviderEnvironmentUnsupported) {
+		return nil, "", commandErr
+	}
 	completedAt := time.Now()
 	if filter != nil {
 		_ = filter.Flush()
-	}
-
-	if err != nil {
-		return nil, "", fmt.Errorf("%s execution failed: %w", b.name, err)
 	}
 
 	rawOutput := combineOutput(stdoutBytes, stderrBytes)
@@ -437,17 +461,18 @@ func (b *baseCLIProvider) executeConversation(ctx context.Context, state *workfl
 	assistantTurn := workflow.NewTurn(workflow.TurnRoleAssistant, outputStr)
 
 	var assistantTokens, inputTokens int
-	var costUSD float64
-	hasRealTokens := false
+	var costUSD *float64
+	// Failed commands may emit only diagnostics. Keep reported usage, but never estimate it.
+	shouldEstimate := commandErr == nil
 	if b.hooks.extractTokenUsage != nil {
 		if usage := b.hooks.extractTokenUsage(rawOutput); usage != nil {
 			assistantTokens = usage.OutputTokens
 			inputTokens = usage.InputTokens
 			costUSD = usage.CostUSD
-			hasRealTokens = true
+			shouldEstimate = false
 		}
 	}
-	if !hasRealTokens {
+	if shouldEstimate {
 		assistantTokens, _ = b.tokenizer.CountTokens(outputStr) //nolint:errcheck // ApproximationTokenizer never errors with a valid ratio
 	}
 	assistantTurn.Tokens = assistantTokens
@@ -462,7 +487,7 @@ func (b *baseCLIProvider) executeConversation(ctx context.Context, state *workfl
 	}
 	workingState.SessionID = sessionID
 
-	if !hasRealTokens {
+	if shouldEstimate {
 		limit := len(workingState.Turns) - 1
 		turnContents := make([]string, 0, limit)
 		for _, t := range workingState.Turns[0:limit] {
@@ -485,10 +510,14 @@ func (b *baseCLIProvider) executeConversation(ctx context.Context, state *workfl
 		TokensInput:     inputTokens,
 		TokensOutput:    assistantTurn.Tokens,
 		TokensTotal:     inputTokens + assistantTurn.Tokens,
-		TokensEstimated: !hasRealTokens && b.tokenizer.IsEstimate(),
+		TokensEstimated: shouldEstimate && b.tokenizer.IsEstimate(),
 		CostUSD:         costUSD,
 		StartedAt:       startedAt,
 		CompletedAt:     completedAt,
+	}
+
+	if commandErr != nil {
+		return result, rawOutput, fmt.Errorf("%s execution failed: %w", b.name, commandErr)
 	}
 
 	return result, rawOutput, nil

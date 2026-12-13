@@ -80,3 +80,15 @@
 {"ts":1797112106,"op":"assert","clause":"trigger('test_session_scoped_interactive_http_routes','tests/integration/cli/*_test.go',file)"}
 {"ts":1797112107,"op":"assert","clause":"rule('preserve_declared_task_file_ownership',pitfall,'Never modify files outside the task\\'s declared ownership; remove unplanned documentation or configuration changes before completion.',high,'implement')"}
 {"ts":1797112107,"op":"assert","clause":"trigger('preserve_declared_task_file_ownership','',project)"}
+{"ts":1797186345,"op":"assert","clause":"rule('preserve_provider_cost_presence_semantics',architecture,'Always preserve omitted, explicit-zero, and positive provider costs distinctly across agent results, workflow state, transcripts, facade payloads, and SSE events.',high,'implement')"}
+{"ts":1797186345,"op":"assert","clause":"trigger('preserve_provider_cost_presence_semantics','',project)"}
+{"ts":1797186345,"op":"assert","clause":"rule('aggregate_provider_cost_events_losslessly',architecture,'Always aggregate every valid provider cost event for one invocation while preserving a single reported amount exactly once and excluding unreported values.',high,'implement')"}
+{"ts":1797186345,"op":"assert","clause":"trigger('aggregate_provider_cost_events_losslessly','internal/infrastructure/agents',directory)"}
+{"ts":1797186345,"op":"assert","clause":"rule('preserve_cost_bearing_partial_provider_results',pitfall,'Always return cost-bearing partial results together with provider errors through every public execution method and CLI provider adapter.',high,'implement')"}
+{"ts":1797186346,"op":"assert","clause":"trigger('preserve_cost_bearing_partial_provider_results','internal/infrastructure/agents',directory)"}
+{"ts":1797186346,"op":"assert","clause":"rule('project_terminal_cost_across_public_surfaces',architecture,'Always project terminal step costs consistently through workflow state, transcript payloads, facade events, and SSE responses.',high,'implement')"}
+{"ts":1797186346,"op":"assert","clause":"trigger('project_terminal_cost_across_public_surfaces','',project)"}
+{"ts":1797186346,"op":"assert","clause":"rule('accumulate_only_new_conversation_turn_costs',pitfall,'Always add costs only from newly executed conversation turns, preserve the accumulated total, and retain explicit reported-zero presence.',high,'implement')"}
+{"ts":1797186346,"op":"assert","clause":"trigger('accumulate_only_new_conversation_turn_costs','internal/application/conversation_manager.go',file)"}
+{"ts":1797186346,"op":"assert","clause":"rule('test_public_cost_reporting_consistency',test,'Always test cost reporting through the live public server and verify matching state, transcript, and SSE results for the same execution.',high,'implement')"}
+{"ts":1797186346,"op":"assert","clause":"trigger('test_public_cost_reporting_consistency','tests/integration',directory)"}

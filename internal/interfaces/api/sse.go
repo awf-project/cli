@@ -26,7 +26,7 @@ type sseEventData struct {
 	Prompt string `json:"prompt,omitempty"`
 	// CostUSD is what the provider charged for the step that just completed, in USD.
 	// Omitted when the provider reports no price.
-	CostUSD float64 `json:"cost_usd,omitempty"`
+	CostUSD *float64 `json:"cost_usd,omitempty"`
 }
 
 func eventDataFromEvent(ev ports.Event) sseEventData { //nolint:gocritic // Event is the public facade value type
@@ -38,12 +38,13 @@ func eventDataFromEvent(ev ports.Event) sseEventData { //nolint:gocritic // Even
 			data.Step = payload.StepName
 			data.CostUSD = payload.CostUSD
 			switch {
+			case ev.Kind == ports.EventStepCompleted && (payload.Status == "failed" || payload.Error != ""):
+				data.Error = payload.Error
+				data.Status = "failed"
+				data.Kind = "step.failed"
 			case payload.Error != "":
 				data.Error = payload.Error
 				data.Status = "failed"
-				if ev.Kind == ports.EventStepCompleted {
-					data.Kind = "step.failed"
-				}
 			case ev.Kind == ports.EventStepCompleted || ev.Kind == ports.EventStepCallWorkflowCompleted:
 				data.Status = "completed"
 			default:

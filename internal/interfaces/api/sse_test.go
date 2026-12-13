@@ -1,7 +1,9 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -148,19 +150,65 @@ func TestSSEEventDataFromEvent_InputRequiredIncludesPrompt(t *testing.T) {
 }
 
 func TestSSEEventDataFromEvent_StepCompletedCarriesCost(t *testing.T) {
-	data := eventDataFromEvent(ports.Event{
-		Seq:   9,
-		Kind:  ports.EventStepCompleted,
-		RunID: "run-y",
-		Payload: &ports.EnrichedStepPayload{
-			StepName: "review",
-			CostUSD:  0.0081,
-		},
-	})
+	zero := 0.0
+	positive := 0.0081
+	for _, tt := range []struct {
+		name       string
+		status     string
+		err        string
+		cost       *float64
+		wantKind   string
+		wantStatus string
+	}{
+		{name: "completed with unreported cost", status: "completed", wantKind: "step.completed", wantStatus: "completed"},
+		{name: "completed with reported zero", status: "completed", cost: &zero, wantKind: "step.completed", wantStatus: "completed"},
+		{name: "completed with reported positive cost", status: "completed", cost: &positive, wantKind: "step.completed", wantStatus: "completed"},
+		{name: "failed status with unreported cost and empty error", status: "failed", wantKind: "step.failed", wantStatus: "failed"},
+		{name: "legacy error with reported zero", err: "legacy failure", cost: &zero, wantKind: "step.failed", wantStatus: "failed"},
+		{name: "failed with reported positive cost", status: "failed", err: "step failed", cost: &positive, wantKind: "step.failed", wantStatus: "failed"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			event := ports.Event{
+				Seq:   9,
+				Kind:  ports.EventStepCompleted,
+				RunID: "run-y",
+				Payload: &ports.EnrichedStepPayload{
+					StepName: "review", Status: tt.status, Error: tt.err, CostUSD: tt.cost,
+				},
+			}
+			data := eventDataFromEvent(event)
 
-	assert.Equal(t, "step.completed", data.Kind)
-	assert.Equal(t, "review", data.Step)
-	assert.InDelta(t, 0.0081, data.CostUSD, 1e-9)
+			assert.Equal(t, tt.wantKind, data.Kind)
+			assert.Equal(t, "run-y", data.RunID)
+			assert.Equal(t, uint64(9), data.Seq)
+			assert.Equal(t, "review", data.Step)
+			assert.Equal(t, tt.wantStatus, data.Status)
+			assert.Equal(t, tt.err, data.Error)
+			if tt.cost == nil {
+				assert.Nil(t, data.CostUSD)
+			} else {
+				require.NotNil(t, data.CostUSD)
+				assert.Same(t, tt.cost, data.CostUSD, "the SSE projection must retain the facade cost pointer")
+				assert.InDelta(t, *tt.cost, *data.CostUSD, 1e-9)
+			}
+
+			frame := ProjectEventToSSEFrame(event)
+			assert.Contains(t, string(frame), "event: "+tt.wantKind+"\n")
+			parts := bytes.SplitN(frame, []byte("data: "), 2)
+			require.Len(t, parts, 2)
+			jsonData := bytes.TrimSuffix(parts[1], []byte("\n\n"))
+
+			var fields map[string]any
+			require.NoError(t, json.Unmarshal(jsonData, &fields))
+			cost, present := fields["cost_usd"]
+			assert.Equal(t, tt.cost != nil, present)
+			if tt.cost != nil {
+				assert.InDelta(t, *tt.cost, cost, 1e-9)
+			}
+			_, errorPresent := fields["error"]
+			assert.Equal(t, tt.err != "", errorPresent)
+		})
+	}
 }
 
 func TestHTTPSSE_StreamConsumesRunSessionEvents(t *testing.T) {

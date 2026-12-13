@@ -2,14 +2,17 @@ package application
 
 import (
 	"context"
+	"errors"
 	"io"
 	"testing"
 
 	"github.com/awf-project/cli/internal/domain/pluginmodel"
 	"github.com/awf-project/cli/internal/domain/ports"
 	"github.com/awf-project/cli/internal/domain/workflow"
+	testmocks "github.com/awf-project/cli/internal/testutil/mocks"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 )
 
 // MockSpan implements ports.Span for testing
@@ -230,4 +233,123 @@ func TestIsSecretInputKey_IdentifiesSecretPrefixes(t *testing.T) {
 			assert.Equal(t, tt.wantOK, result)
 		})
 	}
+}
+
+func TestExecutionServicePersistsSimpleAgentCost(t *testing.T) {
+	reportedCost := 0.0042
+	wf := agentCostWorkflow(nil)
+	provider := testmocks.NewMockAgentProvider("claude")
+	provider.SetExecuteFunc(func(context.Context, string, map[string]any, io.Writer, io.Writer) (*workflow.AgentResult, error) {
+		return &workflow.AgentResult{Provider: "claude", Output: "answer", Tokens: 12, CostUSD: &reportedCost}, nil
+	})
+	svc := newCostMappingExecutionService(t, provider)
+
+	execCtx, err := svc.RunWithWorkflowAndRunID(context.Background(), wf, nil, "simple-agent-cost-run")
+
+	require.NoError(t, err)
+	state, ok := execCtx.GetStepState("ask")
+	require.True(t, ok)
+	assert.Equal(t, workflow.StatusCompleted, state.Status)
+	require.NotNil(t, state.CostUSD)
+	assert.Same(t, &reportedCost, state.CostUSD)
+	assert.InDelta(t, reportedCost, *state.CostUSD, 1e-9)
+}
+
+func TestExecutionServicePreservesReportedZeroCost(t *testing.T) {
+	providerErr := errors.New("provider failed after reporting usage")
+	tests := []struct {
+		name         string
+		conversation *workflow.ConversationConfig
+		interactive  bool
+		failure      bool
+	}{
+		{name: "ordinary success"},
+		{name: "ordinary partial failure", failure: true},
+		{name: "resumable success", conversation: &workflow.ConversationConfig{}},
+		{name: "resumable partial failure", conversation: &workflow.ConversationConfig{}, failure: true},
+		{name: "interactive success", conversation: &workflow.ConversationConfig{}, interactive: true},
+		{name: "interactive partial failure", conversation: &workflow.ConversationConfig{}, interactive: true, failure: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			zero := 0.0
+			provider := testmocks.NewMockAgentProvider("claude")
+			resultErr := error(nil)
+			if tt.failure {
+				resultErr = providerErr
+			}
+			provider.SetExecuteFunc(func(context.Context, string, map[string]any, io.Writer, io.Writer) (*workflow.AgentResult, error) {
+				return &workflow.AgentResult{Provider: "claude", Output: "answer", Tokens: 12, CostUSD: &zero}, resultErr
+			})
+			provider.SetConversationFunc(func(_ context.Context, state *workflow.ConversationState, _ string, _ map[string]any, _, _ io.Writer) (*workflow.ConversationResult, error) {
+				return &workflow.ConversationResult{Provider: "claude", State: state, Output: "answer", TokensTotal: 12, CostUSD: &zero}, resultErr
+			})
+			wf := agentCostWorkflow(tt.conversation)
+			if tt.interactive {
+				wf.Steps["ask"].Agent.Mode = "conversation"
+			}
+			svc := newCostMappingExecutionService(t, provider)
+			if tt.interactive {
+				registry := testmocks.NewMockAgentRegistry()
+				require.NoError(t, registry.Register(provider))
+				manager := NewConversationManager(newMockLogger(), newMockResolver(), registry)
+				manager.SetUserInputReader(testmocks.NewMockUserInputReader(""))
+				svc.SetConversationManager(manager)
+			}
+
+			execCtx, err := svc.RunWithWorkflowAndRunID(context.Background(), wf, nil, "reported-zero-cost-run")
+			if tt.failure {
+				require.ErrorIs(t, err, providerErr)
+			} else {
+				require.NoError(t, err)
+			}
+			state, ok := execCtx.GetStepState("ask")
+			require.True(t, ok)
+			require.NotNil(t, state.CostUSD)
+			assert.InDelta(t, 0.0, *state.CostUSD, 1e-9)
+			if tt.failure {
+				assert.Equal(t, workflow.StatusFailed, state.Status)
+				assert.Contains(t, state.Error, providerErr.Error())
+			} else {
+				assert.Equal(t, workflow.StatusCompleted, state.Status)
+				assert.Empty(t, state.Error)
+			}
+		})
+	}
+}
+
+func agentCostWorkflow(conversation *workflow.ConversationConfig) *workflow.Workflow {
+	return &workflow.Workflow{
+		Name:    "agent-cost",
+		Initial: "ask",
+		Steps: map[string]*workflow.Step{
+			"ask": {
+				Name: "ask",
+				Type: workflow.StepTypeAgent,
+				Agent: &workflow.AgentConfig{
+					Provider:     "claude",
+					Prompt:       "answer this",
+					Conversation: conversation,
+				},
+				OnSuccess: "done",
+			},
+			"done": {Name: "done", Type: workflow.StepTypeTerminal},
+		},
+	}
+}
+
+func newCostMappingExecutionService(t *testing.T, provider ports.AgentProvider) *ExecutionService {
+	t.Helper()
+	registry := testmocks.NewMockAgentRegistry()
+	require.NoError(t, registry.Register(provider))
+	store := testmocks.NewMockStateStore()
+	executor := testmocks.NewMockCommandExecutor()
+	wfSvc := NewWorkflowService(testmocks.NewMockWorkflowRepository(), store, executor, newMockLogger(), nil)
+	svc := NewExecutionService(
+		wfSvc, executor, nil, store,
+		newMockLogger(), newMockResolver(), nil,
+	)
+	svc.SetAgentRegistry(registry)
+	return svc
 }

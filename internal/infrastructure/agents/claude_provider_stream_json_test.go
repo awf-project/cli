@@ -160,6 +160,86 @@ func TestClaudeProvider_ExecuteConversation_ForcesStreamJSON(t *testing.T) {
 	}
 }
 
+func TestClaudeProvider_CostPresenceInResults(t *testing.T) {
+	tests := []struct {
+		name     string
+		costJSON string
+		wantCost *float64
+	}{
+		{name: "unreported", costJSON: ""},
+		{name: "non-numeric", costJSON: `,"total_cost_usd":"bad"`},
+		{name: "out-of-range", costJSON: `,"total_cost_usd":1e1000`},
+		{name: "reported zero", costJSON: `,"total_cost_usd":0`, wantCost: float64Ptr(0)},
+		{name: "reported positive", costJSON: `,"total_cost_usd":0.0042`, wantCost: float64Ptr(0.0042)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			output := []byte(`{"type":"result","subtype":"success","result":"response text","session_id":"sess-cost","usage":{"input_tokens":6,"output_tokens":4}` + tt.costJSON + `}`)
+
+			t.Run("agent result", func(t *testing.T) {
+				mockExec := mocks.NewMockCLIExecutor()
+				mockExec.SetOutput(output, nil)
+				provider := NewClaudeProviderWithOptions(WithClaudeExecutor(mockExec))
+
+				result, err := provider.Execute(context.Background(), "prompt", map[string]any{}, nil, nil)
+				require.NoError(t, err)
+				assert.Equal(t, "response text", result.Output)
+				assert.Equal(t, 10, result.Tokens)
+				assertOptionalCost(t, tt.wantCost, result.CostUSD)
+			})
+
+			t.Run("conversation result", func(t *testing.T) {
+				mockExec := mocks.NewMockCLIExecutor()
+				mockExec.SetOutput(output, nil)
+				provider := NewClaudeProviderWithOptions(WithClaudeExecutor(mockExec))
+
+				result, err := provider.ExecuteConversation(context.Background(), &workflow.ConversationState{}, "prompt", map[string]any{}, nil, nil)
+				require.NoError(t, err)
+				assert.Equal(t, "response text", result.Output)
+				assert.Equal(t, 6, result.TokensInput)
+				assert.Equal(t, 4, result.TokensOutput)
+				assert.Equal(t, 10, result.TokensTotal)
+				assertOptionalCost(t, tt.wantCost, result.CostUSD)
+			})
+		})
+	}
+}
+
+func TestExtractClaudeTokenUsagePreservesReportedZero(t *testing.T) {
+	log := mocks.NewMockLogger()
+	provider := NewClaudeProviderWithOptions(WithClaudeLogger(log))
+	malformed := provider.extractClaudeTokenUsage(
+		`{"type":"result","subtype":"success","usage":{"input_tokens":6,"output_tokens":4},"total_cost_usd":"confidential malformed cost"}`,
+	)
+	require.NotNil(t, malformed)
+	assert.Nil(t, malformed.CostUSD)
+
+	usage := provider.extractClaudeTokenUsage(
+		`{"type":"result","subtype":"success","usage":{"input_tokens":6,"output_tokens":4},"total_cost_usd":0}`,
+	)
+
+	require.NotNil(t, usage)
+	require.NotNil(t, usage.CostUSD)
+	assert.InDelta(t, 0, *usage.CostUSD, 1e-9)
+	assert.Empty(t, log.GetMessages(), "invalid cost data must not expose provider output through logs")
+}
+
+func float64Ptr(value float64) *float64 {
+	return &value
+}
+
+func assertOptionalCost(t *testing.T, want, got *float64) {
+	t.Helper()
+	if want == nil {
+		assert.Nil(t, got)
+		return
+	}
+
+	require.NotNil(t, got)
+	assert.InDelta(t, *want, *got, 1e-9)
+}
+
 // extractSessionID works with stream-json NDJSON output (one JSON object per line)
 func TestClaudeProvider_ExtractSessionID_StreamJSON(t *testing.T) {
 	provider := NewClaudeProvider()

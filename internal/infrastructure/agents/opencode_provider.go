@@ -73,14 +73,14 @@ func (p *OpenCodeProvider) Execute(ctx context.Context, prompt string, options m
 	}
 
 	result, rawOutput, err := p.base.execute(ctx, prompt, runOptions, stdout, stderr)
-	if err != nil {
+	if result == nil {
 		return nil, err
 	}
 
 	// CLI is forced to --format json (NDJSON), so stdout interleaves
 	// step_start/text/step_finish events. Aggregate text parts unconditionally —
 	// leaving NDJSON in state.Output breaks any downstream JSON post-processing.
-	if extracted := extractDisplayTextFromEvents(rawOutput, p.parseOpencodeDisplayEvents); extracted != "" {
+	if extracted, found := p.extractOpenCodeAssistantText(rawOutput); found {
 		result.Output = extracted
 		if result.TokensEstimated {
 			tokens, _ := p.base.tokenizer.CountTokens(extracted) //nolint:errcheck // ApproximationTokenizer never errors with a valid ratio
@@ -95,7 +95,7 @@ func (p *OpenCodeProvider) Execute(ctx context.Context, prompt string, options m
 		}
 	}
 
-	return result, nil
+	return result, err
 }
 
 // ExecuteConversation invokes the OpenCode CLI with conversation history for multi-turn interactions.
@@ -105,11 +105,35 @@ func (p *OpenCodeProvider) ExecuteConversation(ctx context.Context, state *workf
 		return nil, err
 	}
 
-	result, _, err := p.base.executeConversation(ctx, state, prompt, runOptions, stdout, stderr)
-	if err != nil {
+	result, rawOutput, err := p.base.executeConversation(ctx, state, prompt, runOptions, stdout, stderr)
+	if result == nil {
 		return nil, err
 	}
-	return result, nil
+	if output, found := p.extractOpenCodeAssistantText(rawOutput); found {
+		p.base.applyConversationAssistantOutput(result, output)
+	}
+	return result, err
+}
+
+func (p *OpenCodeProvider) extractOpenCodeAssistantText(output string) (string, bool) {
+	var result strings.Builder
+	found := false
+	for line := range strings.SplitSeq(output, "\n") {
+		if line == "" {
+			continue
+		}
+		for _, evt := range p.parseOpencodeDisplayEvents([]byte(line)) {
+			if evt.Kind != EventText {
+				continue
+			}
+			found = true
+			if result.Len() > 0 {
+				result.WriteRune('\n')
+			}
+			result.WriteString(evt.Text)
+		}
+	}
+	return result.String(), found
 }
 
 // prepareOpenCodeOptions validates the options, then adds the provider environment that
@@ -416,25 +440,66 @@ func (p *OpenCodeProvider) extractSessionID(output string) (string, error) {
 }
 
 func (p *OpenCodeProvider) extractOpenCodeTokenUsage(rawOutput string) *tokenUsage {
-	evt := findFirstNDJSONEvent(rawOutput, "step_finish")
+	var evt *openCodeStepFinishEvent
+	var totalCost float64
+	var costUSD *float64
+	for line := range strings.SplitSeq(rawOutput, "\n") {
+		costEvent := decodeOpenCodeStepFinishEvent([]byte(line))
+		if costEvent == nil {
+			continue
+		}
+		if evt == nil {
+			evt = costEvent
+		}
+		if costEvent.Part.Cost.Value == nil {
+			continue
+		}
+		totalCost += *costEvent.Part.Cost.Value
+		costUSD = &totalCost
+	}
 	if evt == nil {
 		return nil
 	}
-	part, ok := evt["part"].(map[string]any)
-	if !ok {
+	if evt.Part.Tokens == nil {
 		return nil
 	}
-	tokens, ok := part["tokens"].(map[string]any)
-	if !ok {
-		return nil
-	}
-	cost, _ := part["cost"].(float64) //nolint:errcheck // type assertion; zero-value fallback is intentional
 	return &tokenUsage{
-		InputTokens:  intFromMap(tokens, "input"),
-		OutputTokens: intFromMap(tokens, "output"),
-		TotalTokens:  intFromMap(tokens, "total"),
-		CostUSD:      cost,
+		InputTokens:  intFromMap(evt.Part.Tokens, "input"),
+		OutputTokens: intFromMap(evt.Part.Tokens, "output"),
+		TotalTokens:  intFromMap(evt.Part.Tokens, "total"),
+		CostUSD:      costUSD,
 	}
+}
+
+type openCodeStepFinishEvent struct {
+	Type string `json:"type"`
+	Part struct {
+		Tokens map[string]any `json:"tokens"`
+		Cost   openCodeCost   `json:"cost"`
+	} `json:"part"`
+}
+
+type openCodeCost struct {
+	Value *float64
+}
+
+// UnmarshalJSON keeps cost reporting optional: malformed provider cost data
+// must not discard otherwise valid token usage from the same event.
+func (c *openCodeCost) UnmarshalJSON(data []byte) error {
+	c.Value = nil
+	var value *float64
+	if err := json.Unmarshal(data, &value); err == nil {
+		c.Value = value
+	}
+	return nil
+}
+
+func decodeOpenCodeStepFinishEvent(data []byte) *openCodeStepFinishEvent {
+	var event openCodeStepFinishEvent
+	if err := json.Unmarshal(data, &event); err != nil || event.Type != "step_finish" {
+		return nil
+	}
+	return &event
 }
 
 func (p *OpenCodeProvider) opencodeMCPInjector(_ context.Context, args []string, cfg *workflow.MCPProxyConfig, mcpConfigPath string, options map[string]any) (newArgs []string, newOptions map[string]any, cleanup func() error, err error) {

@@ -17,15 +17,44 @@ func cloneConversationState(state *workflow.ConversationState) *workflow.Convers
 	if state == nil {
 		return nil
 	}
-	turns := make([]workflow.Turn, len(state.Turns))
-	copy(turns, state.Turns)
-	return &workflow.ConversationState{
-		Turns:       turns,
-		TotalTurns:  state.TotalTurns,
-		TotalTokens: state.TotalTokens,
-		StoppedBy:   state.StoppedBy,
-		SessionID:   state.SessionID,
+	cloned := cloneContinuationState(state)
+	cloned.StoppedBy = state.StoppedBy
+	return cloned
+}
+
+func cloneContinuationState(prior *workflow.ConversationState) *workflow.ConversationState {
+	if prior == nil {
+		return nil
 	}
+	cloned := &workflow.ConversationState{
+		SessionID:   prior.SessionID,
+		Turns:       make([]workflow.Turn, len(prior.Turns)),
+		TotalTurns:  prior.TotalTurns,
+		TotalTokens: prior.TotalTokens,
+	}
+	copy(cloned.Turns, prior.Turns)
+	return cloned
+}
+
+func accumulateConversationTurn(
+	lastResult, result *workflow.ConversationResult,
+	state *workflow.ConversationState,
+	accumulatedCost *float64,
+) (*workflow.ConversationResult, *workflow.ConversationState, *float64) {
+	if result == nil {
+		return lastResult, state, accumulatedCost
+	}
+	if result.CostUSD != nil {
+		if accumulatedCost == nil {
+			accumulatedCost = new(float64)
+		}
+		*accumulatedCost += *result.CostUSD
+	}
+	result.CostUSD = accumulatedCost
+	if result.State != nil {
+		state = result.State
+	}
+	return result, state, accumulatedCost
 }
 
 // ConversationManager orchestrates interactive user→agent→user conversations.
@@ -124,14 +153,7 @@ func (m *ConversationManager) initializeConversationState(
 		if resolvedProvider == openAICompatibleProviderName && len(prior.Turns) == 0 {
 			return nil, "", fmt.Errorf("continue_from: step %q has no conversation turns for HTTP-based provider %q", config.ContinueFrom, resolvedProvider)
 		}
-		// Clone prior state for the new step
-		state = &workflow.ConversationState{
-			SessionID:   prior.SessionID,
-			Turns:       make([]workflow.Turn, len(prior.Turns)),
-			TotalTurns:  prior.TotalTurns,
-			TotalTokens: prior.TotalTokens,
-		}
-		copy(state.Turns, prior.Turns)
+		state = cloneContinuationState(prior)
 	} else {
 		state = workflow.NewConversationState(composedSystemPrompt)
 	}
@@ -160,12 +182,7 @@ func (m *ConversationManager) executeTurn(
 	default:
 	}
 
-	result, err := provider.ExecuteConversation(ctx, state, prompt, options, stdoutW, stderrW)
-	if err != nil {
-		return nil, err
-	}
-
-	return result, nil
+	return provider.ExecuteConversation(ctx, state, prompt, options, stdoutW, stderrW)
 }
 
 // ExecuteConversation orchestrates an interactive user→agent→user conversation.
@@ -263,6 +280,7 @@ func (m *ConversationManager) ExecuteConversation(
 	}
 
 	var lastResult *workflow.ConversationResult
+	var accumulatedCost *float64
 
 	for {
 		// Push user turn immediately so the TUI poll sees it before the
@@ -283,6 +301,7 @@ func (m *ConversationManager) ExecuteConversation(
 		}
 
 		result, err := m.executeTurn(ctx, provider, state, resolvedPrompt, options, stdoutW, stderrW)
+		lastResult, state, accumulatedCost = accumulateConversationTurn(lastResult, result, state, accumulatedCost)
 		if err != nil {
 			if lastResult != nil {
 				lastResult.State = state
@@ -290,9 +309,6 @@ func (m *ConversationManager) ExecuteConversation(
 			}
 			return lastResult, err
 		}
-
-		state = result.State
-		lastResult = result
 
 		// Push complete state with both user and assistant turns.
 		execCtx.SetStepState(step.Name, workflow.StepState{

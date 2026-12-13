@@ -173,7 +173,8 @@ func TestCodexProvider_Execute_CLIExecutionFailure(t *testing.T) {
 	result, err := provider.Execute(context.Background(), "test", map[string]any{}, nil, nil)
 
 	assert.Error(t, err)
-	assert.Nil(t, result)
+	require.NotNil(t, result)
+	assert.Equal(t, " ", result.Output)
 	assert.Contains(t, err.Error(), "codex execution failed")
 }
 

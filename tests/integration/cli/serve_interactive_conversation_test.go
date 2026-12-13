@@ -133,9 +133,9 @@ func TestServeInteractiveConversationRunsRemainSessionScoped(t *testing.T) {
 	require.Equal(t, "running", getExecutionStatus(t, testCtx, baseURL, secondStream, confidentialValues))
 
 	invocations := readOpenCodeInvocations(t, invocationDir)
-	require.Equal(t, 1, countInvocation(invocations, []string{"run", firstReply, "--format", "json", "-s", "ses_one"}))
-	require.Zero(t, countInvocation(invocations, []string{"run", firstReply, "--format", "json", "-s", "ses_two"}))
-	require.Zero(t, countInvocation(invocations, []string{"run", secondReply, "--format", "json", "-s", "ses_two"}))
+	require.Equal(t, 1, countInvocation(invocations, []string{"run", "--format", "json", "-s", "ses_one", "--", firstReply}))
+	require.Zero(t, countInvocation(invocations, []string{"run", "--format", "json", "-s", "ses_two", "--", firstReply}))
+	require.Zero(t, countInvocation(invocations, []string{"run", "--format", "json", "-s", "ses_two", "--", secondReply}))
 
 	postConversationResponse(t, testCtx, baseURL, secondStream, secondReply, confidentialValues)
 	waitForConversationEvent(t, testCtx, secondStream, "input.required")
@@ -149,12 +149,12 @@ func TestServeInteractiveConversationRunsRemainSessionScoped(t *testing.T) {
 	require.Equal(t, "completed", getExecutionStatus(t, testCtx, baseURL, secondStream, confidentialValues))
 
 	invocations = readOpenCodeInvocations(t, invocationDir)
-	require.Equal(t, 1, countInvocation(invocations, []string{"run", firstPrompt, "--format", "json"}))
-	require.Equal(t, 1, countInvocation(invocations, []string{"run", secondPrompt, "--format", "json"}))
-	require.Equal(t, 1, countInvocation(invocations, []string{"run", firstReply, "--format", "json", "-s", "ses_one"}))
-	require.Equal(t, 1, countInvocation(invocations, []string{"run", secondReply, "--format", "json", "-s", "ses_two"}))
-	require.Zero(t, countInvocation(invocations, []string{"run", firstReply, "--format", "json", "-s", "ses_two"}))
-	require.Zero(t, countInvocation(invocations, []string{"run", secondReply, "--format", "json", "-s", "ses_one"}))
+	require.Equal(t, 1, countInvocation(invocations, []string{"run", "--format", "json", "--", firstPrompt}))
+	require.Equal(t, 1, countInvocation(invocations, []string{"run", "--format", "json", "--", secondPrompt}))
+	require.Equal(t, 1, countInvocation(invocations, []string{"run", "--format", "json", "-s", "ses_one", "--", firstReply}))
+	require.Equal(t, 1, countInvocation(invocations, []string{"run", "--format", "json", "-s", "ses_two", "--", secondReply}))
+	require.Zero(t, countInvocation(invocations, []string{"run", "--format", "json", "-s", "ses_two", "--", firstReply}))
+	require.Zero(t, countInvocation(invocations, []string{"run", "--format", "json", "-s", "ses_one", "--", secondReply}))
 	require.NotContains(t, output.String(), "interactive_input_required")
 }
 
@@ -175,13 +175,18 @@ if [ "$#" -eq 4 ] && [ "$1" = auth ] && [ "$2" = list ] && [ "$3" = --format ] &
 fi
 
 session_id=
-if [ "$#" -eq 4 ] && [ "$1" = run ] && [ "$2" = session-one-prompt ] && [ "$3" = --format ] && [ "$4" = json ]; then
+if [ "$1" = run ] && [ "$2" = --format ] && [ "$3" = json ]; then
+  shift 3
+else
+  exit 64
+fi
+if [ "$#" -eq 2 ] && [ "$1" = -- ] && [ "$2" = session-one-prompt ]; then
   session_id=ses_one
-elif [ "$#" -eq 4 ] && [ "$1" = run ] && [ "$2" = session-two-prompt ] && [ "$3" = --format ] && [ "$4" = json ]; then
+elif [ "$#" -eq 2 ] && [ "$1" = -- ] && [ "$2" = session-two-prompt ]; then
   session_id=ses_two
-elif [ "$#" -eq 6 ] && [ "$1" = run ] && [ "$2" = continue-one ] && [ "$3" = --format ] && [ "$4" = json ] && [ "$5" = -s ] && [ "$6" = ses_one ]; then
+elif [ "$#" -eq 4 ] && [ "$1" = -s ] && [ "$2" = ses_one ] && [ "$3" = -- ] && [ "$4" = continue-one ]; then
   session_id=ses_one
-elif [ "$#" -eq 6 ] && [ "$1" = run ] && [ "$2" = continue-two ] && [ "$3" = --format ] && [ "$4" = json ] && [ "$5" = -s ] && [ "$6" = ses_two ]; then
+elif [ "$#" -eq 4 ] && [ "$1" = -s ] && [ "$2" = ses_two ] && [ "$3" = -- ] && [ "$4" = continue-two ]; then
   session_id=ses_two
 else
   printf '%s\n' 'unexpected opencode fixture arguments' >&2
