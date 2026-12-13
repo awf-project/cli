@@ -236,7 +236,8 @@ func TestOpenCodeProvider_ExecuteConversation_CLIExecutionFailure(t *testing.T) 
 	result, err := provider.ExecuteConversation(context.Background(), state, "test", nil, nil, nil)
 
 	assert.Error(t, err)
-	assert.Nil(t, result)
+	require.NotNil(t, result)
+	assert.Equal(t, " ", result.Output)
 }
 
 func TestOpenCodeProvider_ExecuteConversation_ForkOption(t *testing.T) {

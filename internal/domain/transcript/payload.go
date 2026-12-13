@@ -12,9 +12,9 @@ type StepPayload struct {
 	Kind   string `json:"kind"`
 	Error  string `json:"error,omitempty"`
 	Result any    `json:"result,omitempty"`
-	// CostUSD is what the provider charged for an agent step, in USD. Zero when the
-	// provider reports no price (shell steps, HTTP providers without billing data).
-	CostUSD float64 `json:"cost_usd,omitempty"`
+	// CostUSD is what the provider charged for an agent step, in USD. Nil means the
+	// provider did not report a price; a non-nil zero is an explicitly reported free step.
+	CostUSD *float64 `json:"cost_usd,omitempty"`
 	// Output and Stderr carry the step's captured stdout/stderr for live, event-only
 	// consumers (TUI monitoring, SSE) that have no ExecutionContext to poll. They are
 	// json:"-" on purpose: stdout is intentionally NOT persisted in the canonical

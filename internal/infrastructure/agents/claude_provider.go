@@ -73,7 +73,7 @@ func (p *ClaudeProvider) newBase() *baseCLIProvider {
 
 func (p *ClaudeProvider) Execute(ctx context.Context, prompt string, options map[string]any, stdout, stderr io.Writer) (*workflow.AgentResult, error) {
 	result, rawOutput, err := p.base.execute(ctx, prompt, options, stdout, stderr)
-	if err != nil {
+	if result == nil {
 		return nil, err
 	}
 
@@ -83,7 +83,7 @@ func (p *ClaudeProvider) Execute(ctx context.Context, prompt string, options map
 	// (system, assistant, hook_*) ahead of the result event. Extract the
 	// response unconditionally — leaving NDJSON in state.Output breaks any
 	// downstream JSON post-processing.
-	if extracted := p.extractTextFromJSON(rawOutput); extracted != "" {
+	if extracted, found := p.extractClaudeText(rawOutput); found {
 		result.Output = extracted
 		if result.TokensEstimated {
 			tokens, _ := p.base.tokenizer.CountTokens(extracted) //nolint:errcheck // ApproximationTokenizer never errors with a valid ratio
@@ -97,14 +97,17 @@ func (p *ClaudeProvider) Execute(ctx context.Context, prompt string, options map
 		}
 	}
 
-	return result, nil
+	return result, err
 }
 
 // ExecuteConversation invokes the Claude CLI with conversation history for multi-turn interactions.
 func (p *ClaudeProvider) ExecuteConversation(ctx context.Context, state *workflow.ConversationState, prompt string, options map[string]any, stdout, stderr io.Writer) (*workflow.ConversationResult, error) {
 	result, rawOutput, err := p.base.executeConversation(ctx, state, prompt, options, stdout, stderr)
-	if err != nil {
+	if result == nil {
 		return nil, err
+	}
+	if output, found := p.extractClaudeText(rawOutput); found {
+		p.base.applyConversationAssistantOutput(result, output)
 	}
 
 	// Populate Response only when user explicitly requested output_format: json.
@@ -116,7 +119,7 @@ func (p *ClaudeProvider) ExecuteConversation(ctx context.Context, state *workflo
 		}
 	}
 
-	return result, nil
+	return result, err
 }
 
 func (p *ClaudeProvider) Name() string {
@@ -349,8 +352,8 @@ func (p *ClaudeProvider) extractResultEvent(output string) map[string]any {
 		if line == "" {
 			continue
 		}
-		var evt map[string]any
-		if err := json.Unmarshal([]byte(line), &evt); err != nil {
+		evt := decodeClaudeResultEvent([]byte(line))
+		if evt == nil {
 			continue
 		}
 		if t, ok := evt["type"].(string); ok && t == "result" {
@@ -358,6 +361,34 @@ func (p *ClaudeProvider) extractResultEvent(output string) map[string]any {
 		}
 	}
 	return found
+}
+
+// decodeClaudeResultEvent decodes provider-reported cost separately so an
+// unusable amount cannot discard otherwise valid result, session, or usage data.
+// All unrelated fields retain the standard strict JSON decoding behavior.
+func decodeClaudeResultEvent(data []byte) map[string]any {
+	var rawEvent map[string]json.RawMessage
+	if err := json.Unmarshal(data, &rawEvent); err != nil {
+		return nil
+	}
+	rawCost, hasCost := rawEvent["total_cost_usd"]
+	delete(rawEvent, "total_cost_usd")
+
+	withoutCost, err := json.Marshal(rawEvent)
+	if err != nil {
+		return nil
+	}
+	var event map[string]any
+	if err := json.Unmarshal(withoutCost, &event); err != nil {
+		return nil
+	}
+	if hasCost {
+		var cost *float64
+		if err := json.Unmarshal(rawCost, &cost); err == nil && cost != nil {
+			event["total_cost_usd"] = *cost
+		}
+	}
+	return event
 }
 
 func (p *ClaudeProvider) extractSessionID(output string) (string, error) {
@@ -379,24 +410,29 @@ func (p *ClaudeProvider) extractSessionID(output string) (string, error) {
 }
 
 func (p *ClaudeProvider) extractTextFromJSON(output string) string {
+	text, _ := p.extractClaudeText(output)
+	return text
+}
+
+func (p *ClaudeProvider) extractClaudeText(output string) (string, bool) {
 	evt := p.extractResultEvent(output)
 	if evt == nil {
-		return ""
+		return "", false
 	}
 	result, ok := evt["result"]
 	if !ok || result == nil {
-		return ""
+		return "", false
 	}
 	if str, ok := result.(string); ok {
-		return str
+		return str, true
 	}
 	if num, ok := result.(float64); ok {
 		if num == float64(int64(num)) {
-			return fmt.Sprintf("%.0f", num)
+			return fmt.Sprintf("%.0f", num), true
 		}
-		return fmt.Sprint(num)
+		return fmt.Sprint(num), true
 	}
-	return ""
+	return "", false
 }
 
 func (p *ClaudeProvider) extractClaudeTokenUsage(rawOutput string) *tokenUsage {
@@ -416,9 +452,9 @@ func (p *ClaudeProvider) extractClaudeTokenUsage(rawOutput string) *tokenUsage {
 		intFromMap(usage, "cache_creation_input_tokens") +
 		intFromMap(usage, "cache_read_input_tokens")
 	output := intFromMap(usage, "output_tokens")
-	var costUSD float64
+	var costUSD *float64
 	if v, ok := evt["total_cost_usd"].(float64); ok {
-		costUSD = v
+		costUSD = &v
 	}
 	return &tokenUsage{
 		InputTokens:  input,

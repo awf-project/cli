@@ -80,11 +80,11 @@ func (p *PiProvider) newBase() *baseCLIProvider {
 // Execute invokes the Pi CLI with the given prompt and options.
 func (p *PiProvider) Execute(ctx context.Context, prompt string, options map[string]any, stdout, stderr io.Writer) (*workflow.AgentResult, error) {
 	result, rawOutput, err := p.base.execute(ctx, prompt, options, stdout, stderr)
-	if err != nil {
+	if result == nil {
 		return nil, err
 	}
 	run := parsePiRun(rawOutput)
-	if runErr := run.err(); runErr != nil {
+	if runErr := run.err(); runErr != nil && err == nil {
 		return nil, runErr
 	}
 
@@ -102,20 +102,20 @@ func (p *PiProvider) Execute(ctx context.Context, prompt string, options map[str
 	if userFormat == "json" || userFormat == "stream-json" {
 		result.Response = tryParseJSONResponse(result.Output)
 	}
-	return result, nil
+	return result, err
 }
 
 // ExecuteConversation invokes the Pi CLI with session resume for multi-turn interactions.
 func (p *PiProvider) ExecuteConversation(ctx context.Context, state *workflow.ConversationState, prompt string, options map[string]any, stdout, stderr io.Writer) (*workflow.ConversationResult, error) {
 	result, rawOutput, err := p.base.executeConversation(ctx, state, prompt, options, stdout, stderr)
-	if err != nil {
+	if result == nil {
 		return nil, err
 	}
 	run := parsePiRun(rawOutput)
-	if runErr := run.err(); runErr != nil {
+	if runErr := run.err(); runErr != nil && err == nil {
 		return nil, runErr
 	}
-	return result, nil
+	return result, err
 }
 
 // Name returns the provider identifier.
@@ -394,15 +394,34 @@ type piMessage struct {
 		Text string `json:"text"`
 	} `json:"content"`
 	Usage *struct {
-		Input       int `json:"input"`
-		Output      int `json:"output"`
-		CacheRead   int `json:"cacheRead"`
-		CacheWrite  int `json:"cacheWrite"`
-		TotalTokens int `json:"totalTokens"`
-		Cost        struct {
-			Total float64 `json:"total"`
-		} `json:"cost"`
+		Input       int     `json:"input"`
+		Output      int     `json:"output"`
+		CacheRead   int     `json:"cacheRead"`
+		CacheWrite  int     `json:"cacheWrite"`
+		TotalTokens int     `json:"totalTokens"`
+		Cost        *piCost `json:"cost"`
 	} `json:"usage"`
+}
+
+type piCost struct {
+	Total *float64 `json:"total"`
+}
+
+// UnmarshalJSON keeps cost reporting optional: malformed provider cost data
+// must not discard an otherwise valid assistant message, usage, or output.
+func (c *piCost) UnmarshalJSON(data []byte) error {
+	c.Total = nil
+	var raw struct {
+		Total json.RawMessage `json:"total"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil
+	}
+	var total *float64
+	if err := json.Unmarshal(raw.Total, &total); err == nil {
+		c.Total = total
+	}
+	return nil
 }
 
 // text concatenates the text blocks the way Pi does for its own final answer.
@@ -565,7 +584,13 @@ func (p *PiProvider) extractPiTokenUsage(rawOutput string) *tokenUsage {
 		usage.InputTokens += msg.Usage.Input + msg.Usage.CacheRead + msg.Usage.CacheWrite
 		usage.OutputTokens += msg.Usage.Output
 		usage.TotalTokens += msg.Usage.TotalTokens
-		usage.CostUSD += msg.Usage.Cost.Total
+		if msg.Usage.Cost != nil && msg.Usage.Cost.Total != nil {
+			if usage.CostUSD == nil {
+				cost := 0.0
+				usage.CostUSD = &cost
+			}
+			*usage.CostUSD += *msg.Usage.Cost.Total
+		}
 	}
 	if !found {
 		return nil

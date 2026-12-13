@@ -235,7 +235,8 @@ func TestGeminiProvider_Migration_Execute_CLIError(t *testing.T) {
 			result, err := provider.Execute(context.Background(), "test", nil, nil, nil)
 
 			assert.Error(t, err)
-			assert.Nil(t, result)
+			require.NotNil(t, result)
+			assert.Equal(t, " ", result.Output)
 			assert.Contains(t, err.Error(), tt.wantErr)
 		})
 	}
@@ -267,7 +268,8 @@ func TestGeminiProvider_Migration_ExecuteConversation_CLIError(t *testing.T) {
 	result, err := provider.ExecuteConversation(context.Background(), state, "test", nil, nil, nil)
 
 	assert.Error(t, err)
-	assert.Nil(t, result)
+	require.NotNil(t, result)
+	assert.Equal(t, " ", result.Output)
 	assert.Contains(t, err.Error(), "execution failed")
 }
 

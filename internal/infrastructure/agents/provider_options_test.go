@@ -493,7 +493,8 @@ func TestProviderOptions_ErrorHandling(t *testing.T) {
 		result, err := provider.Execute(ctx, "test prompt", nil, nil, nil)
 
 		assert.Error(t, err)
-		assert.Nil(t, result)
+		require.NotNil(t, result)
+		assert.Equal(t, " ", result.Output)
 		assert.Contains(t, err.Error(), "claude execution failed")
 	})
 
@@ -507,7 +508,8 @@ func TestProviderOptions_ErrorHandling(t *testing.T) {
 		result, err := provider.Execute(ctx, "test prompt", nil, nil, nil)
 
 		assert.Error(t, err)
-		assert.Nil(t, result)
+		require.NotNil(t, result)
+		assert.Equal(t, " ", result.Output)
 		assert.Contains(t, err.Error(), "gemini execution failed")
 	})
 
@@ -521,7 +523,8 @@ func TestProviderOptions_ErrorHandling(t *testing.T) {
 		result, err := provider.Execute(ctx, "test prompt", nil, nil, nil)
 
 		assert.Error(t, err)
-		assert.Nil(t, result)
+		require.NotNil(t, result)
+		assert.Equal(t, " ", result.Output)
 		assert.Contains(t, err.Error(), "codex execution failed")
 	})
 
@@ -535,7 +538,8 @@ func TestProviderOptions_ErrorHandling(t *testing.T) {
 		result, err := provider.Execute(ctx, "test prompt", nil, nil, nil)
 
 		assert.Error(t, err)
-		assert.Nil(t, result)
+		require.NotNil(t, result)
+		assert.Equal(t, " ", result.Output)
 		assert.Contains(t, err.Error(), "opencode execution failed")
 	})
 
@@ -549,7 +553,8 @@ func TestProviderOptions_ErrorHandling(t *testing.T) {
 		result, err := provider.Execute(ctx, "test prompt", nil, nil, nil)
 
 		assert.Error(t, err)
-		assert.Nil(t, result)
+		require.NotNil(t, result)
+		assert.Equal(t, " ", result.Output)
 		assert.Contains(t, err.Error(), "copilot execution failed")
 	})
 }

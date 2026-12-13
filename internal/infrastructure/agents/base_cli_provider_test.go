@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"testing"
 
 	"github.com/awf-project/cli/internal/domain/ports"
@@ -13,6 +14,22 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+type capturedCommandFailureExecutor struct {
+	*mocks.MockCLIExecutor
+	stdout []byte
+	stderr []byte
+	err    error
+}
+
+func (e *capturedCommandFailureExecutor) Run(
+	_ context.Context,
+	_ string,
+	_, _ io.Writer,
+	_ ...string,
+) ([]byte, []byte, error) {
+	return e.stdout, e.stderr, e.err
+}
 
 func TestCombineOutput_HappyPath(t *testing.T) {
 	tests := []struct {
@@ -229,6 +246,226 @@ func TestBaseCLIProvider_Execute_ErrorHandling(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestBaseCLIProviderPreExecutionEnvironmentFailureReturnsNilResult(t *testing.T) {
+	// Hide the mock's optional RunWithEnv method to exercise a basic executor.
+	type basicExecutor struct{ ports.CLIExecutor }
+
+	const unsupportedEnvironmentError = "CLI executor does not support provider environment overrides or working directories"
+
+	hooks := cliProviderHooks{
+		buildExecuteArgs: func(prompt string, options map[string]any) ([]string, error) {
+			return []string{"--prompt", prompt}, nil
+		},
+		buildConversationArgs: func(state *workflow.ConversationState, prompt string, options map[string]any) ([]string, error) {
+			return []string{"--prompt", prompt}, nil
+		},
+		extractSessionID: func(string) (string, error) {
+			return "", nil
+		},
+	}
+	options := map[string]any{workflow.WorkingDirKey: "/tmp/provider-working-dir"}
+
+	t.Run("simple execution", func(t *testing.T) {
+		executor := mocks.NewMockCLIExecutor()
+		provider := newBaseCLIProvider("test", "test-binary", basicExecutor{executor}, nil, hooks)
+
+		result, rawOutput, err := provider.execute(context.Background(), "test prompt", options, nil, nil)
+
+		require.ErrorContains(t, err, unsupportedEnvironmentError)
+		assert.Nil(t, result)
+		assert.Empty(t, rawOutput)
+		assert.Empty(t, executor.GetCalls())
+	})
+
+	t.Run("conversation execution", func(t *testing.T) {
+		executor := mocks.NewMockCLIExecutor()
+		provider := newBaseCLIProvider("test", "test-binary", basicExecutor{executor}, nil, hooks)
+		state := &workflow.ConversationState{Turns: []workflow.Turn{}}
+
+		result, rawOutput, err := provider.executeConversation(context.Background(), state, "test prompt", options, nil, nil)
+
+		require.ErrorContains(t, err, unsupportedEnvironmentError)
+		assert.Nil(t, result)
+		assert.Empty(t, rawOutput)
+		assert.Empty(t, executor.GetCalls())
+	})
+}
+
+func TestBaseCLIProviderPreservesReportedCostOnCommandFailure(t *testing.T) {
+	tests := []struct {
+		name string
+		cost float64
+	}{
+		{name: "positive cost", cost: 0.125},
+		{name: "reported zero cost", cost: 0},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			commandErr := errors.New("exit status 23")
+			executor := &capturedCommandFailureExecutor{
+				MockCLIExecutor: mocks.NewMockCLIExecutor(),
+				stdout:          []byte("provider output"),
+				stderr:          []byte("provider status"),
+				err:             commandErr,
+			}
+			cost := tt.cost
+			log := mocks.NewMockLogger()
+			hooks := cliProviderHooks{
+				buildExecuteArgs: func(prompt string, options map[string]any) ([]string, error) {
+					return []string{"--prompt", prompt}, nil
+				},
+				extractTokenUsage: func(rawOutput string) *tokenUsage {
+					assert.Equal(t, "provider outputprovider status", rawOutput)
+					return &tokenUsage{TotalTokens: 17, CostUSD: &cost}
+				},
+			}
+			provider := newBaseCLIProvider("test", "test-binary", executor, log, hooks)
+
+			result, rawOutput, err := provider.execute(context.Background(), "private prompt", nil, nil, nil)
+
+			require.Error(t, err)
+			assert.ErrorIs(t, err, commandErr)
+			assert.Equal(t, "test execution failed: exit status 23", err.Error())
+			require.NotNil(t, result)
+			assert.Equal(t, "test", result.Provider)
+			assert.Equal(t, "provider outputprovider status", result.Output)
+			assert.Equal(t, "provider outputprovider status", result.RawOutput)
+			assert.Equal(t, "provider outputprovider status", rawOutput)
+			assert.Equal(t, 17, result.Tokens)
+			assert.False(t, result.TokensEstimated)
+			require.Same(t, &cost, result.CostUSD)
+			assert.Equal(t, tt.cost, *result.CostUSD)
+			assert.Empty(t, log.GetMessages())
+		})
+	}
+}
+
+func TestBaseCLIProviderSkipsTokenEstimationOnCommandFailure(t *testing.T) {
+	const diagnostic = "\x1b[2JWelcome to the CLI\x1b[0m\nAccess denied"
+	executor := &capturedCommandFailureExecutor{
+		MockCLIExecutor: mocks.NewMockCLIExecutor(),
+		stderr:          []byte(diagnostic),
+		err:             context.DeadlineExceeded,
+	}
+	hooks := cliProviderHooks{
+		buildExecuteArgs: func(prompt string, _ map[string]any) ([]string, error) {
+			return []string{"--prompt", prompt}, nil
+		},
+		buildConversationArgs: func(_ *workflow.ConversationState, prompt string, _ map[string]any) ([]string, error) {
+			return []string{"--prompt", prompt}, nil
+		},
+		extractSessionID: func(string) (string, error) { return "", nil },
+	}
+	provider := newBaseCLIProvider("test", "test-binary", executor, nil, hooks)
+
+	t.Run("agent", func(t *testing.T) {
+		result, rawOutput, err := provider.execute(context.Background(), "test prompt", nil, nil, nil)
+
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.NotNil(t, result)
+		assert.Equal(t, diagnostic, rawOutput)
+		assert.Zero(t, result.Tokens)
+		assert.False(t, result.TokensEstimated)
+		assert.Nil(t, result.CostUSD)
+	})
+
+	t.Run("conversation", func(t *testing.T) {
+		state := &workflow.ConversationState{}
+		result, rawOutput, err := provider.executeConversation(context.Background(), state, "test prompt", nil, nil, nil)
+
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.NotNil(t, result)
+		assert.Equal(t, diagnostic, rawOutput)
+		assert.Zero(t, result.TokensInput)
+		assert.Zero(t, result.TokensOutput)
+		assert.Zero(t, result.TokensTotal)
+		assert.False(t, result.TokensEstimated)
+		assert.Nil(t, result.CostUSD)
+		require.NotNil(t, result.State)
+		require.Len(t, result.State.Turns, 2)
+		assert.Zero(t, result.State.Turns[1].Tokens)
+	})
+}
+
+func TestBaseCLIProviderOmitsCostWhenFailureReportsNone(t *testing.T) {
+	commandErr := errors.New("exit status 1")
+	executor := &capturedCommandFailureExecutor{
+		MockCLIExecutor: mocks.NewMockCLIExecutor(),
+		stdout:          []byte("provider output without cost"),
+		err:             commandErr,
+	}
+	hooks := cliProviderHooks{
+		buildExecuteArgs: func(prompt string, options map[string]any) ([]string, error) {
+			return []string{"--prompt", prompt}, nil
+		},
+		extractTokenUsage: func(string) *tokenUsage {
+			return &tokenUsage{TotalTokens: 9}
+		},
+	}
+	provider := newBaseCLIProvider("test", "test-binary", executor, nil, hooks)
+
+	result, rawOutput, err := provider.execute(context.Background(), "test prompt", nil, nil, nil)
+
+	require.Error(t, err)
+	assert.ErrorIs(t, err, commandErr)
+	require.NotNil(t, result)
+	assert.Equal(t, "provider output without cost", rawOutput)
+	assert.Equal(t, "provider output without cost", result.Output)
+	assert.Equal(t, 9, result.Tokens)
+	assert.Nil(t, result.CostUSD)
+}
+
+func TestBaseCLIProviderConversationPreservesReportedCostOnCommandFailure(t *testing.T) {
+	commandErr := errors.New("exit status 7")
+	executor := &capturedCommandFailureExecutor{
+		MockCLIExecutor: mocks.NewMockCLIExecutor(),
+		stdout:          []byte("assistant reply"),
+		stderr:          []byte("provider status"),
+		err:             commandErr,
+	}
+	cost := 0.375
+	hooks := cliProviderHooks{
+		buildConversationArgs: func(state *workflow.ConversationState, prompt string, options map[string]any) ([]string, error) {
+			return []string{"--prompt", prompt}, nil
+		},
+		extractTextContent: func(string) string {
+			return "assistant reply"
+		},
+		extractTokenUsage: func(rawOutput string) *tokenUsage {
+			assert.Equal(t, "assistant replyprovider status", rawOutput)
+			return &tokenUsage{InputTokens: 11, OutputTokens: 5, TotalTokens: 16, CostUSD: &cost}
+		},
+		extractSessionID: func(string) (string, error) {
+			return "session-from-failed-command", nil
+		},
+	}
+	provider := newBaseCLIProvider("test", "test-binary", executor, nil, hooks)
+	state := &workflow.ConversationState{Turns: []workflow.Turn{}}
+
+	result, rawOutput, err := provider.executeConversation(
+		context.Background(), state, "private conversation prompt", nil, nil, nil,
+	)
+
+	require.Error(t, err)
+	assert.ErrorIs(t, err, commandErr)
+	assert.Equal(t, "test execution failed: exit status 7", err.Error())
+	require.NotNil(t, result)
+	assert.Equal(t, "assistant replyprovider status", rawOutput)
+	assert.Equal(t, "assistant reply", result.Output)
+	assert.Equal(t, "assistant replyprovider status", result.RawOutput)
+	assert.Equal(t, 11, result.TokensInput)
+	assert.Equal(t, 5, result.TokensOutput)
+	assert.Equal(t, 16, result.TokensTotal)
+	assert.False(t, result.TokensEstimated)
+	require.Same(t, &cost, result.CostUSD)
+	assert.Equal(t, cost, *result.CostUSD)
+	require.NotNil(t, result.State)
+	assert.Equal(t, "session-from-failed-command", result.State.SessionID)
+	assert.Len(t, result.State.Turns, 2)
+	assert.Empty(t, state.Turns)
 }
 
 func TestBaseCLIProvider_Execute_ContextCancellation(t *testing.T) {

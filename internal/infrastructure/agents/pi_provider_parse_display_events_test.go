@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/awf-project/cli/internal/domain/workflow"
+	"github.com/awf-project/cli/internal/testutil/mocks"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -100,19 +101,67 @@ func TestPiProvider_ExtractSessionID(t *testing.T) {
 }
 
 func TestPiProvider_ExtractTokenUsage(t *testing.T) {
-	p := NewPiProvider()
+	log := mocks.NewMockLogger()
+	p := NewPiProviderWithOptions(WithPiLogger(log))
 
 	usage := p.extractPiTokenUsage(string(piOutput(piSessionLine, piToolCallLine, piAnswerLine)))
 	require.NotNil(t, usage)
-	assert.Equal(t, tokenUsage{InputTokens: 350, OutputTokens: 30, TotalTokens: 380, CostUSD: 0.003}, roundedUsage(*usage))
+	require.NotNil(t, usage.CostUSD)
+	assert.Equal(t, 350, usage.InputTokens)
+	assert.Equal(t, 30, usage.OutputTokens)
+	assert.Equal(t, 380, usage.TotalTokens)
+	assert.InDelta(t, 0.003, *roundedUsage(*usage).CostUSD, 1e-9)
 
 	assert.Nil(t, p.extractPiTokenUsage(string(piOutput(piSessionLine, piUserEndLine))))
 	assert.Nil(t, p.extractPiTokenUsage(`{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"stop"}}`))
+
+	tests := []struct {
+		name     string
+		costJSON string
+		wantCost *float64
+	}{
+		{name: "unreported"},
+		{name: "null cost", costJSON: `,"cost":null`},
+		{name: "ill-typed cost", costJSON: `,"cost":"bad"`},
+		{name: "out-of-range total", costJSON: `,"cost":{"total":1e1000}`},
+		{name: "reported zero", costJSON: `,"cost":{"total":0}`, wantCost: float64Ptr(0)},
+		{name: "reported positive", costJSON: `,"cost":{"total":0.002}`, wantCost: float64Ptr(0.002)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			output := `{"type":"message_end","message":{"role":"assistant","content":[],"usage":{"input":2,"output":1,"totalTokens":3` + tt.costJSON + `},"stopReason":"stop"}}`
+			usage := p.extractPiTokenUsage(output)
+			require.NotNil(t, usage)
+			assertOptionalCost(t, tt.wantCost, usage.CostUSD)
+		})
+	}
+
+	malformedCostMessage := `{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"cost-independent answer"}],"usage":{"input":7,"output":2,"totalTokens":9,"cost":{"total":"bad"}},"stopReason":"stop"}}`
+	assert.Equal(t, "cost-independent answer", p.extractPiTextContent(malformedCostMessage))
+	usage = p.extractPiTokenUsage(malformedCostMessage)
+	require.NotNil(t, usage)
+	assert.Equal(t, 7, usage.InputTokens)
+	assert.Equal(t, 2, usage.OutputTokens)
+	assert.Equal(t, 9, usage.TotalTokens)
+	assert.Nil(t, usage.CostUSD)
+
+	pricedMessage := `{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"priced answer"}],"usage":{"input":5,"output":3,"totalTokens":8,"cost":{"total":0.004}},"stopReason":"stop"}}`
+	usage = p.extractPiTokenUsage(string(piOutput(malformedCostMessage, pricedMessage)))
+	require.NotNil(t, usage)
+	assert.Equal(t, 12, usage.InputTokens)
+	assert.Equal(t, 5, usage.OutputTokens)
+	assert.Equal(t, 17, usage.TotalTokens)
+	require.NotNil(t, usage.CostUSD)
+	assert.InDelta(t, 0.004, *usage.CostUSD, 1e-9)
+	assert.Empty(t, log.GetMessages(), "invalid cost data must not expose provider output through logs")
 }
 
 // roundedUsage removes float noise from summed costs before comparison.
 func roundedUsage(u tokenUsage) tokenUsage {
-	u.CostUSD = float64(int(u.CostUSD*1e6+0.5)) / 1e6
+	if u.CostUSD != nil {
+		cost := float64(int(*u.CostUSD*1e6+0.5)) / 1e6
+		u.CostUSD = &cost
+	}
 	return u
 }
 

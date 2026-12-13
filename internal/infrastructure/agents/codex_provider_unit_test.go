@@ -384,7 +384,8 @@ func TestCodexProvider_Execute_CLIErrors(t *testing.T) {
 
 			assert.Error(t, err)
 			assert.Contains(t, err.Error(), tt.wantErr)
-			assert.Nil(t, result)
+			require.NotNil(t, result)
+			assert.Equal(t, " ", result.Output)
 		})
 	}
 }
@@ -805,7 +806,8 @@ func TestCodexProvider_ExecuteConversation_CLIErrors(t *testing.T) {
 
 			assert.Error(t, err)
 			assert.Contains(t, err.Error(), tt.wantErr)
-			assert.Nil(t, result)
+			require.NotNil(t, result)
+			assert.Equal(t, " ", result.Output)
 		})
 	}
 }

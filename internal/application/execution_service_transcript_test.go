@@ -186,35 +186,56 @@ func TestExecutionService_EmitTranscriptStepStarted_ConstructsEvent(t *testing.T
 
 // TestExecutionService_EmitTranscriptStepCompleted_ConstructsEvent verifies step.completed event.
 func TestExecutionService_EmitTranscriptStepCompleted_ConstructsEvent(t *testing.T) {
-	svc := newTestExecutionService()
-	recorder := &fakeRecorder{}
-	svc.SetRecorder(recorder)
+	zero := 0.0
+	positive := 0.0042
+	for _, tt := range []struct {
+		name   string
+		status workflow.ExecutionStatus
+		err    string
+		cost   *float64
+	}{
+		{name: "completed with unreported cost", status: workflow.StatusCompleted},
+		{name: "completed with reported zero", status: workflow.StatusCompleted, cost: &zero},
+		{name: "completed with reported positive cost", status: workflow.StatusCompleted, cost: &positive},
+		{name: "failed with unreported cost", status: workflow.StatusFailed, err: "step failed"},
+		{name: "failed with reported zero", status: workflow.StatusFailed, err: "step failed", cost: &zero},
+		{name: "failed with reported positive cost", status: workflow.StatusFailed, err: "step failed", cost: &positive},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := newTestExecutionService()
+			recorder := &fakeRecorder{}
+			svc.SetRecorder(recorder)
 
-	ctx := context.Background()
-	execCtx := workflow.NewExecutionContext("wf-789", "test-workflow")
-	step := &workflow.Step{
-		Name: "finished-step",
-		Type: "command",
+			execCtx := workflow.NewExecutionContext("wf-789", "test-workflow")
+			step := &workflow.Step{Name: "finished-step", Type: "command"}
+			execCtx.SetStepState(step.Name, workflow.StepState{
+				Name: step.Name, Status: tt.status, Error: tt.err, CostUSD: tt.cost,
+			})
+
+			emitTranscriptStepCompletedHelper(svc, context.Background(), execCtx, step)
+
+			require.Len(t, recorder.events, 1)
+			event := recorder.events[0]
+			assert.Equal(t, transcript.EventTypeStepCompleted, event.Type)
+			assert.Equal(t, "wf-789", event.RunID)
+			assert.Equal(t, "finished-step", event.Path)
+			assert.NotZero(t, event.Timestamp)
+
+			payload, ok := event.Payload.(*transcript.StepPayload)
+			require.True(t, ok)
+			assert.Equal(t, "finished-step", payload.Name)
+			assert.Equal(t, "command", payload.Kind)
+			assert.Equal(t, string(tt.status), payload.Status)
+			assert.Equal(t, tt.err, payload.Error)
+			if tt.cost == nil {
+				assert.Nil(t, payload.CostUSD)
+				return
+			}
+			require.NotNil(t, payload.CostUSD, "the provider-reported price must remain present")
+			assert.Same(t, tt.cost, payload.CostUSD, "the transcript must retain the state cost pointer")
+			assert.InDelta(t, *tt.cost, *payload.CostUSD, 1e-9, "the step price must reach the transcript")
+		})
 	}
-
-	execCtx.SetStepState(step.Name, workflow.StepState{
-		Name:    step.Name,
-		Status:  workflow.StatusCompleted,
-		CostUSD: 0.0042,
-	})
-
-	emitTranscriptStepCompletedHelper(svc, ctx, execCtx, step)
-
-	// Verify event was recorded
-	require.Len(t, recorder.events, 1)
-	event := recorder.events[0]
-
-	assert.Equal(t, transcript.EventTypeStepCompleted, event.Type)
-	assert.Equal(t, "wf-789", event.RunID)
-
-	payload, ok := event.Payload.(*transcript.StepPayload)
-	require.True(t, ok)
-	assert.InDelta(t, 0.0042, payload.CostUSD, 1e-9, "the step price must reach the transcript")
 }
 
 // TestExecutionService_EmitTranscriptAgentMessage_CarriesPromptAndSystemPrompt verifies message.user event.

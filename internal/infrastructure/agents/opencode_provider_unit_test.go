@@ -207,7 +207,8 @@ func TestOpenCodeProvider_Execute_CLIErrors(t *testing.T) {
 			result, err := provider.Execute(context.Background(), "test prompt", nil, nil, nil)
 
 			assert.Error(t, err)
-			assert.Nil(t, result)
+			require.NotNil(t, result)
+			assert.Equal(t, " ", result.Output)
 			assert.Contains(t, err.Error(), tt.wantErr)
 		})
 	}
@@ -810,8 +811,65 @@ func TestOpenCodeProvider_Execute_JSONFormat_NDJSONStreamEvents(t *testing.T) {
 	require.NotNil(t, result)
 	assert.Equal(t, agentJSON, result.Output)
 	// The provider reports what the turn cost; callers surface it as the step price.
-	assert.InDelta(t, 0.001, result.CostUSD, 1e-9)
+	require.NotNil(t, result.CostUSD)
+	assert.InDelta(t, 0.001, *result.CostUSD, 1e-9)
 
 	var parsed any
 	require.NoError(t, json.Unmarshal([]byte(result.Output), &parsed))
+}
+
+func TestExtractOpenCodeTokenUsageAggregatesStepFinishCosts(t *testing.T) {
+	log := mocks.NewMockLogger()
+	provider := NewOpenCodeProviderWithOptions(WithOpenCodeLogger(log))
+
+	t.Run("out-of-range cost preserves tokens", func(t *testing.T) {
+		usage := provider.extractOpenCodeTokenUsage(
+			`{"type":"step_finish","part":{"tokens":{"input":6,"output":4,"total":10},"cost":1e1000}}`,
+		)
+
+		require.NotNil(t, usage)
+		assert.Equal(t, 6, usage.InputTokens)
+		assert.Equal(t, 4, usage.OutputTokens)
+		assert.Equal(t, 10, usage.TotalTokens)
+		assert.Nil(t, usage.CostUSD)
+	})
+
+	output := strings.Join([]string{
+		`{"type":"step_finish","part":{"tokens":{"input":1,"output":1,"total":2},"cost":0.001}}`,
+		`{"type":"step_finish","part":{"tokens":{"input":2,"output":1,"total":3}}}`,
+		`{"type":"step_finish","part":{"tokens":{"input":3,"output":1,"total":4},"cost":"invalid"}}`,
+		`{"type":"step_finish","part":{"tokens":{"input":4,"output":1,"total":5},"cost":0}}`,
+		`{"type":"step_finish","part":{"tokens":{"input":5,"output":1,"total":6},"cost":0.002}}`,
+	}, "\n")
+
+	usage := provider.extractOpenCodeTokenUsage(output)
+
+	require.NotNil(t, usage)
+	require.NotNil(t, usage.CostUSD)
+	assert.InDelta(t, 0.003, *usage.CostUSD, 1e-9)
+	assert.Empty(t, log.GetMessages(), "invalid cost data must not expose provider output through logs")
+}
+
+func TestOpenCodeProvider_ExtractTokenUsageCostPresence(t *testing.T) {
+	provider := NewOpenCodeProvider()
+	tests := []struct {
+		name     string
+		costJSON string
+		wantCost *float64
+	}{
+		{name: "unreported"},
+		{name: "non-numeric", costJSON: `,"cost":"bad"`},
+		{name: "reported zero", costJSON: `,"cost":0`, wantCost: float64Ptr(0)},
+		{name: "reported positive", costJSON: `,"cost":0.001`, wantCost: float64Ptr(0.001)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			usage := provider.extractOpenCodeTokenUsage(
+				`{"type":"step_finish","part":{"tokens":{"input":6,"output":4,"total":10}` + tt.costJSON + `}}`,
+			)
+			require.NotNil(t, usage)
+			assertOptionalCost(t, tt.wantCost, usage.CostUSD)
+		})
+	}
 }

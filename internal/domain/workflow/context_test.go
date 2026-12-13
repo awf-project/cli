@@ -311,6 +311,51 @@ func TestStepStateFields(t *testing.T) {
 	}
 }
 
+func TestStepStateCostPresenceJSON(t *testing.T) {
+	zero := 0.0
+	positive := 0.0123
+	tests := []struct {
+		name        string
+		cost        *float64
+		wantPresent bool
+	}{
+		{name: "unreported cost is omitted", cost: nil, wantPresent: false},
+		{name: "reported zero is preserved", cost: &zero, wantPresent: true},
+		{name: "reported positive cost is preserved", cost: &positive, wantPresent: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			encoded, err := json.Marshal(workflow.StepState{CostUSD: tt.cost})
+			require.NoError(t, err)
+
+			var fields map[string]any
+			require.NoError(t, json.Unmarshal(encoded, &fields))
+			_, present := fields["CostUSD"]
+			assert.Equal(t, tt.wantPresent, present)
+
+			var decoded workflow.StepState
+			require.NoError(t, json.Unmarshal(encoded, &decoded))
+			if tt.cost == nil {
+				assert.Nil(t, decoded.CostUSD)
+				return
+			}
+
+			require.NotNil(t, decoded.CostUSD)
+			assert.InDelta(t, *tt.cost, *decoded.CostUSD, 1e-9)
+		})
+	}
+
+	const legacy = `{"Name":"legacy-step","Status":"failed","Error":"provider failed","CostUSD":0.0042}`
+	var decoded workflow.StepState
+	require.NoError(t, json.Unmarshal([]byte(legacy), &decoded))
+	require.NotNil(t, decoded.CostUSD)
+	assert.InDelta(t, 0.0042, *decoded.CostUSD, 1e-9)
+	assert.Equal(t, "legacy-step", decoded.Name)
+	assert.Equal(t, workflow.StatusFailed, decoded.Status)
+	assert.Equal(t, "provider failed", decoded.Error)
+}
+
 func TestLoopContext_JSONSerialize_SingleLevel(t *testing.T) {
 	ctx := &workflow.LoopContext{
 		Item:   "test-item",

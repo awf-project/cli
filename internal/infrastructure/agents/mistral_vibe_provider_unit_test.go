@@ -455,7 +455,8 @@ func TestMistralVibeProvider_ExecutorErrorsArePrefixedAndPreserveOriginalError(t
 	result, err := provider.Execute(context.Background(), "hello", nil, nil, nil)
 
 	require.Error(t, err)
-	assert.Nil(t, result)
+	require.NotNil(t, result)
+	assert.Empty(t, result.Output)
 	assert.Equal(t, "mistral_vibe execution failed: exit status 42", err.Error())
 	assert.ErrorIs(t, err, originalErr)
 }

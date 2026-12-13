@@ -243,12 +243,11 @@ func TestProjectPayload_StepPayload(t *testing.T) {
 // per-step output without an ExecutionContext.
 func TestProjectPayload_StepPayload_CarriesOutput(t *testing.T) {
 	payload := &transcript.StepPayload{
-		Name:    "greet",
-		Kind:    "command",
-		Result:  true,
-		Output:  "Hello, World!\n",
-		Stderr:  "warning: deprecated\n",
-		CostUSD: 0.0123,
+		Name:   "greet",
+		Kind:   "command",
+		Result: true,
+		Output: "Hello, World!\n",
+		Stderr: "warning: deprecated\n",
 	}
 
 	result := projectPayload(payload)
@@ -259,7 +258,59 @@ func TestProjectPayload_StepPayload_CarriesOutput(t *testing.T) {
 	assert.True(t, enriched.HadOutput)
 	assert.Equal(t, "Hello, World!\n", enriched.Output)
 	assert.Equal(t, "warning: deprecated\n", enriched.Stderr)
-	assert.InDelta(t, 0.0123, enriched.CostUSD, 1e-9)
+}
+
+func TestProjectPayload_StepPayloadPreservesCostPresence(t *testing.T) {
+	zero := 0.0
+	positive := 0.0123
+	for _, tt := range []struct {
+		name   string
+		status string
+		err    string
+		cost   *float64
+	}{
+		{name: "completed with unreported cost", status: "completed"},
+		{name: "completed with reported zero", status: "completed", cost: &zero},
+		{name: "completed with reported positive cost", status: "completed", cost: &positive},
+		{name: "failed with unreported cost", status: "failed", err: "step failed"},
+		{name: "failed with reported zero", status: "failed", err: "step failed", cost: &zero},
+		{name: "failed with reported positive cost", status: "failed", err: "step failed", cost: &positive},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			timestamp := time.Date(2024, 1, 1, 12, 0, 0, 0, time.UTC)
+			projected, err := ProjectEvent(transcript.ExchangeEvent{
+				Seq:         17,
+				RunID:       "run-cost",
+				ParentRunID: "parent-cost",
+				Type:        transcript.EventTypeStepCompleted,
+				Timestamp:   timestamp,
+				Payload: &transcript.StepPayload{
+					Name: "greet", Status: tt.status, Error: tt.err, CostUSD: tt.cost,
+				},
+			})
+
+			require.NoError(t, err)
+			assert.Equal(t, ports.EventStepCompleted, projected.Kind)
+			assert.Equal(t, uint64(17), projected.Seq)
+			assert.Equal(t, "run-cost", projected.RunID)
+			assert.Equal(t, "parent-cost", projected.ParentRunID)
+			assert.Equal(t, timestamp, projected.Timestamp)
+
+			enriched, ok := projected.Payload.(*ports.EnrichedStepPayload)
+			require.True(t, ok)
+			assert.Equal(t, "greet", enriched.StepName)
+			assert.Equal(t, tt.status, enriched.Status)
+			assert.Equal(t, tt.err, enriched.Error)
+			if tt.cost == nil {
+				assert.Nil(t, enriched.CostUSD)
+				return
+			}
+
+			require.NotNil(t, enriched.CostUSD)
+			assert.Same(t, tt.cost, enriched.CostUSD, "the facade must retain the transcript cost pointer")
+			assert.InDelta(t, *tt.cost, *enriched.CostUSD, 1e-9)
+		})
+	}
 }
 
 func TestProjectPayload_MessagePayload(t *testing.T) {

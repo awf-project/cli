@@ -85,14 +85,14 @@ func isValidGeminiModel(model string) bool {
 
 func (p *GeminiProvider) Execute(ctx context.Context, prompt string, options map[string]any, stdout, stderr io.Writer) (*workflow.AgentResult, error) {
 	result, rawOutput, err := p.base.execute(ctx, prompt, options, stdout, stderr)
-	if err != nil {
+	if result == nil {
 		return nil, err
 	}
 
 	// CLI is forced to stream-json, so stdout interleaves init/message/result
 	// events. Aggregate assistant content unconditionally — leaving NDJSON in
 	// state.Output breaks any downstream JSON post-processing.
-	if extracted := extractDisplayTextFromEvents(rawOutput, p.parseGeminiDisplayEvents); extracted != "" {
+	if extracted, found := p.extractGeminiAssistantText(rawOutput); found {
 		result.Output = extracted
 		if result.TokensEstimated {
 			tokens, _ := p.base.tokenizer.CountTokens(extracted) //nolint:errcheck // ApproximationTokenizer never errors with a valid ratio
@@ -107,15 +107,42 @@ func (p *GeminiProvider) Execute(ctx context.Context, prompt string, options map
 		}
 	}
 
-	return result, nil
+	return result, err
 }
 
 func (p *GeminiProvider) ExecuteConversation(ctx context.Context, state *workflow.ConversationState, prompt string, options map[string]any, stdout, stderr io.Writer) (*workflow.ConversationResult, error) {
-	result, _, err := p.base.executeConversation(ctx, state, prompt, options, stdout, stderr)
-	if err != nil {
+	result, rawOutput, err := p.base.executeConversation(ctx, state, prompt, options, stdout, stderr)
+	if result == nil {
 		return nil, err
 	}
-	return result, nil
+	if output, found := p.extractGeminiAssistantText(rawOutput); found {
+		p.base.applyConversationAssistantOutput(result, output)
+	}
+	return result, err
+}
+
+func (p *GeminiProvider) extractGeminiAssistantText(output string) (string, bool) {
+	var result strings.Builder
+	found := false
+	for line := range strings.SplitSeq(output, "\n") {
+		if line == "" {
+			continue
+		}
+		var evt map[string]any
+		if json.Unmarshal([]byte(line), &evt) != nil || evt["type"] != "message" || evt["role"] != "assistant" {
+			continue
+		}
+		content, ok := evt["content"].(string)
+		if !ok {
+			continue
+		}
+		found = true
+		if result.Len() > 0 {
+			result.WriteRune('\n')
+		}
+		result.WriteString(content)
+	}
+	return result.String(), found
 }
 
 func (p *GeminiProvider) Name() string {

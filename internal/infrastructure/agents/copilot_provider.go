@@ -66,25 +66,28 @@ func (p *CopilotProvider) newBase() *baseCLIProvider {
 
 func (p *CopilotProvider) Execute(ctx context.Context, prompt string, options map[string]any, stdout, stderr io.Writer) (*workflow.AgentResult, error) {
 	result, rawOutput, err := p.base.execute(ctx, prompt, options, stdout, stderr)
-	if err != nil {
+	if result == nil {
 		return nil, err
 	}
-	if extracted := p.extractCopilotTextContent(rawOutput); extracted != "" {
+	if extracted, found := p.extractCopilotAssistantText(rawOutput); found {
 		result.Output = extracted
 		if result.TokensEstimated {
 			tokens, _ := p.base.tokenizer.CountTokens(extracted) //nolint:errcheck // ApproximationTokenizer never errors with a valid ratio
 			result.Tokens = tokens
 		}
 	}
-	return result, nil
+	return result, err
 }
 
 func (p *CopilotProvider) ExecuteConversation(ctx context.Context, state *workflow.ConversationState, prompt string, options map[string]any, stdout, stderr io.Writer) (*workflow.ConversationResult, error) {
-	result, _, err := p.base.executeConversation(ctx, state, prompt, options, stdout, stderr)
-	if err != nil {
+	result, rawOutput, err := p.base.executeConversation(ctx, state, prompt, options, stdout, stderr)
+	if result == nil {
 		return nil, err
 	}
-	return result, nil
+	if output, found := p.extractCopilotAssistantText(rawOutput); found {
+		p.base.applyConversationAssistantOutput(result, output)
+	}
+	return result, err
 }
 
 func (p *CopilotProvider) Name() string {
@@ -364,7 +367,16 @@ func writeCopilotMCPWrapper(internalConfigPath string) (path string, cleanup fun
 // extractCopilotTextContent scans JSONL output for the last assistant.message event
 // and returns its data.content field. Falls back to raw output when not found.
 func (p *CopilotProvider) extractCopilotTextContent(output string) string {
+	content, found := p.extractCopilotAssistantText(output)
+	if found && content != "" {
+		return content
+	}
+	return output
+}
+
+func (p *CopilotProvider) extractCopilotAssistantText(output string) (string, bool) {
 	var lastContent string
+	found := false
 	for line := range strings.SplitSeq(output, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
@@ -376,14 +388,12 @@ func (p *CopilotProvider) extractCopilotTextContent(output string) string {
 		}
 		if t, ok := evt["type"].(string); ok && t == "assistant.message" {
 			if data, ok := evt["data"].(map[string]any); ok {
-				if content, ok := data["content"].(string); ok && content != "" {
+				if content, ok := data["content"].(string); ok {
 					lastContent = content
+					found = true
 				}
 			}
 		}
 	}
-	if lastContent != "" {
-		return lastContent
-	}
-	return output
+	return lastContent, found
 }

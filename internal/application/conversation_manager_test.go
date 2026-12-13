@@ -185,6 +185,156 @@ func TestConversationManager_ExecuteConversation_MultiTurn(t *testing.T) {
 	assert.GreaterOrEqual(t, len(result.State.Turns), 3)
 }
 
+func TestConversationManagerAccumulatesNewTurnCosts(t *testing.T) {
+	costs := []float64{0.0012, 0.0034}
+	call := 0
+	provider := newMockAgentProvider("claude")
+	provider.conversationFunc = func(_ context.Context, state *workflow.ConversationState, _ string, _ map[string]any, _, _ io.Writer) (*workflow.ConversationResult, error) {
+		cost := costs[call]
+		call++
+		return &workflow.ConversationResult{Provider: "claude", State: state, CostUSD: &cost}, nil
+	}
+
+	result, err := executeConversationCostScenario(t, provider, []string{"follow up", ""}, nil, nil)
+
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.NotNil(t, result.CostUSD)
+	assert.InDelta(t, 0.0046, *result.CostUSD, 1e-9)
+	assert.Equal(t, 2, call)
+}
+
+func TestConversationManagerExcludesContinuedHistoryCost(t *testing.T) {
+	priorCost := 0.75
+	newCost := 0.0025
+	priorConversation := &workflow.ConversationState{
+		SessionID:   "prior-session",
+		Turns:       []workflow.Turn{{Role: workflow.TurnRoleAssistant, Content: "original turn"}},
+		TotalTurns:  1,
+		TotalTokens: 20,
+		StoppedBy:   workflow.StopReasonUserExit,
+	}
+	execCtx := workflow.NewExecutionContext("test-id", "test-workflow")
+	execCtx.SetStepState("prior", workflow.StepState{
+		Name:         "prior",
+		Status:       workflow.StatusCompleted,
+		Conversation: priorConversation,
+		CostUSD:      &priorCost,
+	})
+	provider := newMockAgentProvider("claude")
+	provider.conversationFunc = func(_ context.Context, state *workflow.ConversationState, _ string, _ map[string]any, _, _ io.Writer) (*workflow.ConversationResult, error) {
+		assert.Equal(t, priorConversation.SessionID, state.SessionID)
+		assert.Equal(t, priorConversation.TotalTurns, state.TotalTurns)
+		assert.Equal(t, priorConversation.TotalTokens, state.TotalTokens)
+		assert.Equal(t, workflow.StopReason(""), state.StoppedBy)
+		state.Turns[0].Content = "mutated clone"
+		return &workflow.ConversationResult{Provider: "claude", State: state, CostUSD: &newCost}, nil
+	}
+
+	result, err := executeConversationCostScenario(
+		t,
+		provider,
+		[]string{""},
+		&workflow.ConversationConfig{ContinueFrom: "prior"},
+		execCtx,
+	)
+
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.NotNil(t, result.CostUSD)
+	assert.InDelta(t, newCost, *result.CostUSD, 1e-9)
+	assert.Equal(t, "original turn", priorConversation.Turns[0].Content)
+	assert.Equal(t, workflow.StopReasonUserExit, priorConversation.StoppedBy)
+}
+
+func TestConversationManagerPreservesAccumulatedCostOnFailure(t *testing.T) {
+	providerErr := errors.New("provider failed after reporting usage")
+	failedTurnCost := 0.002
+	tests := []struct {
+		name       string
+		failedCost *float64
+		wantCost   float64
+	}{
+		{name: "cost-bearing failed turn", failedCost: &failedTurnCost, wantCost: 0.003},
+		{name: "nil failed turn result", wantCost: 0.001},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			firstCost := 0.001
+			call := 0
+			provider := newMockAgentProvider("claude")
+			provider.conversationFunc = func(_ context.Context, state *workflow.ConversationState, _ string, _ map[string]any, _, _ io.Writer) (*workflow.ConversationResult, error) {
+				call++
+				if call == 1 {
+					return &workflow.ConversationResult{Provider: "claude", State: state, CostUSD: &firstCost}, nil
+				}
+				if tt.failedCost == nil {
+					return nil, providerErr
+				}
+				return &workflow.ConversationResult{Provider: "claude", State: state, CostUSD: tt.failedCost}, providerErr
+			}
+
+			result, err := executeConversationCostScenario(t, provider, []string{"follow up"}, nil, nil)
+
+			require.Same(t, providerErr, err)
+			require.NotNil(t, result)
+			require.NotNil(t, result.CostUSD)
+			assert.InDelta(t, tt.wantCost, *result.CostUSD, 1e-9)
+			assert.Equal(t, 2, call)
+		})
+	}
+}
+
+func TestConversationManagerPreservesReportedZeroCost(t *testing.T) {
+	zero := 0.0
+	call := 0
+	provider := newMockAgentProvider("claude")
+	provider.conversationFunc = func(_ context.Context, state *workflow.ConversationState, _ string, _ map[string]any, _, _ io.Writer) (*workflow.ConversationResult, error) {
+		call++
+		return &workflow.ConversationResult{Provider: "claude", State: state, CostUSD: &zero}, nil
+	}
+
+	result, err := executeConversationCostScenario(t, provider, []string{"follow up", ""}, nil, nil)
+
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.NotNil(t, result.CostUSD)
+	assert.InDelta(t, 0.0, *result.CostUSD, 1e-9)
+	assert.Equal(t, 2, call)
+}
+
+func executeConversationCostScenario(
+	t *testing.T,
+	provider *mockAgentProvider,
+	inputs []string,
+	config *workflow.ConversationConfig,
+	execCtx *workflow.ExecutionContext,
+) (*workflow.ConversationResult, error) {
+	t.Helper()
+	registry := newMockAgentRegistry()
+	require.NoError(t, registry.Register(provider))
+	manager := application.NewConversationManager(&mockLogger{}, newMockResolver(), registry)
+	manager.SetUserInputReader(newMockUserInputReader(inputs...))
+	if config == nil {
+		config = &workflow.ConversationConfig{}
+	}
+	if execCtx == nil {
+		execCtx = workflow.NewExecutionContext("test-id", "test-workflow")
+	}
+	step := &workflow.Step{
+		Name:  "chat",
+		Type:  workflow.StepTypeAgent,
+		Agent: &workflow.AgentConfig{Provider: "claude", Prompt: "start"},
+	}
+	buildContext := func(*workflow.ExecutionContext) *interpolation.Context {
+		return interpolation.NewContext()
+	}
+	return manager.ExecuteConversation(
+		context.Background(), step, config, execCtx, buildContext, "", io.Discard, io.Discard,
+	)
+}
+
 func TestConversationManager_ExecuteConversation_Error_NoUserInputReader(t *testing.T) {
 	// Arrange
 	logger := &mockLogger{}
