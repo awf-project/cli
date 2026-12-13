@@ -39,6 +39,31 @@ func SplitCallWorkflowName(name string) (packName, workflowName string) {
 	return "", name
 }
 
+func (s *ExecutionService) finalizeFailedCall(
+	ctx context.Context,
+	step *workflow.Step,
+	execCtx *workflow.ExecutionContext,
+	state *workflow.StepState,
+	failureErr error,
+) (string, error) {
+	state.Status = workflow.StatusFailed
+	execCtx.SetStepState(step.Name, *state)
+
+	intCtx := s.buildInterpolationContext(execCtx)
+	if hookErr := s.hookExecutor.ExecuteHooks(ctx, step.Hooks.Post, intCtx, false); hookErr != nil {
+		s.logger.Warn("post-hook failed", "step", step.Name, "error", hookErr)
+	}
+
+	nextStep, transitionErr := s.resolveNextStep(step, intCtx, step.ContinueOnError)
+	if transitionErr != nil {
+		return "", transitionErr
+	}
+	if nextStep != "" || step.ContinueOnError {
+		return nextStep, nil
+	}
+	return "", failureErr
+}
+
 // executeCallWorkflowStep executes a call_workflow step that invokes another workflow as a sub-workflow.
 //
 //nolint:gocognit // Complexity 43: subworkflow execution handles input mapping, nested workflow loading, execution, output capture, error propagation. Subworkflow orchestration requires this.
@@ -111,7 +136,15 @@ func (s *ExecutionService) executeCallWorkflowStep(
 	// `requires:` block here, before its hooks and its steps run.
 	if s.workflowSvc != nil {
 		if err := s.workflowSvc.validateRequirements(ctx, subWf, ports.ValidateOptions{}); err != nil {
-			return "", fmt.Errorf("step %s: sub-workflow %q: %w", step.Name, config.Workflow, err)
+			failureErr := fmt.Errorf("step %s: sub-workflow %q: %w", step.Name, config.Workflow, err)
+			state := workflow.StepState{
+				Name:        step.Name,
+				Error:       failureErr.Error(),
+				StartedAt:   startTime,
+				CompletedAt: time.Now(),
+				Attempt:     1,
+			}
+			return s.finalizeFailedCall(ctx, step, execCtx, &state, failureErr)
 		}
 	}
 
@@ -231,24 +264,7 @@ func (s *ExecutionService) executeCallWorkflowStep(
 	}
 
 	if failureErr != nil {
-		state.Status = workflow.StatusFailed
-		execCtx.SetStepState(step.Name, state)
-
-		// Execute post-hooks even on failure.
-		intCtx = s.buildInterpolationContext(execCtx)
-		if hookErr := s.hookExecutor.ExecuteHooks(subCtx, step.Hooks.Post, intCtx, false); hookErr != nil {
-			s.logger.Warn("post-hook failed", "step", step.Name, "error", hookErr)
-		}
-
-		// Ordered transitions take priority over legacy error routing (ADR-001).
-		nextStep, transitionErr := s.resolveNextStep(step, intCtx, step.ContinueOnError)
-		if transitionErr != nil {
-			return "", transitionErr
-		}
-		if nextStep != "" || step.ContinueOnError {
-			return nextStep, nil
-		}
-		return "", failureErr
+		return s.finalizeFailedCall(subCtx, step, execCtx, &state, failureErr)
 	}
 
 	// Success
