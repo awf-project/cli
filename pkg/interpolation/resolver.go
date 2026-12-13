@@ -45,6 +45,7 @@ type StepStateData struct {
 	TokensInput     int            // input tokens (from provider JSON or estimation)
 	TokensOutput    int            // output tokens (from provider JSON or estimation)
 	TokensEstimated bool           // true if token counts are estimates, false if from provider
+	SessionID       string         // provider session of an agent step; empty for other steps
 	JSON            any            // explicit JSON output from output_format (map[string]any or []any)
 	Data            map[string]any // structured output from plugin custom step types
 }

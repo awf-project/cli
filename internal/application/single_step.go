@@ -182,12 +182,14 @@ func (s *ExecutionService) executeSingleOperation(
 	for key, value := range inputs {
 		execCtx.SetInput(key, value)
 	}
-	for name, state := range intCtx.States {
+	// Index the map instead of ranging over its values: StepStateData is larger
+	// than gocritic's copy threshold, and the copy buys nothing here.
+	for name := range intCtx.States {
 		execCtx.SetStepState(name, workflow.StepState{
 			Name:   name,
-			Status: workflow.ExecutionStatus(state.Status),
-			Output: state.Output,
-			Stderr: state.Stderr,
+			Status: workflow.ExecutionStatus(intCtx.States[name].Status),
+			Output: intCtx.States[name].Output,
+			Stderr: intCtx.States[name].Stderr,
 		})
 	}
 

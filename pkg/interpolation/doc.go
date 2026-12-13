@@ -31,7 +31,7 @@
 //
 // Context provides all variable namespaces for interpolation:
 //   - Context: Root context with all namespaces
-//   - StepStateData: Step execution results (output, stderr, exit_code, status, response, tokens_used)
+//   - StepStateData: Step execution results (output, stderr, exit_code, status, response, tokens_used, session_id)
 //   - WorkflowData: Workflow metadata (id, name, current_state, started_at, duration)
 //   - LoopData: Loop iteration state (item, index, first, last, length, parent)
 //   - ErrorData: Error information for error hooks (message, state, exit_code, type)
@@ -67,6 +67,7 @@
 //	{{states.step_name.Status}}    # execution status
 //	{{states.step_name.Response}}  # parsed JSON response (agent steps)
 //	{{states.step_name.TokensUsed}}    # total tokens used (agent steps)
+//	{{states.step_name.SessionID}}     # provider session id (agent steps with a conversation)
 //
 // ## Workflow Namespace
 //
