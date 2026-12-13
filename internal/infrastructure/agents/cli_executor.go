@@ -42,6 +42,16 @@ func (e *ExecCLIExecutor) RunWithEnv(ctx context.Context, name, workingDir strin
 		for key, value := range env {
 			cmd.Env = append(cmd.Env, key+"="+value)
 		}
+		// exec only derives PWD from Dir when it builds the environment itself; with an
+		// explicit Env the parent's PWD would survive, and tools that trust it (opencode
+		// does) would go back to the parent's directory.
+		if workingDir != "" {
+			pwd, absErr := filepath.Abs(workingDir)
+			if absErr != nil {
+				return nil, nil, fmt.Errorf("resolve working directory %s: %w", workingDir, absErr)
+			}
+			cmd.Env = append(cmd.Env, "PWD="+pwd)
+		}
 	}
 
 	// Process group management for clean termination

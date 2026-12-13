@@ -118,10 +118,12 @@ func TestOpenCodeProvider_ExecuteConversation_FirstTurnWithSystemPrompt(t *testi
 	require.Len(t, calls, 1)
 	assert.NotContains(t, calls[0].Args, "--system-prompt", "opencode has no --system-prompt flag")
 	assert.NotContains(t, calls[0].Args, "-c", "-c should not be used when there are no prior turns")
-	require.GreaterOrEqual(t, len(calls[0].Args), 2, "expected run <prompt> ... args")
+	require.GreaterOrEqual(t, len(calls[0].Args), 2, "expected run ... -- <prompt> args")
 	assert.Equal(t, "run", calls[0].Args[0])
-	assert.Contains(t, calls[0].Args[1], "You are a specialized code generator", "system prompt should be inlined in first-turn message")
-	assert.Contains(t, calls[0].Args[1], "Generate test code", "user prompt should remain in first-turn message")
+	message := calls[0].Args[len(calls[0].Args)-1]
+	assert.Equal(t, "--", calls[0].Args[len(calls[0].Args)-2], "the prompt follows --")
+	assert.Contains(t, message, "You are a specialized code generator", "system prompt should be inlined in first-turn message")
+	assert.Contains(t, message, "Generate test code", "user prompt should remain in first-turn message")
 }
 
 func TestOpenCodeProvider_ExecuteConversation_ErrorPaths(t *testing.T) {

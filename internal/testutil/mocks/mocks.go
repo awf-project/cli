@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -1414,8 +1416,10 @@ type MockCLIExecutor struct {
 
 // MockCLICall records a single CLI execution call.
 type MockCLICall struct {
-	Name string
-	Args []string
+	Name       string
+	Args       []string
+	WorkingDir string
+	Env        map[string]string
 }
 
 // NewMockCLIExecutor creates a new thread-safe mock CLI executor.
@@ -1427,11 +1431,16 @@ func NewMockCLIExecutor() *MockCLIExecutor {
 
 // Run executes a binary and returns the configured output.
 func (m *MockCLIExecutor) Run(ctx context.Context, name string, stdoutW, stderrW io.Writer, args ...string) (stdout, stderr []byte, err error) {
+	return m.RunWithEnv(ctx, name, "", nil, stdoutW, stderrW, args...)
+}
+
+// RunWithEnv records the call with its working directory and environment overrides and returns the configured output.
+func (m *MockCLIExecutor) RunWithEnv(ctx context.Context, name, workingDir string, env map[string]string, stdoutW, stderrW io.Writer, args ...string) (stdout, stderr []byte, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	// Record the call
-	m.calls = append(m.calls, MockCLICall{Name: name, Args: args})
+	m.calls = append(m.calls, MockCLICall{Name: name, Args: slices.Clone(args), WorkingDir: workingDir, Env: maps.Clone(env)})
 
 	// Return configured error if set
 	if m.execErr != nil {
@@ -1467,8 +1476,10 @@ func (m *MockCLIExecutor) GetCalls() []MockCLICall {
 		argsCopy := make([]string, len(call.Args))
 		copy(argsCopy, call.Args)
 		copied[i] = MockCLICall{
-			Name: call.Name,
-			Args: argsCopy,
+			Name:       call.Name,
+			Args:       argsCopy,
+			WorkingDir: call.WorkingDir,
+			Env:        maps.Clone(call.Env),
 		}
 	}
 	return copied

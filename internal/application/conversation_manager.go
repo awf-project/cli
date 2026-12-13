@@ -224,7 +224,11 @@ func (m *ConversationManager) ExecuteConversation(
 	// Clone options to preserve immutability of step.Agent.Options,
 	// and inject output_format so baseCLIProvider can route display filtering
 	// identically between executeAgentStep and conversation mode (F082).
-	options := cloneAndInjectOutputFormat(mergeAliasOptions(aliasOptions, step.Agent.Options), step.Agent.OutputFormat)
+	resolvedOptions, err := resolveAgentOptions(m.resolver, mergeAliasOptions(aliasOptions, step.Agent.Options), intCtx)
+	if err != nil {
+		return nil, fmt.Errorf("step %s: resolve agent options: %w", step.Name, err)
+	}
+	options := cloneAndInjectOutputFormat(resolvedOptions, step.Agent.OutputFormat)
 	// Same rule as a single-turn agent step: `dir` is where the agent works.
 	if dirErr := m.setWorkingDir(step, intCtx, workflowDir, options); dirErr != nil {
 		return nil, dirErr
