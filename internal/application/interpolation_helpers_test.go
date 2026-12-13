@@ -116,6 +116,21 @@ func TestBuildInterpolationContext_ConcurrentUse(t *testing.T) {
 	wg.Wait()
 }
 
+func TestBuildInterpolationContext_SessionIDFromConversation(t *testing.T) {
+	execCtx := workflow.NewExecutionContext("wf-id", "wf")
+	execCtx.SetStepState("ask", workflow.StepState{
+		Status:       workflow.StatusCompleted,
+		Conversation: &workflow.ConversationState{SessionID: "ses_abc"},
+	})
+	execCtx.SetStepState("shell", workflow.StepState{Status: workflow.StatusCompleted})
+	var process processSnapshot
+
+	intCtx := buildInterpolationContext(execCtx, nil, &process)
+
+	assert.Equal(t, "ses_abc", intCtx.States["ask"].SessionID)
+	assert.Equal(t, "", intCtx.States["shell"].SessionID)
+}
+
 func BenchmarkBuildInterpolationContext(b *testing.B) {
 	execCtx := workflow.NewExecutionContext("wf-id", "wf")
 	for i := 0; i < 20; i++ {

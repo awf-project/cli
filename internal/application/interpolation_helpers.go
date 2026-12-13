@@ -61,6 +61,10 @@ func buildInterpolationContext(
 	states := make(map[string]interpolation.StepStateData, len(allStates))
 	for name := range allStates {
 		state := allStates[name]
+		sessionID := ""
+		if state.Conversation != nil {
+			sessionID = state.Conversation.SessionID
+		}
 		states[name] = interpolation.StepStateData{
 			Output:          state.Output,
 			Stderr:          state.Stderr,
@@ -71,6 +75,7 @@ func buildInterpolationContext(
 			TokensInput:     state.TokensInput,
 			TokensOutput:    state.TokensOutput,
 			TokensEstimated: state.TokensEstimated,
+			SessionID:       sessionID,
 			JSON:            state.JSON,
 		}
 	}

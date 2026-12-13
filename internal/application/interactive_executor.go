@@ -567,11 +567,16 @@ func (e *InteractiveExecutor) HandleNonZeroExit(
 		e.logger.Warn("post-hook failed", "step", step.Name, "error", err)
 	}
 
+	sessionID := ""
+	if state.Conversation != nil {
+		sessionID = state.Conversation.SessionID
+	}
 	intCtx.States[step.Name] = interpolation.StepStateData{
-		Output:   state.Output,
-		Stderr:   state.Stderr,
-		ExitCode: state.ExitCode,
-		Status:   state.Status.String(),
+		Output:    state.Output,
+		Stderr:    state.Stderr,
+		ExitCode:  state.ExitCode,
+		Status:    state.Status.String(),
+		SessionID: sessionID,
 	}
 
 	// Evaluate transitions first (success=false for non-zero exit), then fall back to legacy routing
@@ -866,12 +871,14 @@ func toRuntimeContext(ctx *interpolation.Context) *workflow.RuntimeContext {
 		},
 	}
 
-	for k, v := range ctx.States {
+	// Index the map instead of ranging over its values: StepStateData is larger
+	// than gocritic's copy threshold, and the copy buys nothing here.
+	for k := range ctx.States {
 		rc.States[k] = workflow.RuntimeStepState{
-			Output:   v.Output,
-			Stderr:   v.Stderr,
-			ExitCode: v.ExitCode,
-			Status:   v.Status,
+			Output:   ctx.States[k].Output,
+			Stderr:   ctx.States[k].Stderr,
+			ExitCode: ctx.States[k].ExitCode,
+			Status:   ctx.States[k].Status,
 		}
 	}
 

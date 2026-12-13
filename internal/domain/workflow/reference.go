@@ -54,6 +54,7 @@ var ValidStateProperties = map[string]bool{
 	"TokensInput":     true,
 	"TokensOutput":    true,
 	"TokensEstimated": true,
+	"SessionID":       true,
 	"JSON":            true,
 }
 

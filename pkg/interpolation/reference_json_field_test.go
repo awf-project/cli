@@ -28,6 +28,7 @@ func TestValidStateProperties_AllFields(t *testing.T) {
 		"TokensInput",
 		"TokensOutput",
 		"TokensEstimated",
+		"SessionID",
 		"JSON",
 	}
 

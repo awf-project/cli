@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   when the step resumes a session, `opencode run --fork` copies that session
   instead of appending to it, so an interrupted attempt keeps its own
   transcript and can be retried on its own. Other providers ignore the option.
+- `{{states.<step>.SessionID}}` resolves to the provider session id of an agent
+  step that runs with a conversation, so a later step can record or forward the
+  id and resume the session. The value is empty for every other step.
 - Agent steps accept the step-level `dir` field: the provider's CLI now runs in
   that directory, so a tool that resolves its project from the working directory
   sees the checkout. opencode loads the repository's `AGENTS.md` and the skills

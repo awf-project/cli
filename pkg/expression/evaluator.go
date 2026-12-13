@@ -102,14 +102,16 @@ func BuildExprContext(ctx *interpolation.Context) map[string]any {
 
 	if ctx.States != nil {
 		states := make(map[string]any, len(ctx.States))
-		for k, v := range ctx.States {
+		// Index the map instead of ranging over its values: StepStateData is
+		// larger than gocritic's copy threshold, and the copy buys nothing here.
+		for k := range ctx.States {
 			states[k] = map[string]any{
-				"Output":     v.Output,
-				"Stderr":     v.Stderr,
-				"ExitCode":   v.ExitCode,
-				"Status":     v.Status,
-				"Response":   v.Response,
-				"TokensUsed": v.TokensUsed,
+				"Output":     ctx.States[k].Output,
+				"Stderr":     ctx.States[k].Stderr,
+				"ExitCode":   ctx.States[k].ExitCode,
+				"Status":     ctx.States[k].Status,
+				"Response":   ctx.States[k].Response,
+				"TokensUsed": ctx.States[k].TokensUsed,
 			}
 		}
 		result["states"] = states
