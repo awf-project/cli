@@ -475,7 +475,7 @@ func TestHTTPRequestOperation_FourMethodsSupported(t *testing.T) {
 	}
 }
 
-func TestHTTPRequestOperation_OutputsMatchFR003(t *testing.T) {
+func TestHTTPRequestOperation_DeclaresExpectedResponseFields(t *testing.T) {
 	ops := AllOperations()
 	require.Len(t, ops, 1)
 	op := ops[0]
@@ -499,7 +499,7 @@ func TestHTTPRequestOperation_BodyTruncatedOutputExists(t *testing.T) {
 		"body_truncated output should exist to signal response body truncation")
 }
 
-func TestHTTPRequestOperation_FR001Compliance(t *testing.T) {
+func TestHTTPRequestOperation_DescribesSupportedMethods(t *testing.T) {
 	// FR-001: The http.request operation must support HTTP methods: GET, POST, PUT, DELETE
 
 	ops := AllOperations()
@@ -516,7 +516,7 @@ func TestHTTPRequestOperation_FR001Compliance(t *testing.T) {
 	assert.Contains(t, methodInput.Description, "DELETE", "FR-001: should support DELETE")
 }
 
-func TestHTTPRequestOperation_FR002Compliance(t *testing.T) {
+func TestHTTPRequestOperation_DeclaresRequiredAndOptionalInputs(t *testing.T) {
 	// FR-002: The operation must accept inputs: url (required, string), method (required, string),
 	// headers (optional, object), body (optional, string), timeout (optional, integer, seconds),
 	// retryable_status_codes (optional, array of integers)
@@ -546,7 +546,7 @@ func TestHTTPRequestOperation_FR002Compliance(t *testing.T) {
 	assert.Equal(t, pluginmodel.InputTypeArray, op.Inputs["retryable_status_codes"].Type, "FR-002: retryable_status_codes must be array")
 }
 
-func TestHTTPRequestOperation_FR003Compliance(t *testing.T) {
+func TestHTTPRequestOperation_DeclaresResponseOutputs(t *testing.T) {
 	// FR-003: The operation must return outputs: status_code (integer), body (string),
 	// headers (object mapping header names to values)
 
@@ -560,7 +560,7 @@ func TestHTTPRequestOperation_FR003Compliance(t *testing.T) {
 	assert.Contains(t, op.Outputs, "headers", "FR-003: outputs must include headers")
 }
 
-func TestHTTPRequestOperation_FR005Compliance(t *testing.T) {
+func TestHTTPRequestOperation_DescribesURLValidation(t *testing.T) {
 	// FR-005: The operation must validate that url is a non-empty string starting
 	// with http:// or https://
 
@@ -574,7 +574,7 @@ func TestHTTPRequestOperation_FR005Compliance(t *testing.T) {
 	assert.Contains(t, urlInput.Description, "https://", "FR-005: description should mention https://")
 }
 
-func TestHTTPRequestOperation_FR006Compliance(t *testing.T) {
+func TestHTTPRequestOperation_LeavesTimeoutOptIn(t *testing.T) {
 	ops := AllOperations()
 	require.Len(t, ops, 1)
 	op := ops[0]
@@ -584,7 +584,7 @@ func TestHTTPRequestOperation_FR006Compliance(t *testing.T) {
 	assert.Nil(t, timeoutInput.Default, "FR-006: timeout omission must not create a provider-owned deadline")
 }
 
-func TestHTTPRequestOperation_FR008Compliance(t *testing.T) {
+func TestHTTPRequestOperation_UsesStringInputsForInterpolation(t *testing.T) {
 	// FR-008: The operation must support template interpolation in all string inputs
 	// (url, body, header values)
 
@@ -599,7 +599,7 @@ func TestHTTPRequestOperation_FR008Compliance(t *testing.T) {
 	// Note: header values are within the object type, interpolation handled by AWF core
 }
 
-func TestHTTPRequestOperation_FR009Compliance(t *testing.T) {
+func TestHTTPRequestOperation_UsesHTTPNamespace(t *testing.T) {
 	// FR-009: The operation must register under the http namespace as http.request
 
 	ops := AllOperations()
@@ -611,7 +611,7 @@ func TestHTTPRequestOperation_FR009Compliance(t *testing.T) {
 	assert.Contains(t, op.Name, "http.", "FR-009: operation name should contain http. namespace")
 }
 
-func TestHTTPRequestOperation_FR010Compliance(t *testing.T) {
+func TestHTTPRequestOperation_DescribesRetryableStatusCodes(t *testing.T) {
 	// FR-010: When retryable_status_codes is set and the response status matches,
 	// the operation must return a retryable error
 
@@ -625,7 +625,7 @@ func TestHTTPRequestOperation_FR010Compliance(t *testing.T) {
 	assert.Contains(t, retryableInput.Description, "retryable", "FR-010: description should mention retryable behavior")
 }
 
-func TestHTTPRequestOperation_NFR005Compliance(t *testing.T) {
+func TestHTTPRequestOperation_DeclaresBodyTruncationOutput(t *testing.T) {
 	// NFR-005: Response body capture must be bounded (default 1MB max)
 
 	ops := AllOperations()

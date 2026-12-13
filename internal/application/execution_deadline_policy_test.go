@@ -11,8 +11,8 @@ import (
 	domainerrors "github.com/awf-project/cli/internal/domain/errors"
 	"github.com/awf-project/cli/internal/domain/ports"
 	"github.com/awf-project/cli/internal/domain/workflow"
-	httpoperations "github.com/awf-project/cli/internal/infrastructure/http"
 	"github.com/awf-project/cli/pkg/httpx"
+	httpoperations "github.com/awf-project/cli/plugins/http"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )

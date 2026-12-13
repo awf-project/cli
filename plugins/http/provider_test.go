@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -61,6 +62,24 @@ type contextObservingHTTPDoer struct {
 	requestContexts chan<- context.Context
 }
 
+type changingDeadlineContext struct {
+	context.Context
+	firstDeadline time.Time
+	mu            sync.Mutex
+	deadlineCalls int
+}
+
+func (c *changingDeadlineContext) Deadline() (time.Time, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.deadlineCalls++
+	if c.deadlineCalls == 1 {
+		return c.firstDeadline, true
+	}
+	return c.Context.Deadline()
+}
+
 func (d *contextObservingHTTPDoer) Do(req *http.Request) (*http.Response, error) {
 	d.requestContexts <- req.Context()
 	return &http.Response{
@@ -85,6 +104,8 @@ func TestNewHTTPOperationProvider(t *testing.T) {
 	provider := NewHTTPOperationProvider(client, logger)
 
 	require.NotNil(t, provider, "NewHTTPOperationProvider() should not return nil")
+	assert.Same(t, client, provider.client, "provider should retain the supplied client")
+	assert.Same(t, logger, provider.logger, "provider should retain the supplied logger")
 	assert.Len(t, provider.operations, len(AllOperations()), "operations map should be initialized with all operations")
 }
 
@@ -212,8 +233,9 @@ func TestHTTPOperationProvider_Execute_GET_Success(t *testing.T) {
 
 	result, err := provider.Execute(context.Background(), "http.request", inputs)
 
-	// Assertions - these will FAIL against the stub (which returns Success=false, Error="not implemented")
+	// Assert the successful response contract.
 	require.NoError(t, err, "Execute should not return error")
+	require.NotNil(t, result, "successful execution should return a result")
 	assert.True(t, result.Success, "result should be successful")
 	assert.Empty(t, result.Error, "error should be empty on success")
 
@@ -257,6 +279,7 @@ func TestHTTPOperationProvider_Execute_POST_WithBodyAndHeaders(t *testing.T) {
 	result, err := provider.Execute(context.Background(), "http.request", inputs)
 
 	require.NoError(t, err)
+	require.NotNil(t, result, "successful execution should return a result")
 	assert.True(t, result.Success)
 
 	// Verify server received correct request
@@ -286,6 +309,7 @@ func TestHTTPOperationProvider_Execute_PUT_Success(t *testing.T) {
 	result, err := provider.Execute(context.Background(), "http.request", inputs)
 
 	require.NoError(t, err)
+	require.NotNil(t, result, "successful execution should return a result")
 	assert.True(t, result.Success)
 	assert.Equal(t, 204, result.Outputs["status_code"])
 	assert.Equal(t, "", result.Outputs["body"], "204 response should have empty body")
@@ -308,6 +332,7 @@ func TestHTTPOperationProvider_Execute_DELETE_Success(t *testing.T) {
 	result, err := provider.Execute(context.Background(), "http.request", inputs)
 
 	require.NoError(t, err)
+	require.NotNil(t, result, "successful execution should return a result")
 	assert.True(t, result.Success)
 	assert.Equal(t, 200, result.Outputs["status_code"])
 	assert.Equal(t, `{"deleted":true}`, result.Outputs["body"])
@@ -345,6 +370,7 @@ func TestHTTPOperationProvider_Execute_MethodCaseInsensitive(t *testing.T) {
 			result, err := provider.Execute(context.Background(), "http.request", inputs)
 
 			require.NoError(t, err)
+			require.NotNil(t, result, "successful execution should return a result")
 			assert.True(t, result.Success)
 		})
 	}
@@ -370,6 +396,7 @@ func TestHTTPOperationProvider_Execute_EmptyBody(t *testing.T) {
 	result, err := provider.Execute(context.Background(), "http.request", inputs)
 
 	require.NoError(t, err)
+	require.NotNil(t, result, "successful execution should return a result")
 	assert.True(t, result.Success)
 }
 
@@ -389,6 +416,7 @@ func TestHTTPOperationProvider_Execute_NoHeaders(t *testing.T) {
 	result, err := provider.Execute(context.Background(), "http.request", inputs)
 
 	require.NoError(t, err)
+	require.NotNil(t, result, "successful execution should return a result")
 	assert.True(t, result.Success)
 	assert.NotNil(t, result.Outputs["headers"], "headers output should exist even if empty")
 }
@@ -411,6 +439,7 @@ func TestHTTPOperationProvider_Execute_MultiValueHeaders(t *testing.T) {
 	result, err := provider.Execute(context.Background(), "http.request", inputs)
 
 	require.NoError(t, err)
+	require.NotNil(t, result, "successful execution should return a result")
 	assert.True(t, result.Success)
 
 	headers := result.Outputs["headers"].(map[string]string)
@@ -437,6 +466,7 @@ func TestHTTPOperationProvider_Execute_HeaderCanonicalization(t *testing.T) {
 	result, err := provider.Execute(context.Background(), "http.request", inputs)
 
 	require.NoError(t, err)
+	require.NotNil(t, result, "successful execution should return a result")
 	headers := result.Outputs["headers"].(map[string]string)
 
 	// Headers should be canonicalized (Content-Type not content-type)
@@ -463,6 +493,7 @@ func TestHTTPOperationProvider_Execute_LargeResponseBody(t *testing.T) {
 	result, err := provider.Execute(context.Background(), "http.request", inputs)
 
 	require.NoError(t, err)
+	require.NotNil(t, result, "successful execution should return a result")
 	assert.True(t, result.Success)
 
 	// Body should be truncated to 1MB
@@ -480,11 +511,10 @@ func TestHTTPOperationProvider_Execute_UnknownOperation(t *testing.T) {
 		"method": "GET",
 	}
 
-	_, err := provider.Execute(context.Background(), "http.unknown", inputs)
+	result, err := provider.Execute(context.Background(), "http.unknown", inputs)
 
-	// Should return error for unknown operation
-	assert.Error(t, err)
-	assert.Contains(t, err.Error(), "unknown operation")
+	assert.Nil(t, result)
+	require.EqualError(t, err, "unknown operation: http.unknown")
 }
 
 func TestHTTPOperationProvider_Execute_MissingURL(t *testing.T) {
@@ -496,11 +526,11 @@ func TestHTTPOperationProvider_Execute_MissingURL(t *testing.T) {
 
 	result, err := provider.Execute(context.Background(), "http.request", inputs)
 
-	// Should fail - either error or Success=false
-	if err == nil {
-		assert.False(t, result.Success, "should fail when url is missing")
-		assert.NotEmpty(t, result.Error, "error message should explain missing url")
-	}
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	assert.False(t, result.Success, "should fail when url is missing")
+	assert.Empty(t, result.Outputs)
+	assert.Equal(t, "http.request: url is required and must be a non-empty string", result.Error)
 }
 
 func TestHTTPOperationProvider_Execute_InvalidMethod(t *testing.T) {
@@ -524,12 +554,14 @@ func TestHTTPOperationProvider_Execute_InvalidMethod(t *testing.T) {
 
 			result, err := provider.Execute(context.Background(), "http.request", inputs)
 
-			// Should fail - either error or Success=false with error message
-			if err == nil {
-				assert.False(t, result.Success, "should fail for invalid method %s", tt.method)
-				assert.Contains(t, result.Error, "method", "error should mention invalid method")
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			assert.False(t, result.Success, "should fail for invalid method %s", tt.method)
+			assert.Empty(t, result.Outputs)
+			if tt.method == "" {
+				assert.Equal(t, "http.request: method is required and must be a non-empty string", result.Error)
 			} else {
-				assert.Contains(t, err.Error(), "method", "error should mention invalid method")
+				assert.Equal(t, "http.request: method must be one of: GET, POST, PUT, DELETE", result.Error)
 			}
 		})
 	}
@@ -556,12 +588,14 @@ func TestHTTPOperationProvider_Execute_InvalidURL(t *testing.T) {
 
 			result, err := provider.Execute(context.Background(), "http.request", inputs)
 
-			// Should fail - either error or Success=false
-			if err == nil {
-				assert.False(t, result.Success, "should fail for invalid URL %s", tt.url)
-				assert.Contains(t, result.Error, "url", "error should mention invalid URL")
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			assert.False(t, result.Success, "should fail for invalid URL %s", tt.url)
+			assert.Empty(t, result.Outputs)
+			if tt.url == "" {
+				assert.Equal(t, "http.request: url is required and must be a non-empty string", result.Error)
 			} else {
-				assert.Contains(t, err.Error(), "url", "error should mention invalid URL")
+				assert.Equal(t, "http.request: url must start with http:// or https://", result.Error)
 			}
 		})
 	}
@@ -569,26 +603,35 @@ func TestHTTPOperationProvider_Execute_InvalidURL(t *testing.T) {
 
 func TestHTTPOperationProvider_Execute_ConnectionError(t *testing.T) {
 	// Use a mock HTTPDoer that returns connection error
-	mockDoer := &mockHTTPDoer{
-		err: errors.New("connection refused"),
-	}
+	const (
+		secretToken = "transport-secret-token"
+		secretBody  = "transport-secret-body"
+		secretQuery = "transport-secret-query"
+		secretError = "raw transport failure transport-secret-error"
+	)
+	mockDoer := &mockHTTPDoer{err: errors.New(secretError)}
 
 	client := httpx.NewClient(httpx.WithDoer(mockDoer))
-	provider := NewHTTPOperationProvider(client, &mockLogger{})
+	logger := &mockLogger{}
+	provider := NewHTTPOperationProvider(client, logger)
 
 	inputs := map[string]any{
-		"url":    "http://unreachable.invalid:12345",
-		"method": "GET",
+		"url":     "http://unreachable.invalid:12345/?api_key=" + secretQuery,
+		"method":  "GET",
+		"headers": map[string]any{"Authorization": "Bearer " + secretToken},
+		"body":    secretBody,
 	}
 
 	result, err := provider.Execute(context.Background(), "http.request", inputs)
 
-	// Should fail with descriptive error
-	if err == nil {
-		assert.False(t, result.Success, "should fail on connection error")
-		assert.NotEmpty(t, result.Error, "should have error message")
-	} else {
-		assert.Contains(t, err.Error(), "connection", "error should mention connection failure")
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	assert.False(t, result.Success, "should fail on connection error")
+	assert.Empty(t, result.Outputs)
+	assert.Equal(t, "http.request: request failed", result.Error)
+	captured := result.Error + "\n" + strings.Join(logger.messages, "\n")
+	for _, secret := range []string{secretToken, secretBody, secretQuery, secretError} {
+		assert.NotContains(t, captured, secret)
 	}
 }
 
@@ -642,6 +685,7 @@ func TestHTTPOperationProvider_Execute_ContextCancellation(t *testing.T) {
 	assert.Nil(t, got.result)
 	require.Error(t, got.err)
 	assert.ErrorIs(t, got.err, context.Canceled)
+	assert.True(t, strings.HasPrefix(got.err.Error(), "http.request: request cancelled:"))
 	captured := got.err.Error() + strings.Join(logger.messages, "\n")
 	for _, secret := range []string{secretToken, secretBody, secretQuery, secretReply} {
 		assert.NotContains(t, captured, secret)
@@ -668,9 +712,9 @@ func TestHTTPOperationProvider_Execute_RetryableStatusCode_503(t *testing.T) {
 
 	// Should return Success=false with error indicating retryable failure
 	require.NoError(t, err, "should not return Go error, but operation result with Success=false")
+	require.NotNil(t, result)
 	assert.False(t, result.Success, "should be marked as failure for retryable status")
-	assert.Contains(t, result.Error, "503", "error should mention status code")
-	assert.Contains(t, result.Error, "retryable", "error should indicate retryable failure")
+	assert.Equal(t, "http.request: retryable status code 503", result.Error)
 
 	// Outputs should still capture the response
 	assert.Equal(t, 503, result.Outputs["status_code"])
@@ -693,8 +737,9 @@ func TestHTTPOperationProvider_Execute_RetryableStatusCode_429(t *testing.T) {
 	result, err := provider.Execute(context.Background(), "http.request", inputs)
 
 	require.NoError(t, err)
+	require.NotNil(t, result)
 	assert.False(t, result.Success, "429 should be treated as retryable failure")
-	assert.Contains(t, result.Error, "429")
+	assert.Equal(t, "http.request: retryable status code 429", result.Error)
 	assert.Equal(t, 429, result.Outputs["status_code"])
 }
 
@@ -718,6 +763,7 @@ func TestHTTPOperationProvider_Execute_NonRetryableStatusCode_404(t *testing.T) 
 	// Depending on implementation, this might be Success=true with status_code=404
 	// or Success=false for 4xx errors
 	require.NoError(t, err)
+	require.NotNil(t, result, "HTTP response should return a result")
 	assert.Equal(t, 404, result.Outputs["status_code"])
 	assert.Equal(t, "Not found", result.Outputs["body"])
 
@@ -744,6 +790,7 @@ func TestHTTPOperationProvider_Execute_NoRetryableCodesSpecified(t *testing.T) {
 
 	// Without retryable_status_codes, 503 should be treated normally (not as retryable)
 	require.NoError(t, err)
+	require.NotNil(t, result, "HTTP response should return a result")
 	assert.Equal(t, 503, result.Outputs["status_code"])
 
 	// If marked as failure, should NOT mention "retryable"
@@ -756,12 +803,13 @@ func TestHTTPOperationProvider_Execute_NoRetryableCodesSpecified(t *testing.T) {
 
 func TestHTTPOperationProvider_Execute_CustomTimeout(t *testing.T) {
 	tests := []struct {
-		name          string
-		parentTimeout time.Duration
-		inputTimeout  int
-		maxElapsed    time.Duration
+		name                 string
+		parentTimeout        time.Duration
+		inputTimeout         int
+		maxElapsed           time.Duration
+		wantOperationTimeout bool
 	}{
-		{name: "explicit timeout", inputTimeout: 1, maxElapsed: 2 * time.Second},
+		{name: "explicit timeout", inputTimeout: 1, maxElapsed: 2 * time.Second, wantOperationTimeout: true},
 		{name: "shorter parent deadline wins", parentTimeout: 50 * time.Millisecond, inputTimeout: 5, maxElapsed: time.Second},
 	}
 
@@ -787,9 +835,40 @@ func TestHTTPOperationProvider_Execute_CustomTimeout(t *testing.T) {
 			assert.Nil(t, result)
 			require.Error(t, err)
 			assert.ErrorIs(t, err, context.DeadlineExceeded)
+			if tt.wantOperationTimeout {
+				assert.True(t, strings.HasPrefix(err.Error(), "http.request: request timeout after "+(time.Duration(tt.inputTimeout)*time.Second).String()))
+			} else {
+				assert.True(t, strings.HasPrefix(err.Error(), "http.request: request timeout:"))
+				assert.NotContains(t, err.Error(), "request timeout after")
+			}
 			assert.Less(t, time.Since(started), tt.maxElapsed)
 		})
 	}
+
+	t.Run("effective parent deadline wins when deadline changes during child creation", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			<-r.Context().Done()
+		}))
+		defer server.Close()
+
+		parent, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		ctx := &changingDeadlineContext{
+			Context:       parent,
+			firstDeadline: time.Now().Add(2 * time.Second),
+		}
+		provider := NewHTTPOperationProvider(httpx.NewClient(httpx.WithTimeout(0)), &mockLogger{})
+
+		result, err := provider.Execute(ctx, "http.request", map[string]any{
+			"url": server.URL, "method": "GET", "timeout": 1,
+		})
+
+		assert.Nil(t, result)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.True(t, strings.HasPrefix(err.Error(), "http.request: request timeout:"))
+		assert.NotContains(t, err.Error(), "request timeout after")
+	})
 
 	t.Run("successful request cancels child context", func(t *testing.T) {
 		requestContexts := make(chan context.Context, 1)
@@ -805,6 +884,7 @@ func TestHTTPOperationProvider_Execute_CustomTimeout(t *testing.T) {
 		})
 
 		require.NoError(t, err)
+		require.NotNil(t, result, "successful execution should return a result")
 		require.True(t, result.Success)
 		requestCtx := receiveProviderRequestContext(t, requestContexts)
 		requireProviderSignal(t, requestCtx.Done(), "explicit-timeout child context was not cancelled after success")
@@ -828,6 +908,7 @@ func TestHTTPOperationProvider_Execute_TimeoutRange(t *testing.T) {
 			})
 
 			require.NoError(t, err)
+			require.NotNil(t, result, "successful execution should return a result")
 			require.True(t, result.Success)
 			requestCtx := receiveProviderRequestContext(t, requestContexts)
 			deadline, ok := requestCtx.Deadline()
@@ -871,6 +952,7 @@ func TestHTTPOperationProvider_Execute_WithoutConfiguredTimeout(t *testing.T) {
 	result, err := provider.Execute(context.Background(), "http.request", inputs)
 
 	require.NoError(t, err)
+	require.NotNil(t, result, "successful execution should return a result")
 	assert.True(t, result.Success)
 	select {
 	case hasDeadline := <-deadlineObserved:

@@ -1,12 +1,22 @@
-package notifier
+package contract
 
 import (
+	"os/exec"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestNotifierContractDependsOnlyOnStandardLibrary(t *testing.T) {
+	cmd := exec.CommandContext(t.Context(), "go", "list", "-deps", "-f",
+		"{{if and .DepOnly (not .Standard)}}{{.ImportPath}}{{end}}", ".")
+	output, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", output)
+	assert.Empty(t, strings.Fields(string(output)), "Notifier contract must use only standard-library dependencies")
+}
 
 func TestNotifierContractPreservesCanonicalSchemas(t *testing.T) {
 	requiredString := Input{Type: "string", Required: true}

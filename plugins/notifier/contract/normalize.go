@@ -1,4 +1,4 @@
-package notifier
+package contract
 
 import (
 	"errors"
@@ -7,6 +7,8 @@ import (
 )
 
 var ErrInvalidInput = errors.New("notifier: invalid input")
+
+const emptyString = ""
 
 type NormalizedRequest struct {
 	QualifiedOperation string
@@ -83,17 +85,17 @@ func resolveString(inputs map[string]any, field, fallback string, required bool)
 	value, exists := inputs[field]
 	if !exists {
 		if strings.TrimSpace(fallback) == "" && required {
-			return "", invalidInput(field, "is required")
+			return emptyString, invalidInput(field, "is required")
 		}
 		return fallback, nil
 	}
 
 	stringValue, ok := value.(string)
 	if !ok {
-		return "", invalidInput(field, "must be a string")
+		return emptyString, invalidInput(field, "must be a string")
 	}
 	if strings.TrimSpace(stringValue) == "" {
-		return "", invalidInput(field, "must not be blank")
+		return emptyString, invalidInput(field, "must not be blank")
 	}
 	return stringValue, nil
 }
@@ -112,7 +114,7 @@ func backendNameProblem(name string) string {
 	case name == "notifier":
 		return "is reserved"
 	default:
-		return ""
+		return emptyString
 	}
 }
 

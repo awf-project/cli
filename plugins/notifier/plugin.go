@@ -6,8 +6,8 @@ import (
 	"sort"
 	"sync"
 
-	notifier "github.com/awf-project/cli/examples/plugins/awf-plugin-notifier/contract"
 	"github.com/awf-project/cli/pkg/plugin/sdk"
+	notifier "github.com/awf-project/cli/plugins/notifier/contract"
 )
 
 type NotifierPlugin struct {

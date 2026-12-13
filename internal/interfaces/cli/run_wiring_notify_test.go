@@ -17,6 +17,7 @@ import (
 
 	"github.com/awf-project/cli/internal/interfaces/cli"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestRunCommand_WiresNotifyOperationProvider(t *testing.T) {
@@ -35,7 +36,7 @@ states:
     type: operation
     operation: notify.send
     inputs:
-      backend: desktop
+      backend: missing
       message: "Test notification"
     on_success: done
   done:
@@ -51,15 +52,10 @@ states:
 	cmd.SetArgs([]string{"--storage=" + tmpDir, "run", "notify-test"})
 
 	err := cmd.Execute()
-	// THEN: Command instantiates without panicking from nil provider
-	// The error should be from execution, not from missing provider
-	if err != nil {
-		errMsg := err.Error()
-		// Provider wiring is correct if we get execution errors, not nil pointer errors
-		assert.NotContains(t, errMsg, "nil pointer", "should not panic from nil provider")
-		assert.NotContains(t, errMsg, "no operation provider", "provider should be wired")
-		// Expected errors: backend not implemented, configuration error, etc.
-	}
+	// THEN: The built-in provider reports its registered backend set deterministically.
+	// This exact diagnostic cannot occur if NewRootCommand omits Notify wiring.
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "notify.send: backend \"missing\" not available (available: [desktop webhook])")
 }
 
 func TestRunCommand_WiresNotifyProvider_DesktopBackend(t *testing.T) {

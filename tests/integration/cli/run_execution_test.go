@@ -1,5 +1,6 @@
 //go:build integration
 
+// Feature: 498
 package cli_test
 
 // C015 T008: Execution tests extracted from run_test.go
@@ -13,8 +14,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -315,6 +319,129 @@ func TestSingleStepCommandDispatchesNotifierThroughAutonomousPlugin(t *testing.T
 	fixture.assertConfidential(t, stdout.String()+stderr.String(), []string{
 		payload, defaultChannel, recordingCredential,
 	})
+}
+
+func TestRunCommandExecutesBuiltinOperations(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX gh executable fixture")
+	}
+
+	env := newRootCommandTestEnvironment(t)
+	binDir := t.TempDir()
+	ghPath := filepath.Join(binDir, "gh")
+	ghFixture := "#!/bin/sh\nprintf '%s\\n' '{\"number\":42,\"title\":\"fixture issue\",\"state\":\"OPEN\"}'\n"
+	require.NoError(t, os.WriteFile(ghPath, []byte(ghFixture), 0o700)) //nolint:gosec // Test-owned executable fixture.
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("AWF_PLUGINS_PATH", "")
+	t.Setenv("AWF_TEST_MODE", "1")
+
+	httpServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.Header().Set("X-AWF-Fixture", "builtin-http")
+		_, err := writer.Write([]byte("builtin-http-response"))
+		require.NoError(t, err)
+	}))
+	t.Cleanup(httpServer.Close)
+
+	tests := []struct {
+		name         string
+		workflowName string
+		workflow     string
+		want         map[string]any
+		wantHeader   string
+	}{
+		{
+			name:         "GitHub issue",
+			workflowName: "builtin-github",
+			workflow: `name: builtin-github
+states:
+  initial: invoke
+  invoke:
+    type: operation
+    operation: github.get_issue
+    inputs:
+      repo: fixture/repository
+      number: 42
+    on_success: done
+  done:
+    type: terminal
+`,
+			want: map[string]any{"number": float64(42), "title": "fixture issue", "state": "OPEN"},
+		},
+		{
+			name:         "HTTP request",
+			workflowName: "builtin-http",
+			workflow: fmt.Sprintf(`name: builtin-http
+states:
+  initial: invoke
+  invoke:
+    type: operation
+    operation: http.request
+    inputs:
+      method: GET
+      url: %q
+    on_success: done
+  done:
+    type: terminal
+`, httpServer.URL),
+			want: map[string]any{
+				"status_code":    float64(http.StatusOK),
+				"body":           "builtin-http-response",
+				"body_truncated": false,
+			},
+			wantHeader: "builtin-http",
+		},
+		{
+			name:         "desktop notification",
+			workflowName: "builtin-notify",
+			workflow: `name: builtin-notify
+states:
+  initial: invoke
+  invoke:
+    type: operation
+    operation: notify.send
+    inputs:
+      backend: desktop
+      message: fixture notification
+    on_success: done
+  done:
+    type: terminal
+`,
+			want: map[string]any{
+				"backend":  "desktop",
+				"status":   float64(0),
+				"response": "test mode: notification not sent",
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env.writeWorkflow(t, tt.workflowName, tt.workflow)
+			cmd, cleanup := cli.NewRootCommandAutoFacade()
+			cleanupOnce := sync.OnceFunc(cleanup)
+			t.Cleanup(cleanupOnce)
+			var output bytes.Buffer
+			cmd.SetOut(&output)
+			cmd.SetErr(&output)
+			cmd.SetArgs([]string{"--storage", env.storageDir, "--no-color", "run", tt.workflowName, "--step=invoke"})
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			err := cmd.ExecuteContext(ctx)
+			cleanupOnce()
+			require.NoError(t, err, output.String())
+
+			execution := env.loadExecutionByWorkflowName(t, tt.workflowName)
+			response := execution.States["invoke"].Response
+			for key, value := range tt.want {
+				assert.Equal(t, value, response[key], "response field %q", key)
+			}
+			if tt.wantHeader != "" {
+				headers, ok := response["headers"].(map[string]any)
+				require.True(t, ok)
+				assert.Equal(t, tt.wantHeader, headers["X-Awf-Fixture"])
+			}
+		})
+	}
 }
 
 func TestRunCommand_SingleStep_WorkflowNotFound(t *testing.T) {

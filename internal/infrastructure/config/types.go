@@ -11,7 +11,7 @@ type ProjectConfig struct {
 
 	// Notify holds notification backend configuration.
 	// Loaded from .awf/config.yaml under "notify:" key.
-	// Type is defined in internal/infrastructure/notify/types.go
+	// Type is defined in plugins/notify/types.go.
 	Notify struct {
 		DefaultBackend string `yaml:"default_backend"`
 	} `yaml:"notify"`

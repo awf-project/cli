@@ -12,9 +12,6 @@ import (
 	"github.com/awf-project/cli/internal/infrastructure/agents"
 	"github.com/awf-project/cli/internal/infrastructure/analyzer"
 	infraexpression "github.com/awf-project/cli/internal/infrastructure/expression"
-	"github.com/awf-project/cli/internal/infrastructure/github"
-	infrahttp "github.com/awf-project/cli/internal/infrastructure/http"
-	"github.com/awf-project/cli/internal/infrastructure/notify"
 	"github.com/awf-project/cli/internal/infrastructure/repository"
 	infraskills "github.com/awf-project/cli/internal/infrastructure/skills"
 	infratools "github.com/awf-project/cli/internal/infrastructure/tools"
@@ -23,6 +20,9 @@ import (
 	"github.com/awf-project/cli/pkg/display"
 	"github.com/awf-project/cli/pkg/httpx"
 	"github.com/awf-project/cli/pkg/interpolation"
+	githubPlugin "github.com/awf-project/cli/plugins/github"
+	httpPlugin "github.com/awf-project/cli/plugins/http"
+	notifyPlugin "github.com/awf-project/cli/plugins/notify"
 )
 
 // compositeOperationProvider delegates to multiple OperationProvider implementations.
@@ -470,15 +470,15 @@ func (s *ExecutionSetup) buildProviders(cfg *setupConfig) ports.OperationProvide
 	var providers []ports.OperationProvider
 
 	if isEnabled("github") {
-		githubClient := github.NewClient(s.logger)
-		providers = append(providers, github.NewGitHubOperationProvider(githubClient, s.logger))
+		githubClient := githubPlugin.NewClient(s.logger)
+		providers = append(providers, githubPlugin.NewGitHubOperationProvider(githubClient, s.logger))
 	}
 
 	if isEnabled("notify") {
-		notifyProvider := notify.NewNotifyOperationProvider(s.logger)
-		desktopBackend := notify.NewDesktopBackend()
+		notifyProvider := notifyPlugin.NewNotifyOperationProvider(s.logger)
+		desktopBackend := notifyPlugin.NewDesktopBackend()
 		_ = notifyProvider.RegisterBackend("desktop", desktopBackend) //nolint:errcheck // registration of built-in backends cannot fail
-		webhookBackend := notify.NewWebhookBackend()
+		webhookBackend := notifyPlugin.NewWebhookBackend()
 		_ = notifyProvider.RegisterBackend("webhook", webhookBackend) //nolint:errcheck // registration of built-in backends cannot fail
 		if cfg.notifyConfig.DefaultBackend != "" {
 			notifyProvider.SetDefaultBackend(cfg.notifyConfig.DefaultBackend)
@@ -496,7 +496,7 @@ func (s *ExecutionSetup) buildProviders(cfg *setupConfig) ports.OperationProvide
 
 	if isEnabled("http") {
 		httpClient := httpx.NewClient(cfg.httpClientOptions...)
-		providers = append(providers, infrahttp.NewHTTPOperationProvider(httpClient, s.logger))
+		providers = append(providers, httpPlugin.NewHTTPOperationProvider(httpClient, s.logger))
 	}
 
 	if cfg.pluginProviders.Operations != nil {

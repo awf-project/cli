@@ -116,17 +116,22 @@ func (p *HTTPOperationProvider) handleHTTPRequest(ctx context.Context, inputs ma
 
 	// Apply timeout to context if specified in inputs
 	ctxWithTimeout := ctx
+	operationOwnsTimeout := false
 	if hasTimeout {
 		var cancel context.CancelFunc
 		ctxWithTimeout, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
+
+		effectiveDeadline, _ := ctxWithTimeout.Deadline()
+		parentDeadline, parentHasDeadline := ctx.Deadline()
+		operationOwnsTimeout = !parentHasDeadline || effectiveDeadline.Before(parentDeadline)
 	}
 
 	// Execute HTTP request via httpx.Client (1MB body limit per NFR-005)
 	const maxBodyBytes = 1 << 20
 	resp, err := p.client.Do(ctxWithTimeout, method, url, headers, body, maxBodyBytes)
 	if err != nil {
-		return handleRequestError(err, timeout)
+		return handleRequestError(err, timeout, operationOwnsTimeout)
 	}
 
 	// Check if status code is retryable
@@ -265,9 +270,9 @@ func extractRetryableStatusCodes(inputs map[string]any) []int {
 
 // handleRequestError preserves context cancellation identity while keeping
 // request and transport details out of provider errors.
-func handleRequestError(err error, timeout time.Duration) (*pluginmodel.OperationResult, error) {
+func handleRequestError(err error, timeout time.Duration, operationOwnsTimeout bool) (*pluginmodel.OperationResult, error) {
 	if errors.Is(err, context.DeadlineExceeded) {
-		if timeout > 0 {
+		if operationOwnsTimeout {
 			return nil, fmt.Errorf("http.request: request timeout after %s: %w", timeout, context.DeadlineExceeded)
 		}
 		return nil, fmt.Errorf("http.request: request timeout: %w", context.DeadlineExceeded)

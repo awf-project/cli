@@ -1,15 +1,22 @@
 version: 3
-workdir: internal
+workdir: .
 
 allow:
   depOnAnyVendor: false
   deepScan: false
 
 excludeFiles:
+  - "http_server[.]go$"
   - ".*_test\\.go$"
 
+# Keep the scan focused on internal packages and the official plugins.
+# Shared packages remain declared below as dependencies.
 exclude:
-  - ../tests
+  - tests
+  - cmd
+  - examples
+  - pkg
+  - proto
 
 commonVendors:
   - go-stdlib
@@ -174,171 +181,177 @@ vendors:
 components:
   # DOMAIN LAYER
   domain-workflow:
-    in: domain/workflow
+    in: internal/domain/workflow
 
   domain-ports:
-    in: domain/ports
+    in: internal/domain/ports
 
   domain-errors:
-    in: domain/errors
+    in: internal/domain/errors
 
   domain-plugin:
-    in: domain/pluginmodel
+    in: internal/domain/pluginmodel
 
   domain-operation:
-    in: domain/operation
+    in: internal/domain/operation
 
   # PUBLIC PACKAGES
   pkg-display:
-    in: ../pkg/display
+    in: pkg/display
 
   pkg-expression:
-    in: ../pkg/expression
+    in: pkg/expression
 
   pkg-interpolation:
-    in: ../pkg/interpolation
+    in: pkg/interpolation
 
   pkg-plugin-sdk:
-    in: ../pkg/plugin/sdk
+    in: pkg/plugin/sdk
 
   pkg-retry:
-    in: ../pkg/retry
+    in: pkg/retry
 
   pkg-stringutil:
-    in: ../pkg/stringutil
+    in: pkg/stringutil
 
   pkg-httpx:
-    in: ../pkg/httpx
+    in: pkg/httpx
 
   pkg-output:
-    in: ../pkg/output
+    in: pkg/output
 
   pkg-registry:
-    in: ../pkg/registry
+    in: pkg/registry
 
   pkg-validation:
-    in: ../pkg/validation
+    in: pkg/validation
 
   # PROTOBUF
   proto-plugin:
-    in: ../proto/plugin/v1
+    in: proto/plugin/v1
 
   # APPLICATION LAYER
   application:
-    in: application
+    in: internal/application
 
   application-tools:
-    in: application/tools
+    in: internal/application/tools
 
   # INFRASTRUCTURE LAYER
   infra-agents:
-    in: infrastructure/agents
+    in: internal/infrastructure/agents
 
   infra-audit:
-    in: infrastructure/audit
+    in: internal/infrastructure/audit
 
   infra-analyzer:
-    in: infrastructure/analyzer
+    in: internal/infrastructure/analyzer
 
   infra-config:
-    in: infrastructure/config
+    in: internal/infrastructure/config
 
   infra-diagram:
-    in: infrastructure/diagram
+    in: internal/infrastructure/diagram
 
   infra-errors:
-    in: infrastructure/errors
+    in: internal/infrastructure/errors
 
   infra-executor:
-    in: infrastructure/executor
+    in: internal/infrastructure/executor
 
-  infra-github:
-    in: infrastructure/github
+  plugin-github:
+    in: plugins/github
 
-  infra-http:
-    in: infrastructure/http
+  plugin-http:
+    in: plugins/http
 
-  infra-notify:
-    in: infrastructure/notify
+  plugin-notify:
+    in: plugins/notify
+
+  plugin-notifier:
+    in: plugins/notifier
+
+  plugin-notifier-contract:
+    in: plugins/notifier/contract
 
   infra-expression:
-    in: infrastructure/expression
+    in: internal/infrastructure/expression
 
   infra-logger:
-    in: infrastructure/logger
+    in: internal/infrastructure/logger
 
   infra-plugin:
-    in: infrastructure/pluginmgr
+    in: internal/infrastructure/pluginmgr
 
   infra-repository:
-    in: infrastructure/repository
+    in: internal/infrastructure/repository
 
   infra-store:
-    in: infrastructure/store
+    in: internal/infrastructure/store
 
   infra-tokenizer:
-    in: infrastructure/tokenizer
+    in: internal/infrastructure/tokenizer
 
   infra-workflowpkg:
-    in: infrastructure/workflowpkg
+    in: internal/infrastructure/workflowpkg
 
   infra-updater:
-    in: infrastructure/updater
+    in: internal/infrastructure/updater
 
   infra-otel:
-    in: infrastructure/otel
+    in: internal/infrastructure/otel
 
   infra-tools:
-    in: infrastructure/tools
+    in: internal/infrastructure/tools
 
   infra-tools-builtins:
-    in: infrastructure/tools/builtins
+    in: internal/infrastructure/tools/builtins
 
   infra-roles:
-    in: infrastructure/roles
+    in: internal/infrastructure/roles
 
   infra-skills:
-    in: infrastructure/skills
+    in: internal/infrastructure/skills
 
   infra-xdg:
-    in: infrastructure/xdg
+    in: internal/infrastructure/xdg
 
   infra-acp:
-    in: infrastructure/acp
+    in: internal/infrastructure/acp
 
   infra-mcp:
-    in: infrastructure/mcp
+    in: internal/infrastructure/mcp
 
   domain-transcript:
-    in: domain/transcript
+    in: internal/domain/transcript
 
   infra-transcript:
-    in: infrastructure/transcript
+    in: internal/infrastructure/transcript
 
   # INTERFACES LAYER
   interfaces-cli:
-    in: interfaces/cli
+    in: internal/interfaces/cli
 
   interfaces-cli-ui:
-    in: interfaces/cli/ui
+    in: internal/interfaces/cli/ui
 
   interfaces-tui:
-    in: interfaces/tui
+    in: internal/interfaces/tui
 
   interfaces-api:
-    in: interfaces/api
+    in: internal/interfaces/api
 
   # TEST UTILITIES
   testutil:
-    in: testutil
+    in: internal/testutil
   testutil-mocks:
-    in: testutil/mocks
+    in: internal/testutil/mocks
   testutil-builders:
-    in: testutil/builders
+    in: internal/testutil/builders
   testutil-fixtures:
-    in: testutil/fixtures
+    in: internal/testutil/fixtures
   testutil-facadetest:
-    in: testutil/facadetest
+    in: internal/testutil/facadetest
 
 deps:
   # DOMAIN — only stdlib (+ pkg via commonComponents)
@@ -394,9 +407,9 @@ deps:
       - infra-agents
       - infra-analyzer
       - infra-expression
-      - infra-github
-      - infra-http
-      - infra-notify
+      - plugin-github
+      - plugin-http
+      - plugin-notify
       - infra-repository
       - infra-roles
       - infra-skills
@@ -488,7 +501,7 @@ deps:
       - go-stdlib
       - go-sync
 
-  infra-github:
+  plugin-github:
     mayDependOn:
       - domain-workflow
       - domain-ports
@@ -499,7 +512,7 @@ deps:
       - go-stdlib
       - go-sync
 
-  infra-http:
+  plugin-http:
     mayDependOn:
       - domain-workflow
       - domain-ports
@@ -510,7 +523,7 @@ deps:
       - go-stdlib
       - go-sync
 
-  infra-notify:
+  plugin-notify:
     mayDependOn:
       - domain-workflow
       - domain-ports
@@ -520,6 +533,17 @@ deps:
     canUse:
       - go-stdlib
       - go-sync
+
+  plugin-notifier:
+    mayDependOn:
+      - pkg-plugin-sdk
+      - plugin-notifier-contract
+    canUse:
+      - go-stdlib
+
+  plugin-notifier-contract:
+    canUse:
+      - go-stdlib
 
   infra-expression:
     mayDependOn:
@@ -703,11 +727,11 @@ deps:
       - infra-errors
       - infra-executor
       - infra-expression
-      - infra-github
-      - infra-http
+      - plugin-github
+      - plugin-http
       - infra-logger
       - infra-mcp
-      - infra-notify
+      - plugin-notify
       - infra-otel
       - infra-plugin
       - infra-repository

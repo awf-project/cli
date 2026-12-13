@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/awf-project/cli/internal/infrastructure/github"
+	"github.com/awf-project/cli/plugins/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -89,7 +89,7 @@ func TestGitHubClient_RunHTTPRemoved(t *testing.T) {
 
 func TestGitHubPackage_NoReferencesToDeletedSymbols(t *testing.T) {
 	repoRoot := getRepoRoot(t)
-	githubDir := filepath.Join(repoRoot, "internal", "infrastructure", "github")
+	githubDir := filepath.Join(repoRoot, "plugins", "github")
 
 	entries, err := os.ReadDir(githubDir)
 	require.NoError(t, err)
