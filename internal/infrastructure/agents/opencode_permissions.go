@@ -190,6 +190,10 @@ func mergeOpenCodePermissionConfig(existing, agent string, permission json.RawMe
 		if err := json.Unmarshal([]byte(existing), &config); err != nil {
 			return nil, fmt.Errorf("%s is not a JSON object: %w", opencodeConfigContentEnv, err)
 		}
+		// json.Unmarshal turns a JSON null into a nil map, which would panic on assignment.
+		if config == nil {
+			return nil, fmt.Errorf("%s is not a JSON object: got null", opencodeConfigContentEnv)
+		}
 	}
 	config["permission"] = permission
 
@@ -198,11 +202,17 @@ func mergeOpenCodePermissionConfig(existing, agent string, permission json.RawMe
 		if err := json.Unmarshal(raw, &agents); err != nil {
 			return nil, fmt.Errorf("%s agent is not a JSON object: %w", opencodeConfigContentEnv, err)
 		}
+		if agents == nil {
+			return nil, fmt.Errorf("%s agent is not a JSON object: got null", opencodeConfigContentEnv)
+		}
 	}
 	agentConfig := map[string]json.RawMessage{}
 	if raw, ok := agents[agent]; ok {
 		if err := json.Unmarshal(raw, &agentConfig); err != nil {
 			return nil, fmt.Errorf("%s agent %q is not a JSON object: %w", opencodeConfigContentEnv, agent, err)
+		}
+		if agentConfig == nil {
+			return nil, fmt.Errorf("%s agent %q is not a JSON object: got null", opencodeConfigContentEnv, agent)
 		}
 	}
 	agentConfig["permission"] = permission

@@ -120,6 +120,24 @@ func TestOpenCodeProvider_Execute_PermissionsRejectUnusableEnvironment(t *testin
 			wantMsg: "OPENCODE_CONFIG_CONTENT agent is not a JSON object",
 		},
 		{
+			name:    "inherited inline config is null",
+			process: "null",
+			options: map[string]any{},
+			wantMsg: "OPENCODE_CONFIG_CONTENT is not a JSON object: got null",
+		},
+		{
+			name:    "inherited agent block is null",
+			process: `{"agent":null}`,
+			options: map[string]any{},
+			wantMsg: "OPENCODE_CONFIG_CONTENT agent is not a JSON object: got null",
+		},
+		{
+			name:    "inherited agent entry is null",
+			process: `{"agent":{"plan":null}}`,
+			options: map[string]any{},
+			wantMsg: `OPENCODE_CONFIG_CONTENT agent "plan" is not a JSON object: got null`,
+		},
+		{
 			name:    "provider env overrides have the wrong type",
 			options: map[string]any{cliProviderEnvOptionKey: map[string]any{"KEY": "value"}},
 			wantMsg: "invalid provider environment option type",
