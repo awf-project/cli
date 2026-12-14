@@ -36,6 +36,17 @@ func (s *ExecutionService) ExecuteSingleStep(
 	inputs map[string]any,
 	mocks map[string]string,
 ) (*SingleStepResult, error) {
+	return s.ExecuteSingleStepWithOptions(ctx, workflowName, stepName, inputs, mocks, ports.ValidateOptions{})
+}
+
+func (s *ExecutionService) ExecuteSingleStepWithOptions(
+	ctx context.Context,
+	workflowName string,
+	stepName string,
+	inputs map[string]any,
+	mocks map[string]string,
+	opts ports.ValidateOptions,
+) (*SingleStepResult, error) {
 	// Load workflow
 	var wf *workflow.Workflow
 	var err error
@@ -59,6 +70,9 @@ func (s *ExecutionService) ExecuteSingleStep(
 	}
 	if err != nil {
 		return nil, fmt.Errorf("load workflow: %w", err)
+	}
+	if validationErr := s.workflowSvc.validateRequirements(ctx, wf, opts); validationErr != nil {
+		return nil, validationErr
 	}
 
 	// expand template references in workflow steps

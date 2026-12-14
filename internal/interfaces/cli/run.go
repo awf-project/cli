@@ -307,29 +307,11 @@ func runWorkflow(cmd *cobra.Command, cfg *Config, workflowName string, inputFlag
 	// run-capable Adapter over the real ExecutionService and dispatch through that
 	// (see the run-capable facade wiring after setupResult.Build).
 
-	// Create history store (lifecycle managed by ExecutionSetup builder via WithHistoryStore)
-	historyStore, err := store.NewSQLiteHistoryStore(filepath.Join(cfg.StoragePath, "history.db"))
+	setup, err := openRunSetup(ctx, cfg, logger, !skipPlugins)
 	if err != nil {
-		return fmt.Errorf("failed to open history store: %w", err)
+		return err
 	}
-
-	// Initialize plugin system (skip if --skip-plugins flag is set)
-	var pluginResult *PluginSystemResult
-	if !skipPlugins {
-		var initErr error
-		pluginResult, initErr = initializePluginSystem(ctx, cfg, logger)
-		if initErr != nil {
-			return fmt.Errorf("failed to initialize plugins: %w", initErr)
-		}
-		defer pluginResult.Cleanup()
-	} else {
-		// Create a stub plugin service when skipping plugins
-		pluginResult = &PluginSystemResult{
-			Service: application.NewPluginService(nil, nil, logger),
-			Manager: nil,
-			Cleanup: func() {},
-		}
-	}
+	defer setup.cleanup()
 
 	// Setup audit trail writer (F071)
 	var auditWriter ports.AuditTrailWriter
@@ -353,52 +335,7 @@ func runWorkflow(cmd *cobra.Command, cfg *Config, workflowName string, inputFlag
 		defer mirrorCancel()
 	}
 
-	templatePaths := []string{
-		".awf/templates",
-		filepath.Join(cfg.StoragePath, "templates"),
-	}
-
-	packResolver := newPackResolver(newPackDiscoverer())
-
-	// Build the F099 MCP tool proxy CLIExecutor for subprocess lifecycle management.
-	// The ProviderFactory itself is built inside ExecutionSetup.Build so it can capture
-	// the composite OperationProvider and expose plugin tools alongside builtins.
-	toolCLIExec := agents.NewExecCLIExecutor()
-
-	agentAliases, aliasErr := agents.LoadAliases(projectCfg)
-	if aliasErr != nil {
-		return fmt.Errorf("config error: %w", aliasErr)
-	}
-
-	setupOpts := []application.SetupOption{
-		application.WithAgentAliases(agentAliases),
-		application.WithNotifyConfig(application.NotifyConfig{DefaultBackend: projectCfg.Notify.DefaultBackend}),
-		application.WithHistoryStore(historyStore),
-		application.WithTemplatePaths(templatePaths),
-		application.WithTracer(tracer),
-		application.WithAgentRoleRepository(roles.NewFilesystemAgentRoleRepository(logger)),
-		application.WithUserInputReader(ui.NewStdinInputReader(os.Stdin, os.Stdout)),
-		application.WithPackContext(packName, packResolver),
-		application.WithToolProxy(toolCLIExec),
-	}
-
-	if !skipPlugins && pluginResult != nil {
-		setupOpts = append(
-			setupOpts,
-			application.WithPluginState(pluginResult.Service),
-			application.WithPluginService(pluginResult.Service),
-		)
-		operationProvider := discoveredOperationProvider(cfg, pluginResult)
-		pluginProviders := application.PluginProviders{Operations: operationProvider}
-		if pluginResult.RPCManager != nil {
-			pluginProviders.Validators = pluginResult.RPCManager.ValidatorProvider(0)
-			pluginProviders.StepTypes = pluginResult.RPCManager.StepTypeProvider(logger)
-		}
-		setupOpts = append(setupOpts, application.WithPluginProviders(pluginProviders))
-		if pluginResult.EventPublisher != nil {
-			setupOpts = append(setupOpts, application.WithEventPublisher(pluginResult.EventPublisher))
-		}
-	}
+	setupOpts := append(setup.workflowOptions(), application.WithTracer(tracer))
 
 	if auditWriter != nil {
 		setupOpts = append(setupOpts, application.WithAuditWriter(auditWriter))
@@ -417,10 +354,9 @@ func runWorkflow(cmd *cobra.Command, cfg *Config, workflowName string, inputFlag
 		setupOpts = append(setupOpts, application.WithOutputWriters(stdoutWriter, stderrWriter))
 	}
 
-	setupOpts = append(setupOpts, cfg.ExecutionSetupOptions...)
-	setupResult, err := application.NewExecutionSetup(repo, stateStore, shellExecutor, logger, setupOpts...).Build(ctx)
+	setupResult, err := setup.build(ctx, projectCfg, packName, repo, stateStore, shellExecutor, setupOpts...)
 	if err != nil {
-		return fmt.Errorf("failed to initialize execution: %w", err)
+		return err
 	}
 	defer setupResult.Cleanup()
 
@@ -432,12 +368,123 @@ func runWorkflow(cmd *cobra.Command, cfg *Config, workflowName string, inputFlag
 	// into the session. Dispatch through the already-tested driver runWorkflowViaFacade. When
 	// the recorder is nil (transcript init failed), buildRunCapableFacade substitutes a
 	// NopRecorder so the Adapter's sole Subscribe still has a (closed) channel to drain.
-	runFacade := buildRunCapableFacade(execSvc, setupResult.WorkflowSvc, historyStore, repo, recorder, logger)
+	runFacade := buildRunCapableFacade(execSvc, setupResult.WorkflowSvc, setup.historyStore, repo, recorder, logger)
 	if runFacade == nil {
 		return fmt.Errorf("failed to initialize execution facade")
 	}
 	cfg.Facade = runFacade
 	return runWorkflowViaFacade(ctx, cmd, cfg, writer, formatter, workflowName, inputs)
+}
+
+// runSetup owns the plugins for one command. History ownership passes to
+// SetupResult only after Build succeeds, so early failures must close it here.
+type runSetup struct {
+	cfg                *Config
+	logger             ports.Logger
+	historyStore       *store.SQLiteHistoryStore
+	historyTransferred bool
+	plugins            *PluginSystemResult
+	templatePaths      []string
+}
+
+func openRunSetup(ctx context.Context, cfg *Config, logger ports.Logger, startPlugins bool) (*runSetup, error) {
+	historyStore, err := store.NewSQLiteHistoryStore(filepath.Join(cfg.StoragePath, "history.db"))
+	if err != nil {
+		return nil, fmt.Errorf("failed to open history store: %w", err)
+	}
+
+	setup := &runSetup{
+		cfg:           cfg,
+		logger:        logger,
+		historyStore:  historyStore,
+		templatePaths: []string{".awf/templates", filepath.Join(cfg.StoragePath, "templates")},
+	}
+	if startPlugins {
+		if err = setup.ensurePlugins(ctx); err != nil {
+			_ = historyStore.Close()
+			return nil, err
+		}
+	}
+	return setup, nil
+}
+
+func (s *runSetup) ensurePlugins(ctx context.Context) error {
+	if s.plugins != nil {
+		return nil
+	}
+	plugins, err := initializePluginSystem(ctx, s.cfg, s.logger)
+	if err != nil {
+		return fmt.Errorf("failed to initialize plugins: %w", err)
+	}
+	s.plugins = plugins
+	return nil
+}
+
+func (s *runSetup) cleanup() {
+	if s.plugins != nil {
+		s.plugins.Cleanup()
+	}
+	if !s.historyTransferred {
+		_ = s.historyStore.Close()
+	}
+}
+
+// Full and interactive workflows use the tool proxy and event publisher.
+// Isolated steps only need the shared providers configured in build.
+func (s *runSetup) workflowOptions() []application.SetupOption {
+	opts := []application.SetupOption{application.WithToolProxy(agents.NewExecCLIExecutor())}
+	if s.plugins != nil && s.plugins.EventPublisher != nil {
+		opts = append(opts, application.WithEventPublisher(s.plugins.EventPublisher))
+	}
+	return opts
+}
+
+func (s *runSetup) build(
+	ctx context.Context,
+	projectCfg *config.ProjectConfig,
+	packName string,
+	repo ports.WorkflowRepository,
+	stateStore ports.StateStore,
+	shellExecutor ports.CommandExecutor,
+	modeOptions ...application.SetupOption,
+) (*application.SetupResult, error) {
+	agentAliases, err := agents.LoadAliases(projectCfg)
+	if err != nil {
+		return nil, fmt.Errorf("config error: %w", err)
+	}
+
+	opts := []application.SetupOption{
+		application.WithAgentAliases(agentAliases),
+		application.WithNotifyConfig(application.NotifyConfig{DefaultBackend: projectCfg.Notify.DefaultBackend}),
+		application.WithHistoryStore(s.historyStore),
+		application.WithTemplatePaths(s.templatePaths),
+		application.WithAgentRoleRepository(roles.NewFilesystemAgentRoleRepository(s.logger)),
+		application.WithUserInputReader(ui.NewStdinInputReader(os.Stdin, os.Stdout)),
+		application.WithPackContext(packName, newPackResolver(newPackDiscoverer())),
+	}
+	if plugins := s.plugins; plugins != nil {
+		providers := application.PluginProviders{
+			Operations: discoveredOperationProvider(s.cfg, plugins),
+		}
+		if plugins.RPCManager != nil {
+			providers.Validators = plugins.RPCManager.ValidatorProvider(0)
+			providers.StepTypes = plugins.RPCManager.StepTypeProvider(s.logger)
+		}
+		opts = append(opts,
+			application.WithPluginState(plugins.Service),
+			application.WithPluginService(plugins.Service),
+			application.WithPluginProviders(providers),
+		)
+	}
+
+	opts = append(opts, modeOptions...)
+	opts = append(opts, s.cfg.ExecutionSetupOptions...)
+	result, err := application.NewExecutionSetup(repo, stateStore, shellExecutor, s.logger, opts...).Build(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize execution: %w", err)
+	}
+	s.historyTransferred = true
+	return result, nil
 }
 
 // runDryRun executes a dry-run of the workflow, showing the execution plan without running commands.
@@ -579,9 +626,19 @@ func runInteractive(cmd *cobra.Command, cfg *Config, workflowName string, inputF
 	}
 	inputs = application.MergeInputs(projectCfg.Inputs, inputs)
 
-	// Create services
-	exprValidator := infraexpression.NewExprValidator()
-	wfSvc := application.NewWorkflowService(repo, stateStore, shellExecutor, logger, exprValidator)
+	setup, err := openRunSetup(ctx, cfg, logger, false)
+	if err != nil {
+		return err
+	}
+	defer setup.cleanup()
+
+	packName, _ := parseWorkflowNamespace(workflowName)
+	setupResult, err := setup.build(ctx, projectCfg, packName, repo, stateStore, shellExecutor, setup.workflowOptions()...)
+	if err != nil {
+		return err
+	}
+	defer setupResult.Cleanup()
+
 	parallelExecutor := application.NewParallelExecutor(logger)
 
 	// Create interactive prompt bound to the command's I/O streams (tests inject stdin).
@@ -589,27 +646,29 @@ func runInteractive(cmd *cobra.Command, cfg *Config, workflowName string, inputF
 
 	// Create interactive executor
 	interactiveExec := application.NewInteractiveExecutor(
-		wfSvc, shellExecutor, parallelExecutor, stateStore,
+		setupResult.WorkflowSvc, shellExecutor, parallelExecutor, stateStore,
 		logger, resolver, exprEvaluator, prompt,
 	)
 
 	// Setup template service for workflow template expansion
-	templatePaths := []string{
-		".awf/templates",
-		filepath.Join(cfg.StoragePath, "templates"),
-	}
-	templateRepo := repository.NewYAMLTemplateRepository(templatePaths)
+	templateRepo := repository.NewYAMLTemplateRepository(setup.templatePaths)
 	templateSvc := application.NewTemplateService(templateRepo, logger)
 	interactiveExec.SetTemplateService(templateSvc)
 	interactiveExec.SetAWFPaths(xdg.AWFPaths())
 	if !skipPlugins {
-		interactiveExec.SetOperationProviderFactory(func(ctx context.Context) (ports.OperationProvider, func(), error) {
-			pluginResult, initErr := initializePluginSystem(ctx, cfg, logger)
-			if initErr != nil {
-				return nil, nil, fmt.Errorf("failed to initialize plugins: %w", initErr)
+		// Share the command lifecycle between prerequisite checks and confirmed
+		// operations. Previewing a workflow without prerequisites starts nothing.
+		interactiveExec.SetPluginVersionLookupFactory(func(ctx context.Context) (ports.PluginVersionLookup, error) {
+			if err := setup.ensurePlugins(ctx); err != nil {
+				return nil, err
 			}
-			provider := discoveredOperationProvider(cfg, pluginResult)
-			return provider, pluginResult.Cleanup, nil
+			return setup.plugins.Service, nil
+		})
+		interactiveExec.SetOperationProviderFactory(func(ctx context.Context) (ports.OperationProvider, func(), error) {
+			if err := setup.ensurePlugins(ctx); err != nil {
+				return nil, nil, err
+			}
+			return discoveredOperationProvider(cfg, setup.plugins), nil, nil
 		})
 	}
 
@@ -619,7 +678,7 @@ func runInteractive(cmd *cobra.Command, cfg *Config, workflowName string, inputF
 	}
 
 	// Execute interactive workflow
-	_, execErr := interactiveExec.Run(ctx, workflowName, inputs)
+	_, execErr := interactiveExec.RunWithOptions(ctx, workflowName, inputs, ports.ValidateOptions{SkipPlugins: skipPlugins})
 	if execErr != nil {
 		// Context cancellation is a graceful interactive abort, not an error.
 		if errors.Is(execErr, context.Canceled) {
@@ -926,73 +985,16 @@ func runSingleStep(
 		return fmt.Errorf("config error: %w", err)
 	}
 
-	// Create history store (lifecycle managed by ExecutionSetup builder via WithHistoryStore)
-	historyStore, err := store.NewSQLiteHistoryStore(filepath.Join(cfg.StoragePath, "history.db"))
+	setup, err := openRunSetup(ctx, cfg, logger, !skipPlugins)
 	if err != nil {
-		return fmt.Errorf("failed to open history store: %w", err)
+		return err
 	}
+	defer setup.cleanup()
 
-	// Initialize plugin system (skip if --skip-plugins flag is set)
-	var pluginResult *PluginSystemResult
-	if !skipPlugins {
-		var initErr error
-		pluginResult, initErr = initializePluginSystem(ctx, cfg, logger)
-		if initErr != nil {
-			return fmt.Errorf("failed to initialize plugins: %w", initErr)
-		}
-		defer pluginResult.Cleanup()
-	} else {
-		// Create a stub plugin service when skipping plugins
-		pluginResult = &PluginSystemResult{
-			Service: application.NewPluginService(nil, nil, logger),
-			Manager: nil,
-			Cleanup: func() {},
-		}
-	}
-
-	// Parse namespace to set up pack context if applicable
 	packName, _ := parseWorkflowNamespace(workflowName)
-	packResolver := newPackResolver(newPackDiscoverer())
-
-	templatePaths := []string{
-		".awf/templates",
-		filepath.Join(cfg.StoragePath, "templates"),
-	}
-
-	stepAliases, aliasErr := agents.LoadAliases(projectCfg)
-	if aliasErr != nil {
-		return fmt.Errorf("config error: %w", aliasErr)
-	}
-
-	stepSetupOpts := []application.SetupOption{
-		application.WithAgentAliases(stepAliases),
-		application.WithNotifyConfig(application.NotifyConfig{DefaultBackend: projectCfg.Notify.DefaultBackend}),
-		application.WithHistoryStore(historyStore),
-		application.WithTemplatePaths(templatePaths),
-		application.WithUserInputReader(ui.NewStdinInputReader(os.Stdin, os.Stdout)),
-		application.WithPackContext(packName, packResolver),
-		application.WithAgentRoleRepository(roles.NewFilesystemAgentRoleRepository(logger)),
-	}
-
-	if !skipPlugins && pluginResult != nil {
-		stepSetupOpts = append(
-			stepSetupOpts,
-			application.WithPluginState(pluginResult.Service),
-			application.WithPluginService(pluginResult.Service),
-		)
-		operationProvider := discoveredOperationProvider(cfg, pluginResult)
-		pluginProviders := application.PluginProviders{Operations: operationProvider}
-		if pluginResult.RPCManager != nil {
-			pluginProviders.Validators = pluginResult.RPCManager.ValidatorProvider(0)
-			pluginProviders.StepTypes = pluginResult.RPCManager.StepTypeProvider(logger)
-		}
-		stepSetupOpts = append(stepSetupOpts, application.WithPluginProviders(pluginProviders))
-	}
-
-	stepSetupOpts = append(stepSetupOpts, cfg.ExecutionSetupOptions...)
-	stepSetupResult, err := application.NewExecutionSetup(repo, stateStore, shellExecutor, logger, stepSetupOpts...).Build(ctx)
+	stepSetupResult, err := setup.build(ctx, projectCfg, packName, repo, stateStore, shellExecutor)
 	if err != nil {
-		return fmt.Errorf("failed to initialize execution: %w", err)
+		return err
 	}
 	defer stepSetupResult.Cleanup()
 
@@ -1002,7 +1004,7 @@ func runSingleStep(
 	// ExecutionService caller (F108 last non-facade execution path).
 	// RunStep is a CLI-only operation on ports.SingleStepRunner (M1); the
 	// production Adapter implements both WorkflowFacade and SingleStepRunner.
-	runFacade := buildRunCapableFacade(execSvc, stepSetupResult.WorkflowSvc, historyStore, repo, infraTranscript.NewNopRecorder(), logger)
+	runFacade := buildRunCapableFacade(execSvc, stepSetupResult.WorkflowSvc, setup.historyStore, repo, infraTranscript.NewNopRecorder(), logger)
 	if runFacade == nil {
 		return fmt.Errorf("failed to initialize execution facade for step")
 	}
@@ -1024,6 +1026,9 @@ func runSingleStep(
 		StepName:   stepName,
 		Inputs:     inputs,
 		Mocks:      mocks,
+		ValidateOpts: ports.ValidateOptions{
+			SkipPlugins: skipPlugins,
+		},
 	})
 
 	// Calculate duration

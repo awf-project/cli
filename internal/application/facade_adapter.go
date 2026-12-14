@@ -573,7 +573,7 @@ func (a *Adapter) RunStep(ctx context.Context, req ports.RunStepRequest) (ports.
 	if a.executionSvc == nil {
 		return ports.StepResult{}, fmt.Errorf("RunStep: execution service not configured")
 	}
-	res, err := a.executionSvc.ExecuteSingleStep(ctx, req.Identifier, req.StepName, req.Inputs, req.Mocks)
+	res, err := a.executionSvc.ExecuteSingleStepWithOptions(ctx, req.Identifier, req.StepName, req.Inputs, req.Mocks, req.ValidateOpts)
 	if err != nil {
 		return ports.StepResult{}, err
 	}

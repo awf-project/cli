@@ -7,6 +7,7 @@ package cli_test
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +17,29 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestRunInteractiveRejectsMissingRequiredPlugin(t *testing.T) {
+	fixture := newRunPrerequisiteFixture(t, availableAndMissingPluginRequirements(), true)
+	input := strings.NewReader("y\n")
+	result := fixture.execute(t, input,
+		"run", runPrerequisiteWorkflowName,
+		"--interactive", "--breakpoint", "unused",
+		"--input", "probe="+fixture.confidentialValues[0],
+	)
+
+	require.Error(t, result.err, result.stdout+result.stderr)
+	var exitErr interface{ ExitCode() int }
+	require.True(t, errors.As(result.err, &exitErr))
+	assert.Equal(t, cli.ExitExecution, exitErr.ExitCode())
+	diagnostic := strings.Join([]string{result.stdout, result.stderr, result.err.Error()}, "\n")
+	assert.Contains(t, diagnostic, "requires.plugins."+runPrerequisiteMissingPlugin)
+	assert.Contains(t, diagnostic, runPrerequisiteMissingPlugin)
+	assert.NotContains(t, diagnostic, "requires.plugins."+runPrerequisiteAvailablePlugin)
+	assert.NoFileExists(t, fixture.markerPath)
+	assert.Equal(t, len("y\n"), input.Len())
+	fixture.requirePluginLifecycle(t)
+	fixture.assertConfidentialValuesAbsent(t, result)
+}
 
 // TestRunCommand_Interactive tests interactive mode execution
 func TestRunCommand_Interactive(t *testing.T) {

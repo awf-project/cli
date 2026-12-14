@@ -1,14 +1,15 @@
-package application_test
+package application
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
-	"github.com/awf-project/cli/internal/application"
 	"github.com/awf-project/cli/internal/domain/ports"
 	"github.com/awf-project/cli/internal/domain/transcript"
 	"github.com/awf-project/cli/internal/domain/workflow"
@@ -96,8 +97,8 @@ func requiringWorkflow(requires workflow.Requirements) *workflow.Workflow {
 	}
 }
 
-func requirementService(versions ports.PluginVersionLookup, agentPlugins ports.AgentPluginRegistry) *application.WorkflowService {
-	svc := application.NewWorkflowService(nil, nil, nil, nil, nil)
+func requirementService(versions ports.PluginVersionLookup, agentPlugins ports.AgentPluginRegistry) *WorkflowService {
+	svc := NewWorkflowService(nil, nil, nil, nil, nil)
 	svc.SetPluginVersionLookup(versions)
 	svc.SetAgentPluginRegistry(agentPlugins)
 	return svc
@@ -231,8 +232,48 @@ func TestValidateRequirements(t *testing.T) {
 	}
 }
 
+func TestValidateRequirementsLocalLookupMeetsStartupBudget(t *testing.T) {
+	svc := requirementService(fakePluginVersions{"local": "1.0.0"}, nil)
+	wf := &workflow.Workflow{Requires: workflow.Requirements{Plugins: map[string]string{"local": ""}}}
+	ctx := context.Background()
+
+	require.NoError(t, svc.validateRequirements(ctx, wf, ports.ValidateOptions{}))
+
+	const samples = 1000
+	durations := make([]time.Duration, samples)
+	for index := range durations {
+		started := time.Now()
+		err := svc.validateRequirements(ctx, wf, ports.ValidateOptions{})
+		durations[index] = time.Since(started)
+		require.NoError(t, err)
+	}
+
+	slices.Sort(durations)
+	p95 := durations[(95*samples+99)/100-1]
+	const budget = 100 * time.Millisecond
+	t.Logf("samples=%d p95=%s budget=%s", samples, p95, budget)
+	assert.Less(t, p95, budget)
+}
+
+func BenchmarkValidateRequirementsLocalLookup(b *testing.B) {
+	svc := requirementService(fakePluginVersions{"local": "1.0.0"}, nil)
+	wf := &workflow.Workflow{Requires: workflow.Requirements{Plugins: map[string]string{"local": ""}}}
+	ctx := context.Background()
+
+	require.NoError(b, svc.validateRequirements(ctx, wf, ports.ValidateOptions{}))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		err := svc.validateRequirements(ctx, wf, ports.ValidateOptions{})
+		if err != nil {
+			b.StopTimer()
+			b.Fatalf("validate requirements: %v", err)
+		}
+	}
+}
+
 func TestValidateRequirements_NotCheckedWithoutLookups(t *testing.T) {
-	svc := application.NewWorkflowService(nil, nil, nil, nil, nil)
+	svc := NewWorkflowService(nil, nil, nil, nil, nil)
 	wf := requiringWorkflow(workflow.Requirements{Plugins: map[string]string{"jira": ""}, AgentPlugins: map[string][]string{"claude": {"egm@egm"}}})
 
 	require.NoError(t, svc.ValidateLoadedWorkflow(context.Background(), wf, "needs", ports.ValidateOptions{}))
@@ -247,7 +288,7 @@ const (
 )
 
 type callWorkflowServicesFixture struct {
-	execution              *application.ExecutionService
+	execution              *ExecutionService
 	parent                 *workflow.Workflow
 	executor               *testmocks.MockCommandExecutor
 	logger                 *testmocks.MockLogger
@@ -258,12 +299,20 @@ type callWorkflowServicesFixture struct {
 
 func (f *callWorkflowServicesFixture) commandCount(command string) int {
 	count := 0
-	for _, program := range commandPrograms(f.executor.GetCalls()) {
+	for _, program := range requirementCommandPrograms(f.executor.GetCalls()) {
 		if program == command {
 			count++
 		}
 	}
 	return count
+}
+
+func requirementCommandPrograms(calls []*ports.Command) []string {
+	programs := make([]string, 0, len(calls))
+	for _, call := range calls {
+		programs = append(programs, call.Program)
+	}
+	return programs
 }
 
 func (f *callWorkflowServicesFixture) assertNoChildActivity(t *testing.T) {
@@ -293,11 +342,11 @@ func callWorkflowServices(t *testing.T, childRequires workflow.Requirements, ver
 	executor := testmocks.NewMockCommandExecutor()
 	executor.SetCommandResult("", &ports.CommandResult{ExitCode: 0})
 	store := testmocks.NewMockStateStore()
-	wfSvc := application.NewWorkflowService(testmocks.NewMockWorkflowRepository(), store, executor, logger, nil)
+	wfSvc := NewWorkflowService(testmocks.NewMockWorkflowRepository(), store, executor, logger, nil)
 	wfSvc.SetPluginVersionLookup(versions)
 	resolver := &countingResolver{delegate: interpolation.NewTemplateResolver()}
-	execSvc := application.NewExecutionService(wfSvc, executor, application.NewParallelExecutor(logger), store, logger,
-		resolver, application.NewHistoryService(testmocks.NewMockHistoryStore(), logger))
+	execSvc := NewExecutionService(wfSvc, executor, NewParallelExecutor(logger), store, logger,
+		resolver, NewHistoryService(testmocks.NewMockHistoryStore(), logger))
 	execSvc.SetAgentRegistry(testmocks.NewMockAgentRegistry())
 	execSvc.SetEvaluator(infraexpr.NewExprEvaluator())
 
@@ -450,7 +499,7 @@ func TestExecuteCallWorkflowStep_ChecksTheRequirementsOfTheChild(t *testing.T) {
 		}
 		assert.Equal(t, 1, fixture.commandCount("echo first-fallback"))
 		assert.Equal(t, 1, fixture.commandCount("echo second-fallback"))
-		assert.Equal(t, []string{"echo first-fallback", "echo second-fallback"}, commandPrograms(fixture.executor.GetCalls()))
+		assert.Equal(t, []string{"echo first-fallback", "echo second-fallback"}, requirementCommandPrograms(fixture.executor.GetCalls()))
 		fixture.assertNoChildActivity(t)
 		for _, message := range fixture.logger.GetMessages() {
 			rendered := fmt.Sprint(message.Fields)

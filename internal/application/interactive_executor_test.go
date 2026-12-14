@@ -211,6 +211,567 @@ func newInteractiveRealResolver() *interactiveRealResolverAdapter {
 	}
 }
 
+const (
+	interactiveInputCanary    = "INPUT_SECRET_CANARY_6f31"
+	interactiveDefaultCanary  = "DEFAULT_TOKEN_CANARY_4a92"
+	interactiveRegistryCanary = "REGISTRY_CONFIG_CANARY_8bd7"
+	interactiveLoggerCanary   = "LOGGER_SECRET_CANARY_2ce4"
+	interactiveCommandCanary  = "COMMAND_SECRET_CANARY_19af"
+	interactivePromptCanary   = "PROMPT_SECRET_CANARY_73d0"
+	interactiveHookCanary     = "HOOK_SECRET_CANARY_f584"
+)
+
+type interactivePrerequisiteVersions struct {
+	versions map[string]string
+	lookups  []string
+}
+
+func (v *interactivePrerequisiteVersions) EnabledPluginVersion(name string) (string, bool) {
+	v.lookups = append(v.lookups, name)
+	version, ok := v.versions[name]
+	return version, ok
+}
+
+type interactivePrerequisiteAgentPlugins struct {
+	installed map[string]bool
+	err       error
+	lookups   []string
+}
+
+func (p *interactivePrerequisiteAgentPlugins) Supports(provider string) bool {
+	p.lookups = append(p.lookups, "supports:"+provider)
+	return provider == "claude"
+}
+
+func (p *interactivePrerequisiteAgentPlugins) Installed(
+	_ context.Context,
+	provider string,
+	plugin string,
+) (bool, error) {
+	p.lookups = append(p.lookups, "installed:"+provider+"/"+plugin)
+	return p.installed[plugin], p.err
+}
+
+type interactivePrerequisiteExecutor struct {
+	commands []string
+}
+
+func (e *interactivePrerequisiteExecutor) Execute(
+	_ context.Context,
+	cmd *ports.Command,
+) (*ports.CommandResult, error) {
+	e.commands = append(e.commands, cmd.Program)
+	return &ports.CommandResult{Stdout: "observable command output\n", ExitCode: 0}, nil
+}
+
+type interactivePrerequisiteStore struct {
+	saves int
+}
+
+func (s *interactivePrerequisiteStore) Save(context.Context, *workflow.ExecutionContext) error {
+	s.saves++
+	return nil
+}
+
+func (*interactivePrerequisiteStore) Load(context.Context, string) (*workflow.ExecutionContext, error) {
+	return nil, errors.New("unexpected interactive prerequisite state load")
+}
+
+func (*interactivePrerequisiteStore) Delete(context.Context, string) error { return nil }
+
+func (*interactivePrerequisiteStore) List(context.Context) ([]string, error) { return []string{}, nil }
+
+type interactivePrerequisiteParallelExecutor struct {
+	calls int
+}
+
+func (e *interactivePrerequisiteParallelExecutor) Execute(
+	context.Context,
+	*workflow.Workflow,
+	[]string,
+	workflow.ParallelConfig,
+	*workflow.ExecutionContext,
+	ports.StepExecutor,
+) (*workflow.ParallelResult, error) {
+	e.calls++
+	return workflow.NewParallelResult(), nil
+}
+
+type interactivePrerequisitePrompt struct {
+	headerCalls    int
+	promptCalls    int
+	displayCalls   int
+	completedCalls int
+}
+
+func (p *interactivePrerequisitePrompt) ShowHeader(string) { p.headerCalls++ }
+
+func (p *interactivePrerequisitePrompt) ShowStepDetails(*workflow.InteractiveStepInfo) {
+	p.displayCalls++
+}
+
+func (p *interactivePrerequisitePrompt) ShowExecuting(string) { p.displayCalls++ }
+
+func (p *interactivePrerequisitePrompt) ShowStepResult(*workflow.StepState, string) {
+	p.displayCalls++
+}
+
+func (p *interactivePrerequisitePrompt) ShowAborted() { p.displayCalls++ }
+
+func (p *interactivePrerequisitePrompt) ShowSkipped(string, string) { p.displayCalls++ }
+
+func (p *interactivePrerequisitePrompt) ShowCompleted(workflow.ExecutionStatus) {
+	p.completedCalls++
+}
+
+func (p *interactivePrerequisitePrompt) ShowError(error) { p.displayCalls++ }
+
+func (p *interactivePrerequisitePrompt) PromptAction(
+	context.Context,
+	bool,
+) (workflow.InteractiveAction, error) {
+	p.promptCalls++
+	return workflow.ActionContinue, nil
+}
+
+func (*interactivePrerequisitePrompt) EditInput(_ context.Context, _ string, current any) (any, error) {
+	return current, nil
+}
+
+func (*interactivePrerequisitePrompt) ShowContext(*workflow.RuntimeContext) {}
+
+type interactivePrerequisiteLogger struct {
+	trap    string
+	entries []string
+}
+
+func (l *interactivePrerequisiteLogger) record(level, msg string, fields ...any) {
+	l.entries = append(l.entries, l.trap+" "+level+" "+msg+" "+fmt.Sprint(fields...))
+}
+
+func (l *interactivePrerequisiteLogger) Debug(msg string, fields ...any) {
+	l.record("debug", msg, fields...)
+}
+
+func (l *interactivePrerequisiteLogger) Info(msg string, fields ...any) {
+	l.record("info", msg, fields...)
+}
+
+func (l *interactivePrerequisiteLogger) Warn(msg string, fields ...any) {
+	l.record("warn", msg, fields...)
+}
+
+func (l *interactivePrerequisiteLogger) Error(msg string, fields ...any) {
+	l.record("error", msg, fields...)
+}
+
+func (l *interactivePrerequisiteLogger) WithContext(map[string]any) ports.Logger { return l }
+
+type interactivePrerequisiteSystem struct {
+	executor     *application.InteractiveExecutor
+	command      *interactivePrerequisiteExecutor
+	store        *interactivePrerequisiteStore
+	parallel     *interactivePrerequisiteParallelExecutor
+	prompt       *interactivePrerequisitePrompt
+	logger       *interactivePrerequisiteLogger
+	versions     *interactivePrerequisiteVersions
+	agentPlugins *interactivePrerequisiteAgentPlugins
+}
+
+func newInteractivePrerequisiteSystem(
+	t *testing.T,
+	wf *workflow.Workflow,
+	versions map[string]string,
+	agentPlugins *interactivePrerequisiteAgentPlugins,
+) *interactivePrerequisiteSystem {
+	t.Helper()
+	repo := newMockRepository()
+	repo.workflows[wf.Name] = wf
+	command := &interactivePrerequisiteExecutor{}
+	store := &interactivePrerequisiteStore{}
+	parallel := &interactivePrerequisiteParallelExecutor{}
+	prompt := &interactivePrerequisitePrompt{}
+	logger := &interactivePrerequisiteLogger{trap: interactiveLoggerCanary}
+	pluginVersions := &interactivePrerequisiteVersions{versions: versions}
+	wfSvc := application.NewWorkflowService(repo, store, command, logger, nil)
+	wfSvc.SetPluginVersionLookup(pluginVersions)
+	wfSvc.SetAgentPluginRegistry(agentPlugins)
+
+	return &interactivePrerequisiteSystem{
+		executor: application.NewInteractiveExecutor(
+			wfSvc,
+			command,
+			parallel,
+			store,
+			logger,
+			newMockResolver(),
+			newMockExpressionEvaluator(),
+			prompt,
+		),
+		command:      command,
+		store:        store,
+		parallel:     parallel,
+		prompt:       prompt,
+		logger:       logger,
+		versions:     pluginVersions,
+		agentPlugins: agentPlugins,
+	}
+}
+
+func interactivePrerequisiteRejectionWorkflow(requires workflow.Requirements) *workflow.Workflow {
+	return &workflow.Workflow{
+		Name:     "interactive-prerequisite-rejection",
+		Initial:  "fanout",
+		Requires: requires,
+		Inputs: []workflow.Input{
+			{Name: "default-token", Type: "string", Default: interactiveDefaultCanary},
+		},
+		Steps: map[string]*workflow.Step{
+			"fanout": {
+				Name:      "fanout",
+				Type:      workflow.StepTypeParallel,
+				Branches:  []string{"run"},
+				OnSuccess: "done",
+				Hooks: workflow.StepHooks{Pre: workflow.Hook{
+					{Command: "echo " + interactiveHookCanary},
+				}},
+			},
+			"run": {
+				Name:      "run",
+				Type:      workflow.StepTypeCommand,
+				Command:   "echo " + interactiveCommandCanary,
+				Agent:     &workflow.AgentConfig{Prompt: interactivePromptCanary},
+				OnSuccess: "done",
+			},
+			"done": {Name: "done", Type: workflow.StepTypeTerminal, Status: workflow.TerminalSuccess},
+		},
+	}
+}
+
+func interactivePrerequisiteExecutionWorkflow(requires workflow.Requirements) *workflow.Workflow {
+	return &workflow.Workflow{
+		Name:     "interactive-prerequisite-execution",
+		Initial:  "run",
+		Requires: requires,
+		Inputs: []workflow.Input{
+			{Name: "default-token", Type: "string", Default: interactiveDefaultCanary},
+		},
+		Steps: map[string]*workflow.Step{
+			"run": {
+				Name:      "run",
+				Type:      workflow.StepTypeCommand,
+				Command:   "echo observable-command",
+				OnSuccess: "done",
+			},
+			"done": {Name: "done", Type: workflow.StepTypeTerminal, Status: workflow.TerminalSuccess},
+		},
+	}
+}
+
+func collectInteractiveValidationErrors(err error) []workflow.ValidationError {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		validationErrors := make([]workflow.ValidationError, 0, len(joined.Unwrap()))
+		for _, child := range joined.Unwrap() {
+			validationErrors = append(validationErrors, collectInteractiveValidationErrors(child)...)
+		}
+		return validationErrors
+	}
+
+	var validationErr workflow.ValidationError
+	if errors.As(err, &validationErr) {
+		return []workflow.ValidationError{validationErr}
+	}
+	return nil
+}
+
+func assertInteractivePrerequisiteConfidentiality(
+	t *testing.T,
+	err error,
+	logger *interactivePrerequisiteLogger,
+) {
+	t.Helper()
+	diagnostics := fmt.Sprintf("error=%v logs=%v", err, logger.entries)
+	for _, canary := range []string{
+		interactiveInputCanary,
+		interactiveDefaultCanary,
+		interactiveRegistryCanary,
+		interactiveLoggerCanary,
+		interactiveCommandCanary,
+		interactivePromptCanary,
+		interactiveHookCanary,
+	} {
+		assert.NotContains(t, diagnostics, canary)
+	}
+}
+
+func TestInteractiveExecutorStartupErrorsPrecedePrerequisitesAndPrompt(t *testing.T) {
+	templateFailure := errors.New("template is unreadable")
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, tt := range []struct {
+		name      string
+		ctx       context.Context
+		missing   bool
+		wantCause error
+	}{
+		{name: "cancelled before load", ctx: cancelled, missing: true, wantCause: context.Canceled},
+		{name: "workflow missing", ctx: context.Background(), missing: true},
+		{name: "template expansion failed", ctx: context.Background(), wantCause: templateFailure},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			wf := interactivePrerequisiteExecutionWorkflow(workflow.Requirements{Plugins: map[string]string{"missing": ""}})
+			wf.Steps[wf.Initial].TemplateRef = &workflow.WorkflowTemplateRef{TemplateName: "child"}
+			system := newInteractivePrerequisiteSystem(t, wf, nil, nil)
+			templates := &mockTemplateRepository{getError: templateFailure}
+			system.executor.SetTemplateService(application.NewTemplateService(templates, system.logger))
+			name := wf.Name
+			if tt.missing {
+				name = "unknown"
+			}
+
+			result, err := system.executor.RunWithOptions(tt.ctx, name, nil, ports.ValidateOptions{})
+
+			assert.Nil(t, result)
+			if tt.wantCause != nil {
+				require.ErrorIs(t, err, tt.wantCause)
+			} else {
+				var loadErr *domainerrors.StructuredError
+				require.ErrorAs(t, err, &loadErr)
+				assert.Equal(t, domainerrors.ErrorCodeUserInputMissingFile, loadErr.Code)
+			}
+			assert.Empty(t, system.versions.lookups)
+			assert.Zero(t, system.prompt.headerCalls)
+			assert.Zero(t, system.prompt.promptCalls)
+			assert.Zero(t, system.store.saves)
+			assert.Empty(t, system.command.commands)
+		})
+	}
+}
+
+func TestInteractiveExecutorCheckpointsCommandInterpolationFailureWhenSkippingPlugins(t *testing.T) {
+	wf := interactivePrerequisiteExecutionWorkflow(workflow.Requirements{Plugins: map[string]string{"missing": ""}})
+	wf.Steps[wf.Initial].Command = "echo {{"
+	repo := newMockRepository()
+	repo.workflows[wf.Name] = wf
+	store := newMockStateStore()
+	command := &interactivePrerequisiteExecutor{}
+	logger := &mockLogger{}
+	wfSvc := application.NewWorkflowService(repo, store, command, logger, nil)
+	executor := application.NewInteractiveExecutor(
+		wfSvc, command, newMockParallelExecutor(), store, logger, newInteractiveRealResolver(), newMockExpressionEvaluator(), newMockPrompt(),
+	)
+	executor.SetBreakpoints([]string{"unused"})
+
+	result, err := executor.RunWithOptions(context.Background(), wf.Name, nil, ports.ValidateOptions{SkipPlugins: true})
+
+	var parseErr *interpolation.ParseError
+	require.ErrorAs(t, err, &parseErr)
+	require.NotNil(t, result)
+	assert.Equal(t, workflow.StatusFailed, result.Status)
+	saved := store.states[result.WorkflowID]
+	require.NotNil(t, saved)
+	assert.Equal(t, workflow.StatusFailed, saved.Status)
+	assert.Equal(t, wf.Initial, saved.CurrentStep)
+	assert.Empty(t, command.commands)
+}
+
+func TestInteractiveExecutorRejectsMissingRequiredPluginBeforeExecution(t *testing.T) {
+	registryFailure := errors.New("agent plugin registry unavailable")
+	tests := []struct {
+		name         string
+		requires     workflow.Requirements
+		versions     map[string]string
+		agentPlugins *interactivePrerequisiteAgentPlugins
+		useWrapper   bool
+		want         []workflow.ValidationError
+	}{
+		{
+			name: "one missing awf plugin among available requirements",
+			requires: workflow.Requirements{
+				Plugins:      map[string]string{"available-awf": ">=1.0.0", "missing-awf": ""},
+				AgentPlugins: map[string][]string{"claude": {"available@market"}},
+			},
+			versions: map[string]string{"available-awf": "1.4.0", "unrelated-awf": interactiveRegistryCanary},
+			agentPlugins: &interactivePrerequisiteAgentPlugins{installed: map[string]bool{
+				"available@market":        true,
+				interactiveRegistryCanary: true,
+			}},
+			useWrapper: true,
+			want: []workflow.ValidationError{{
+				Level: workflow.ValidationLevelError,
+				Code:  workflow.ErrRequirementNotMet,
+				Message: "the workflow requires the awf plugin \"missing-awf\", which is not installed or not enabled: " +
+					"install it with `awf plugin install <owner>/<repository>`, then run `awf plugin enable missing-awf`",
+				Path: "requires.plugins.missing-awf",
+			}},
+		},
+		{
+			name: "multiple missing plugins are reported deterministically",
+			requires: workflow.Requirements{
+				Plugins: map[string]string{"missing-alpha": "", "missing-zeta": ""},
+				AgentPlugins: map[string][]string{
+					"claude": {"missing@market"},
+				},
+			},
+			versions: map[string]string{"unrelated-awf": interactiveRegistryCanary},
+			agentPlugins: &interactivePrerequisiteAgentPlugins{installed: map[string]bool{
+				interactiveRegistryCanary: true,
+			}},
+			want: []workflow.ValidationError{
+				{
+					Level: workflow.ValidationLevelError,
+					Code:  workflow.ErrRequirementNotMet,
+					Message: "the workflow requires the awf plugin \"missing-alpha\", which is not installed or not enabled: " +
+						"install it with `awf plugin install <owner>/<repository>`, then run `awf plugin enable missing-alpha`",
+					Path: "requires.plugins.missing-alpha",
+				},
+				{
+					Level: workflow.ValidationLevelError,
+					Code:  workflow.ErrRequirementNotMet,
+					Message: "the workflow requires the awf plugin \"missing-zeta\", which is not installed or not enabled: " +
+						"install it with `awf plugin install <owner>/<repository>`, then run `awf plugin enable missing-zeta`",
+					Path: "requires.plugins.missing-zeta",
+				},
+				{
+					Level: workflow.ValidationLevelError,
+					Code:  workflow.ErrRequirementNotMet,
+					Message: "the workflow requires the claude plugin \"missing@market\", which is not installed: " +
+						"install it with `claude plugin install missing@market`",
+					Path: "requires.agent_plugins.claude",
+				},
+			},
+		},
+		{
+			name: "unreadable agent plugin registry fails closed",
+			requires: workflow.Requirements{
+				Plugins:      map[string]string{"available-awf": ""},
+				AgentPlugins: map[string][]string{"claude": {"required@market"}},
+			},
+			versions: map[string]string{"available-awf": "dev", "unrelated-awf": interactiveRegistryCanary},
+			agentPlugins: &interactivePrerequisiteAgentPlugins{
+				installed: map[string]bool{interactiveRegistryCanary: true},
+				err:       registryFailure,
+			},
+			want: []workflow.ValidationError{{
+				Level:   workflow.ValidationLevelError,
+				Code:    workflow.ErrRequirementNotMet,
+				Message: `the plugins of the agent provider "claude" cannot be read: agent plugin registry unavailable`,
+				Path:    "requires.agent_plugins.claude",
+			}},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			wf := interactivePrerequisiteRejectionWorkflow(tt.requires)
+			system := newInteractivePrerequisiteSystem(t, wf, tt.versions, tt.agentPlugins)
+			inputs := map[string]any{"secret": interactiveInputCanary}
+
+			var execCtx *workflow.ExecutionContext
+			var err error
+			if tt.useWrapper {
+				execCtx, err = system.executor.Run(context.Background(), wf.Name, inputs)
+			} else {
+				execCtx, err = system.executor.RunWithOptions(
+					context.Background(),
+					wf.Name,
+					inputs,
+					ports.ValidateOptions{ValidatorTimeout: time.Second},
+				)
+			}
+
+			require.Error(t, err)
+			assert.Nil(t, execCtx)
+			assert.Equal(t, tt.want, collectInteractiveValidationErrors(err))
+			wantDiagnostics := make([]string, 0, len(tt.want))
+			for _, validationErr := range tt.want {
+				wantDiagnostics = append(wantDiagnostics, validationErr.Error())
+			}
+			assert.Equal(t, strings.Join(wantDiagnostics, "\n"), err.Error())
+			assert.Zero(t, system.prompt.headerCalls)
+			assert.Zero(t, system.prompt.promptCalls)
+			assert.Zero(t, system.prompt.displayCalls)
+			assert.Zero(t, system.prompt.completedCalls)
+			assert.Zero(t, system.store.saves)
+			assert.Zero(t, system.parallel.calls)
+			assert.Empty(t, system.command.commands)
+			assert.Empty(t, system.logger.entries)
+			assertInteractivePrerequisiteConfidentiality(t, err, system.logger)
+		})
+	}
+}
+
+func TestInteractiveExecutorExecutesWhenRequiredPluginsAreAvailable(t *testing.T) {
+	requires := workflow.Requirements{
+		Plugins:      map[string]string{"available-awf": ">=1.0.0"},
+		AgentPlugins: map[string][]string{"claude": {"available@market"}},
+	}
+	wf := interactivePrerequisiteExecutionWorkflow(requires)
+	agentPlugins := &interactivePrerequisiteAgentPlugins{installed: map[string]bool{
+		"available@market":        true,
+		interactiveRegistryCanary: true,
+	}}
+	system := newInteractivePrerequisiteSystem(
+		t,
+		wf,
+		map[string]string{"available-awf": "1.4.0", "unrelated-awf": interactiveRegistryCanary},
+		agentPlugins,
+	)
+
+	execCtx, err := system.executor.RunWithOptions(
+		context.Background(),
+		wf.Name,
+		map[string]any{"secret": interactiveInputCanary},
+		ports.ValidateOptions{ValidatorTimeout: time.Second},
+	)
+
+	require.NoError(t, err)
+	require.NotNil(t, execCtx)
+	assert.Equal(t, workflow.StatusCompleted, execCtx.Status)
+	assert.Equal(t, 1, system.prompt.headerCalls)
+	assert.Equal(t, 1, system.prompt.promptCalls)
+	assert.Equal(t, []string{"echo observable-command"}, system.command.commands)
+	assert.NotEmpty(t, system.versions.lookups)
+	assert.NotEmpty(t, system.agentPlugins.lookups)
+	assert.Empty(t, system.logger.entries)
+	assertInteractivePrerequisiteConfidentiality(t, err, system.logger)
+}
+
+func TestInteractiveExecutorHonorsSkipPlugins(t *testing.T) {
+	requires := workflow.Requirements{
+		Plugins:      map[string]string{"missing-awf": ""},
+		AgentPlugins: map[string][]string{"claude": {"missing@market"}},
+	}
+	wf := interactivePrerequisiteExecutionWorkflow(requires)
+	agentPlugins := &interactivePrerequisiteAgentPlugins{installed: map[string]bool{
+		interactiveRegistryCanary: true,
+	}}
+	system := newInteractivePrerequisiteSystem(
+		t,
+		wf,
+		map[string]string{"unrelated-awf": interactiveRegistryCanary},
+		agentPlugins,
+	)
+
+	execCtx, err := system.executor.RunWithOptions(
+		context.Background(),
+		wf.Name,
+		map[string]any{"secret": interactiveInputCanary},
+		ports.ValidateOptions{SkipPlugins: true, ValidatorTimeout: time.Second},
+	)
+
+	require.NoError(t, err)
+	require.NotNil(t, execCtx)
+	assert.Equal(t, workflow.StatusCompleted, execCtx.Status)
+	assert.Equal(t, 1, system.prompt.headerCalls)
+	assert.Equal(t, 1, system.prompt.promptCalls)
+	assert.Equal(t, []string{"echo observable-command"}, system.command.commands)
+	assert.Empty(t, system.versions.lookups)
+	assert.Empty(t, system.agentPlugins.lookups)
+	assert.Empty(t, system.logger.entries)
+	assertInteractivePrerequisiteConfidentiality(t, err, system.logger)
+}
+
 // TestInteractiveExecutor_LocalOverGlobal_CommandResolution verifies that executeStep() applies
 // local-over-global resolution: when {{.awf.scripts_dir}} is used in a command and the referenced
 // file exists in the workflow's local .awf/scripts/, it resolves to the local path instead of the

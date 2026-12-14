@@ -96,3 +96,9 @@
 {"ts":1797205140,"op":"assert","clause":"trigger('apply_validate_options_skip_plugins_consistently','',project)"}
 {"ts":1797205140,"op":"assert","clause":"rule('keep_feature_traceability_in_task_metadata',pitfall,'Always keep feature or issue traceability in task metadata and specification files; never add issue identifiers as source-code comments.',high,'implement')"}
 {"ts":1797205140,"op":"assert","clause":"trigger('keep_feature_traceability_in_task_metadata','',project)"}
+{"ts":1797261933,"op":"assert","clause":"rule('preflight_prerequisites_before_targeted_execution',architecture,'Always perform canonical prerequisite preflight after workflow loading and template expansion but before targeted-step or interactive execution, honoring ValidateOptions.',high,'implement')"}
+{"ts":1797261933,"op":"assert","clause":"trigger('preflight_prerequisites_before_targeted_execution','',project)"}
+{"ts":1797261933,"op":"assert","clause":"rule('reuse_plugin_aware_interactive_workflow_service',architecture,'Always use the plugin-aware ExecutionSetup workflow service for interactive execution so prerequisite validation and plugin lifecycle share one service.',high,'implement')"}
+{"ts":1797261933,"op":"assert","clause":"trigger('reuse_plugin_aware_interactive_workflow_service','',project)"}
+{"ts":1797261934,"op":"assert","clause":"rule('test_public_cli_prerequisite_enforcement',test,'Always test public CLI prerequisite enforcement with isolated marker-file workflows and a real locally installed plugin fixture.',high,'implement')"}
+{"ts":1797261934,"op":"assert","clause":"trigger('test_public_cli_prerequisite_enforcement','',project)"}

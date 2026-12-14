@@ -17,26 +17,27 @@ import (
 // InteractiveExecutor executes workflows in step-by-step interactive mode.
 // It pauses before each step, prompts for user action, and displays results.
 type InteractiveExecutor struct {
-	wfSvc            *WorkflowService
-	executor         ports.CommandExecutor
-	parallelExecutor ports.ParallelExecutor
-	store            ports.StateStore
-	logger           ports.Logger
-	resolver         interpolation.Resolver
-	evaluator        ports.ExpressionEvaluator
-	hookExecutor     *HookExecutor
-	loopExecutor     *LoopExecutor
-	templateSvc      *TemplateService
-	prompt           ports.InteractivePrompt
-	breakpoints      map[string]bool // steps to pause at (nil = pause at all steps)
-	stdoutWriter     io.Writer
-	stderrWriter     io.Writer
-	awfPaths         map[string]string
-	process          processSnapshot // environment, working dir, user and hostname, read once
-	operationMu      sync.Mutex
-	operationFactory func(context.Context) (ports.OperationProvider, func(), error)
-	operationExec    *ExecutionService
-	operationCleanup func()
+	wfSvc               *WorkflowService
+	executor            ports.CommandExecutor
+	parallelExecutor    ports.ParallelExecutor
+	store               ports.StateStore
+	logger              ports.Logger
+	resolver            interpolation.Resolver
+	evaluator           ports.ExpressionEvaluator
+	hookExecutor        *HookExecutor
+	loopExecutor        *LoopExecutor
+	templateSvc         *TemplateService
+	prompt              ports.InteractivePrompt
+	breakpoints         map[string]bool // steps to pause at (nil = pause at all steps)
+	stdoutWriter        io.Writer
+	stderrWriter        io.Writer
+	awfPaths            map[string]string
+	process             processSnapshot // environment, working dir, user and hostname, read once
+	pluginLookupFactory func(context.Context) (ports.PluginVersionLookup, error)
+	operationMu         sync.Mutex
+	operationFactory    func(context.Context) (ports.OperationProvider, func(), error)
+	operationExec       *ExecutionService
+	operationCleanup    func()
 }
 
 // NewInteractiveExecutor creates a new interactive executor.
@@ -66,6 +67,12 @@ func NewInteractiveExecutor(
 		wfSvc, executor, parallelExecutor, store, logger, resolver, nil, evaluator,
 	)
 	return interactive
+}
+
+// SetPluginVersionLookupFactory defers plugin startup until a workflow declares
+// AWF prerequisites. A lookup supplied by the workflow service takes precedence.
+func (e *InteractiveExecutor) SetPluginVersionLookupFactory(factory func(context.Context) (ports.PluginVersionLookup, error)) {
+	e.pluginLookupFactory = factory
 }
 
 // SetOperationProviderFactory configures lazy operation infrastructure. The
@@ -108,11 +115,20 @@ func (e *InteractiveExecutor) SetOutputWriters(stdout, stderr io.Writer) {
 	e.stderrWriter = stderr
 }
 
-// Run executes the workflow in interactive mode.
-// It returns the final execution context and any error.
+// Run executes the workflow in interactive mode with prerequisite validation enabled.
+func (e *InteractiveExecutor) Run(ctx context.Context, workflowName string, inputs map[string]any) (*workflow.ExecutionContext, error) {
+	return e.RunWithOptions(ctx, workflowName, inputs, ports.ValidateOptions{})
+}
+
+// RunWithOptions executes the workflow in interactive mode using the supplied validation options.
 //
 //nolint:gocognit // Complexity 40: interactive execution loop handles user prompts, breakpoints, step inspection, state persistence. Interactive debugging requires this complexity.
-func (e *InteractiveExecutor) Run(ctx context.Context, workflowName string, inputs map[string]any) (*workflow.ExecutionContext, error) {
+func (e *InteractiveExecutor) RunWithOptions(
+	ctx context.Context,
+	workflowName string,
+	inputs map[string]any,
+	opts ports.ValidateOptions,
+) (*workflow.ExecutionContext, error) {
 	defer e.cleanupOperationProvider()
 	// Check for context cancellation
 	select {
@@ -132,6 +148,17 @@ func (e *InteractiveExecutor) Run(ctx context.Context, workflowName string, inpu
 		if err := e.templateSvc.ExpandWorkflow(ctx, wf); err != nil {
 			return nil, fmt.Errorf("failed to expand templates: %w", err)
 		}
+	}
+
+	if !opts.SkipPlugins && len(wf.Requires.Plugins) > 0 && e.wfSvc.pluginVersions == nil && e.pluginLookupFactory != nil {
+		lookup, lookupErr := e.pluginLookupFactory(ctx)
+		if lookupErr != nil {
+			return nil, lookupErr
+		}
+		e.wfSvc.SetPluginVersionLookup(lookup)
+	}
+	if err := e.wfSvc.validateRequirements(ctx, wf, opts); err != nil {
+		return nil, err
 	}
 
 	// Initialize execution context
