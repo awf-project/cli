@@ -37,8 +37,7 @@ func TestValidValidationRules_ContainsAllRules(t *testing.T) {
 	assert.Contains(t, pluginmodel.ValidValidationRules, "url")
 	assert.Contains(t, pluginmodel.ValidValidationRules, "email")
 	assert.Contains(t, pluginmodel.ValidValidationRules, "nonblank")
-	assert.Contains(t, pluginmodel.ValidValidationRules, pluginmodel.ValidationRuleNotifierBackend)
-	assert.Len(t, pluginmodel.ValidValidationRules, 4)
+	assert.Len(t, pluginmodel.ValidValidationRules, 3)
 }
 
 func TestValidValidationRules_IsSlice(t *testing.T) {

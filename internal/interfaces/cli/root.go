@@ -57,6 +57,12 @@ func WithDiscoveredOperationProvider(provider ports.OperationProvider) RootOptio
 	return func(cfg *Config) { cfg.DiscoveredOperations = provider }
 }
 
+// WithPluginSystemInitializer supplies command-scoped plugin discovery and
+// startup. A nil initializer preserves the production default.
+func WithPluginSystemInitializer(initializer PluginSystemInitializer) RootOption {
+	return func(cfg *Config) { cfg.pluginSystemInitializer = initializer }
+}
+
 func NewRootCommand(opts ...RootOption) *cobra.Command {
 	cfg := DefaultConfig()
 	for _, opt := range opts {

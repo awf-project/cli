@@ -122,14 +122,14 @@ func TestPluginListCommand_NoPlugins(t *testing.T) {
 
 	var plugins []map[string]any
 	require.NoError(t, json.Unmarshal(out.Bytes(), &plugins))
-	assert.Len(t, plugins, 4)
+	assert.Len(t, plugins, 3)
 
 	output := out.String()
 	// With builtin plugins always present, the isolated inventory has exactly four entries.
 	assert.Contains(t, output, "github", "should show github builtin")
 	assert.Contains(t, output, "http", "should show http builtin")
 	assert.Contains(t, output, "notify", "should show notify builtin")
-	assert.Contains(t, output, "notifier", "should show notifier builtin")
+	assert.NotContains(t, output, "notifier", "Notifier is an external plugin")
 	// Should NOT show the "No plugins found" message since builtins exist
 	assert.NotContains(t, output, "No plugins found", "should not show no plugins message when builtins exist")
 }
@@ -169,7 +169,7 @@ capabilities:
 
 	var plugins []map[string]any
 	require.NoError(t, json.Unmarshal(out.Bytes(), &plugins))
-	assert.Len(t, plugins, 6)
+	assert.Len(t, plugins, 5)
 	assert.Contains(t, out.String(), "test-plugin")
 	assert.Contains(t, out.String(), "second-plugin")
 }
@@ -301,13 +301,13 @@ capabilities:
 	output := out.String()
 	lines := strings.Split(strings.TrimSpace(output), "\n")
 
-	assert.Len(t, lines, 6, "quiet mode should output four builtins and two external plugins")
+	assert.Len(t, lines, 5, "quiet mode should output three builtins and two external plugins")
 	assert.Contains(t, output, "plugin-one")
 	assert.Contains(t, output, "plugin-two")
 	assert.Contains(t, output, "github")
 	assert.Contains(t, output, "http")
 	assert.Contains(t, output, "notify")
-	assert.Contains(t, output, "notifier")
+	assert.NotContains(t, lines, "notifier")
 }
 
 func TestPluginListCommand_ShowsDisabledPlugins(t *testing.T) {
@@ -926,7 +926,7 @@ func TestPluginListCommand_ListsRegisteredBuiltins(t *testing.T) {
 	assert.Contains(t, output, "github", "should show github builtin provider")
 	assert.Contains(t, output, "http", "should show http builtin provider")
 	assert.Contains(t, output, "notify", "should show notify builtin provider")
-	assert.Contains(t, output, "notifier", "should show notifier builtin provider")
+	assert.NotContains(t, output, "notifier", "Notifier is an external plugin")
 }
 
 func TestPluginListCommand_JSONOutputIncludesTypeAndOperations(t *testing.T) {
