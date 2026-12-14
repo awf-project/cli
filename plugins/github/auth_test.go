@@ -2,7 +2,10 @@ package github
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -146,15 +149,23 @@ func TestDetectAuth_GhCLI(t *testing.T) {
 	})
 
 	t.Run("gh CLI not installed", func(t *testing.T) {
-		// TODO: Mock os/exec to simulate "gh: command not found"
-		// Should fall back to GITHUB_TOKEN check
-		t.Skip("requires os/exec mocking - implement when DetectAuth complete")
+		t.Setenv("PATH", t.TempDir())
+		t.Setenv("GITHUB_TOKEN", "fallback-token")
+
+		auth, err := DetectAuth(context.Background())
+
+		require.NoError(t, err)
+		assert.Equal(t, AuthMethod{Type: "token", Token: "fallback-token"}, auth)
 	})
 
 	t.Run("gh CLI installed but not authenticated", func(t *testing.T) {
-		// TODO: Mock "gh auth status" returning non-zero exit code
-		// Should fall back to GITHUB_TOKEN check
-		t.Skip("requires os/exec mocking - implement when DetectAuth complete")
+		installFakeGH(t, 1)
+		t.Setenv("GITHUB_TOKEN", "fallback-token")
+
+		auth, err := DetectAuth(context.Background())
+
+		require.NoError(t, err)
+		assert.Equal(t, AuthMethod{Type: "token", Token: "fallback-token"}, auth)
 	})
 }
 
@@ -223,14 +234,26 @@ func TestDetectAuth_NoAuth(t *testing.T) {
 // TestDetectAuth_PriorityChain tests authentication method priority.
 func TestDetectAuth_PriorityChain(t *testing.T) {
 	t.Run("gh CLI takes priority over GITHUB_TOKEN", func(t *testing.T) {
-		// Setup: both gh CLI and GITHUB_TOKEN available
+		installFakeGH(t, 0)
 		t.Setenv("GITHUB_TOKEN", "ghp_fallback_token")
 
-		// TODO: Mock gh auth status to return success
-		// Expected: gh_cli is chosen, not token
+		auth, err := DetectAuth(context.Background())
 
-		t.Skip("requires os/exec mocking - implement when DetectAuth complete")
+		require.NoError(t, err)
+		assert.Equal(t, AuthMethod{Type: "gh_cli"}, auth)
 	})
+}
+
+func installFakeGH(t *testing.T, exitCode int) {
+	t.Helper()
+
+	dir := t.TempDir()
+	tmpPath := filepath.Join(dir, "gh.tmp")
+	ghPath := filepath.Join(dir, "gh")
+	contents := []byte("#!/bin/sh\nexit " + fmt.Sprint(exitCode) + "\n")
+	require.NoError(t, os.WriteFile(tmpPath, contents, 0o700)) // #nosec G306 -- controlled test executable
+	require.NoError(t, os.Rename(tmpPath, ghPath))
+	t.Setenv("PATH", dir)
 }
 
 // TestDetectAuth_ContextCancellation tests context handling.

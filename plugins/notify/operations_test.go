@@ -189,7 +189,8 @@ func TestAllOperations_ImmutabilityCheck(t *testing.T) {
 	ops1 := AllOperations()
 	ops2 := AllOperations()
 
-	require.Len(t, ops1, len(ops2))
+	require.Len(t, ops1, 1)
+	require.Len(t, ops2, 1)
 	assert.Equal(t, ops1[0].Name, ops2[0].Name)
 	assert.Equal(t, ops1[0].Description, ops2[0].Description)
 	assert.Equal(t, len(ops1[0].Inputs), len(ops2[0].Inputs))
@@ -416,7 +417,7 @@ func TestNotifySendOperation_TwoBackendsSupported(t *testing.T) {
 	}
 }
 
-func TestNotifySendOperation_OutputsMatchFR004(t *testing.T) {
+func TestNotifySendOperation_DeclaresDeliveryOutputs(t *testing.T) {
 	ops := AllOperations()
 	require.Len(t, ops, 1)
 	op := ops[0]
@@ -432,7 +433,7 @@ func TestNotifySendOperation_OutputsMatchFR004(t *testing.T) {
 
 // --- Specification Compliance Tests ---
 
-func TestNotifySendOperation_FR001Compliance(t *testing.T) {
+func TestNotifySendOperation_DeclaresRequiredAndOptionalInputs(t *testing.T) {
 	// FR-001: The plugin must expose a single operation `notify.send` accepting
 	// inputs: backend (required), title (optional), message (required),
 	// priority (optional), and backend-specific inputs (webhook_url)
@@ -453,7 +454,7 @@ func TestNotifySendOperation_FR001Compliance(t *testing.T) {
 	assert.False(t, op.Inputs["webhook_url"].Required, "FR-001: webhook_url must be optional")
 }
 
-func TestNotifySendOperation_FR002Compliance(t *testing.T) {
+func TestNotifySendOperation_DescribesSupportedBackends(t *testing.T) {
 	// FR-002: The plugin must support two notification backends:
 	// desktop, webhook
 
@@ -470,7 +471,7 @@ func TestNotifySendOperation_FR002Compliance(t *testing.T) {
 	}
 }
 
-func TestNotifySendOperation_FR004Compliance(t *testing.T) {
+func TestNotifySendOperation_DeclaresSuccessAndFailureOutputSchema(t *testing.T) {
 	// FR-004: The plugin must return an OperationResult with Success: true
 	// and the backend response in Outputs on successful delivery, or
 	// Success: false with a descriptive Error on failure.
@@ -487,7 +488,7 @@ func TestNotifySendOperation_FR004Compliance(t *testing.T) {
 	assert.Contains(t, op.Outputs, "response", "FR-004: outputs must include response")
 }
 
-func TestNotifySendOperation_FR005Compliance(t *testing.T) {
+func TestNotifySendOperation_UsesStringInputsForInterpolation(t *testing.T) {
 	// FR-005: All notification inputs must support AWF template interpolation
 	// ({{workflow.name}}, {{workflow.duration}}, {{states.step_name.output}}, etc.)
 

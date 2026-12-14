@@ -386,7 +386,7 @@ func installTUIAutonomousNotifier(t *testing.T, pluginsDir string, allowed []str
 	realBinary := filepath.Join(destination, "awf-plugin-notifier.real")
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "go", "build", "-o", realBinary, "./examples/plugins/awf-plugin-notifier")
+	cmd := exec.CommandContext(ctx, "go", "build", "-o", realBinary, "./plugins/notifier")
 	cmd.Dir = findTUIRepoRoot(t)
 	output, err := cmd.CombinedOutput()
 	require.NoError(t, err, string(output))

@@ -112,10 +112,10 @@ func TestNotifyOperationProvider_Execute_MissingBackend(t *testing.T) {
 
 	result, err := provider.Execute(ctx, "notify.send", inputs)
 
-	require.Error(t, err, "should fail when backend is missing and no default configured")
+	require.EqualError(t, err, "notify.send: no backend specified and no default backend configured")
 	require.NotNil(t, result)
 	assert.False(t, result.Success)
-	assert.Contains(t, err.Error(), "no backend specified and no default backend configured")
+	assert.Empty(t, result.Outputs)
 }
 
 func TestNotifyOperationProvider_Execute_MissingMessage(t *testing.T) {
@@ -128,10 +128,10 @@ func TestNotifyOperationProvider_Execute_MissingMessage(t *testing.T) {
 
 	result, err := provider.Execute(ctx, "notify.send", inputs)
 
-	require.Error(t, err, "should fail when message is missing")
+	require.EqualError(t, err, `notify.send: required input "message" is missing`)
 	require.NotNil(t, result)
 	assert.False(t, result.Success)
-	assert.Contains(t, err.Error(), "required input \"message\"")
+	assert.Empty(t, result.Outputs)
 }
 
 func TestNotifyOperationProvider_Execute_InvalidBackendType(t *testing.T) {
@@ -160,6 +160,7 @@ func TestNotifyOperationProvider_Execute_InvalidBackendType(t *testing.T) {
 			require.Error(t, err, "should fail when backend has wrong type")
 			require.NotNil(t, result)
 			assert.False(t, result.Success)
+			assert.Empty(t, result.Outputs)
 			assert.Contains(t, err.Error(), "must be a string")
 		})
 	}
@@ -190,6 +191,7 @@ func TestNotifyOperationProvider_Execute_InvalidMessageType(t *testing.T) {
 			require.Error(t, err, "should fail when message has wrong type")
 			require.NotNil(t, result)
 			assert.False(t, result.Success)
+			assert.Empty(t, result.Outputs)
 			assert.Contains(t, err.Error(), "must be a string")
 		})
 	}
@@ -227,10 +229,10 @@ func TestNotifyOperationProvider_Execute_InvalidPriority(t *testing.T) {
 				// Empty priority should default to "default"
 				require.NoError(t, err)
 			} else {
-				require.Error(t, err, "should fail for invalid priority")
+				require.EqualError(t, err, `notify.send: invalid priority "`+tt.priority+`" (must be: low, default, high)`)
 				require.NotNil(t, result)
 				assert.False(t, result.Success)
-				assert.Contains(t, err.Error(), "invalid priority")
+				assert.Empty(t, result.Outputs)
 			}
 		})
 	}
@@ -247,10 +249,10 @@ func TestNotifyOperationProvider_Execute_UnknownBackend(t *testing.T) {
 
 	result, err := provider.Execute(ctx, "notify.send", inputs)
 
-	require.Error(t, err, "should fail for unknown backend")
+	require.EqualError(t, err, `notify.send: backend "email" not available (available: [])`)
 	require.NotNil(t, result)
 	assert.False(t, result.Success)
-	assert.Contains(t, err.Error(), "backend \"email\" not available")
+	assert.Empty(t, result.Outputs)
 }
 
 func TestNotifyProviderUnknownBackendListsAvailableBackendsDeterministically(t *testing.T) {
@@ -299,6 +301,7 @@ func TestNotifyOperationProvider_Execute_Webhook_MissingURL(t *testing.T) {
 	require.Error(t, err, "webhook backend should require webhook_url")
 	require.NotNil(t, result)
 	assert.False(t, result.Success)
+	assert.Empty(t, result.Outputs)
 	assert.Contains(t, err.Error(), "requires 'webhook_url'")
 }
 
@@ -315,10 +318,10 @@ func TestNotifyOperationProvider_Execute_UnknownBackendNotConfigured(t *testing.
 
 	result, err := provider.Execute(ctx, "notify.send", inputs)
 
-	require.Error(t, err, "unknown backend should not be available when not configured")
+	require.EqualError(t, err, `notify.send: backend "unknown" not available (available: [])`)
 	require.NotNil(t, result)
 	assert.False(t, result.Success)
-	assert.Contains(t, err.Error(), "backend \"unknown\" not available")
+	assert.Empty(t, result.Outputs)
 }
 
 // --- Backend Failure Tests ---
@@ -343,11 +346,10 @@ func TestNotifyOperationProvider_Execute_BackendReturnsError(t *testing.T) {
 
 	result, err := provider.Execute(ctx, "notify.send", inputs)
 
-	require.Error(t, err, "should propagate backend error")
+	require.EqualError(t, err, `notify.send: backend "desktop" failed: network timeout`)
 	require.NotNil(t, result)
 	assert.False(t, result.Success)
-	assert.Contains(t, err.Error(), "backend \"desktop\" failed")
-	assert.Contains(t, err.Error(), "network timeout")
+	assert.Empty(t, result.Outputs)
 }
 
 // --- Default Values Tests ---
@@ -374,6 +376,7 @@ func TestNotifyOperationProvider_Execute_DefaultTitle(t *testing.T) {
 	result, err := provider.Execute(ctx, "notify.send", inputs)
 
 	require.NoError(t, err)
+	require.NotNil(t, result)
 	assert.True(t, result.Success)
 }
 
@@ -399,6 +402,7 @@ func TestNotifyOperationProvider_Execute_DefaultPriority(t *testing.T) {
 	result, err := provider.Execute(ctx, "notify.send", inputs)
 
 	require.NoError(t, err)
+	require.NotNil(t, result)
 	assert.True(t, result.Success)
 }
 
@@ -429,6 +433,7 @@ func TestNotifyOperationProvider_Execute_ValidPriorities(t *testing.T) {
 			result, err := provider.Execute(ctx, "notify.send", inputs)
 
 			require.NoError(t, err, "priority %q should be valid", priority)
+			require.NotNil(t, result)
 			assert.True(t, result.Success)
 		})
 	}
@@ -458,10 +463,10 @@ func TestNotifyOperationProvider_Execute_UnknownOperation(t *testing.T) {
 
 			result, err := provider.Execute(ctx, tt.operationName, inputs)
 
-			require.Error(t, err, "should fail for unknown operation")
+			require.EqualError(t, err, `notify: operation "`+tt.operationName+`" not found`)
 			require.NotNil(t, result)
 			assert.False(t, result.Success)
-			assert.Contains(t, err.Error(), "not found")
+			assert.Empty(t, result.Outputs)
 		})
 	}
 }
@@ -489,6 +494,7 @@ func TestNotifyOperationProvider_Execute_EmptyMessage(t *testing.T) {
 	result, err := provider.Execute(ctx, "notify.send", inputs)
 
 	require.NoError(t, err, "empty message should be allowed")
+	require.NotNil(t, result)
 	assert.True(t, result.Success)
 }
 
@@ -517,6 +523,7 @@ func TestNotifyOperationProvider_Execute_WhitespaceOnlyInputs(t *testing.T) {
 	result, err := provider.Execute(ctx, "notify.send", inputs)
 
 	require.NoError(t, err, "whitespace should be trimmed")
+	require.NotNil(t, result)
 	assert.True(t, result.Success)
 }
 
@@ -543,6 +550,7 @@ func TestNotifyOperationProvider_Execute_SpecialCharacters(t *testing.T) {
 	result, err := provider.Execute(ctx, "notify.send", inputs)
 
 	require.NoError(t, err, "special characters should be handled")
+	require.NotNil(t, result)
 	assert.True(t, result.Success)
 }
 
@@ -575,9 +583,11 @@ func TestNotifyOperationProvider_Execute_ContextCancellation(t *testing.T) {
 
 	result, err := provider.Execute(ctx, "notify.send", inputs)
 
-	require.Error(t, err, "should fail when context is cancelled")
+	require.ErrorIs(t, err, context.Canceled)
+	require.EqualError(t, err, `notify.send: backend "desktop" failed: context canceled`)
 	require.NotNil(t, result)
 	assert.False(t, result.Success)
+	assert.Empty(t, result.Outputs)
 }
 
 // --- Metadata Propagation Tests ---
@@ -604,5 +614,6 @@ func TestNotifyOperationProvider_Execute_MetadataPassthrough(t *testing.T) {
 	result, err := provider.Execute(ctx, "notify.send", inputs)
 
 	require.NoError(t, err)
+	require.NotNil(t, result)
 	assert.True(t, result.Success)
 }

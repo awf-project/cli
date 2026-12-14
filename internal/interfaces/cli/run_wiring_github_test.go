@@ -37,7 +37,6 @@ states:
     operation: github.get_issue
     inputs:
       repo: test/repo
-      issue_number: 1
     on_success: done
   done:
     type: terminal
@@ -52,17 +51,11 @@ states:
 	cmd.SetArgs([]string{"--storage=" + tmpDir, "run", "github-test"})
 
 	err := cmd.Execute()
-	// THEN: Command instantiates without panicking from nil provider
-	// Note: The actual operation will fail (no gh CLI in test environment),
-	// but the wiring should be correct and not cause nil pointer panics
-	// The error should be from execution, not from missing provider
-	if err != nil {
-		errMsg := err.Error()
-		// Provider wiring is correct if we get execution errors, not nil pointer errors
-		assert.NotContains(t, errMsg, "nil pointer", "should not panic from nil provider")
-		assert.NotContains(t, errMsg, "no operation provider", "provider should be wired")
-		// Expected errors: gh CLI not found, auth error, network error, etc.
-	}
+	// THEN: The provider's registered operation schema rejects the missing number
+	// before any gh CLI call. This diagnostic cannot occur without GitHub wiring.
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "invalid inputs for operation \"github.get_issue\"")
+	assert.ErrorContains(t, err, "required field \"number\" is missing or empty")
 }
 
 func TestRunCommand_WiresGitHubClientToProvider(t *testing.T) {

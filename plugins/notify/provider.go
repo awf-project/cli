@@ -3,6 +3,7 @@ package notify
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 
@@ -72,7 +73,7 @@ func (p *NotifyOperationProvider) RegisterBackend(name string, backend Backend) 
 	}
 
 	// Validate backend implementation
-	if backend == nil {
+	if isNilBackend(backend) {
 		return fmt.Errorf("backend implementation cannot be nil")
 	}
 
@@ -84,6 +85,15 @@ func (p *NotifyOperationProvider) RegisterBackend(name string, backend Backend) 
 	// Register the backend
 	p.backends[name] = backend
 	return nil
+}
+
+func isNilBackend(backend Backend) bool {
+	if backend == nil {
+		return true
+	}
+
+	value := reflect.ValueOf(backend)
+	return value.Kind() == reflect.Pointer && value.IsNil()
 }
 
 // SetDefaultBackend configures the fallback backend name.

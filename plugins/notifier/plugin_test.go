@@ -13,10 +13,10 @@ import (
 	"testing"
 	"time"
 
-	notifier "github.com/awf-project/cli/examples/plugins/awf-plugin-notifier/contract"
 	"github.com/awf-project/cli/internal/domain/pluginmodel"
 	"github.com/awf-project/cli/internal/infrastructure/pluginmgr"
 	"github.com/awf-project/cli/pkg/plugin/sdk"
+	notifier "github.com/awf-project/cli/plugins/notifier/contract"
 	pluginv1 "github.com/awf-project/cli/proto/plugin/v1"
 	goplugin "github.com/hashicorp/go-plugin"
 	"github.com/stretchr/testify/assert"
@@ -30,7 +30,19 @@ import (
 
 func TestNotifierPluginExposesCanonicalSchemas(t *testing.T) {
 	plugin := NewNotifierPlugin()
-	contracts := notifier.Contracts(notifier.Defaults{})
+	require.NotNil(t, plugin)
+	assert.Equal(t, "notifier", plugin.PluginName)
+	assert.Equal(t, "1.0.0", plugin.PluginVersion)
+	require.NoError(t, plugin.Init(context.Background(), nil))
+	require.NoError(t, plugin.Init(context.Background(), map[string]any{
+		"backend":         "recording",
+		"default_channel": "alerts",
+	}))
+	err := plugin.Init(context.Background(), map[string]any{"backend": map[string]any{"secret": "canary"}})
+	assert.EqualError(t, err, `notifier config "backend" must be a string`)
+	assert.NotContains(t, errorText(err), "canary")
+
+	contracts := notifier.Contracts(notifier.Defaults{Backend: "recording", Channel: "alerts"})
 	wantOperations := make([]string, len(contracts))
 
 	for i, contract := range contracts {
@@ -41,8 +53,9 @@ func TestNotifierPluginExposesCanonicalSchemas(t *testing.T) {
 	}
 
 	assert.Equal(t, wantOperations, plugin.Operations())
-	_, ok := plugin.GetOperationSchema("unknown")
+	unknown, ok := plugin.GetOperationSchema("unknown")
 	assert.False(t, ok)
+	assert.Equal(t, sdk.OperationMeta{}, unknown)
 
 	var _ sdk.Plugin = plugin
 	var _ sdk.OperationProvider = plugin
@@ -121,6 +134,7 @@ func TestNotifierPluginDelegatesToExactAdapterOperation(t *testing.T) {
 			map[string]any{"text": "defaulted"}, "scope-default"))
 		require.NoError(t, err)
 		first := host.requestAt(0)
+		require.NotNil(t, first, "expected a delegated operation")
 		assert.Equal(t, "default-adapter.send", first.QualifiedOperation)
 		assert.JSONEq(t, `"default-channel"`, string(first.Inputs["channel"]))
 
@@ -128,6 +142,7 @@ func TestNotifierPluginDelegatesToExactAdapterOperation(t *testing.T) {
 			map[string]any{"backend": "override", "channel": "override-channel", "text": "overridden"}, "scope-override"))
 		require.NoError(t, err)
 		second := host.requestAt(1)
+		require.NotNil(t, second, "expected a delegated operation")
 		assert.Equal(t, "override.send", second.QualifiedOperation)
 		assert.JSONEq(t, `"override-channel"`, string(second.Inputs["channel"]))
 	})
@@ -146,13 +161,20 @@ func TestNotifierPluginDelegatesToExactAdapterOperation(t *testing.T) {
 		}}
 		client := newBrokerBackedOperationClient(t, NewNotifierPlugin(), host)
 		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 		errCh := make(chan error, 1)
 		go func() {
 			_, callErr := client.Execute(ctx, executeRequest(t, notifier.OperationSend,
 				map[string]any{"backend": "recording", "channel": "alerts", "text": "cancel"}, "cancel-scope"))
 			errCh <- callErr
 		}()
-		<-cancelStarted
+		select {
+		case <-cancelStarted:
+		case err := <-errCh:
+			t.Fatalf("operation returned before reaching the adapter: %v", err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("operation did not reach the adapter")
+		}
 		cancel()
 		err := <-errCh
 		assert.Error(t, err)
@@ -292,6 +314,7 @@ func TestNotifierPluginDiagnosticsRemainConfidential(t *testing.T) {
 	canaries := []string{
 		"notification-text-canary", "token-config-canary", "encoded-input-canary",
 		"business-error-canary", "raw-transport-status-canary",
+		"delegation-scope-canary",
 	}
 	var logs bytes.Buffer
 	previous := log.Writer()
@@ -316,7 +339,7 @@ func TestNotifierPluginDiagnosticsRemainConfidential(t *testing.T) {
 			client := newBrokerBackedOperationClient(t, NewNotifierPlugin(), host)
 			response, err := client.Execute(context.Background(), executeRequest(t, notifier.OperationSend, map[string]any{
 				"backend": "recording", "channel": canaries[1], "text": canaries[0], "thread_id": canaries[2],
-			}, "scope"))
+			}, canaries[5]))
 			diagnostic := errorText(err)
 			if response != nil && !response.Success {
 				diagnostic += response.Error + response.Output

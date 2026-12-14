@@ -339,6 +339,53 @@ func TestPluginListCommand_NoPlugins(t *testing.T) {
 	assert.NotContains(t, output, "No plugins found", "should not show no plugins message when builtins exist")
 }
 
+func TestBuiltinPluginListPreservesOperationMetadata(t *testing.T) {
+	tmpDir := setupTestDir(t)
+	pluginsDir := filepath.Join(tmpDir, "plugins")
+	require.NoError(t, os.MkdirAll(pluginsDir, 0o755))
+	t.Setenv("AWF_PLUGINS_PATH", pluginsDir)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmpDir, "xdg-config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(tmpDir, "xdg-data"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(tmpDir, "xdg-state"))
+
+	cmd := cli.NewRootCommand()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"plugin", "list", "--format", "json", "--storage", tmpDir})
+
+	require.NoError(t, cmd.Execute())
+
+	var plugins []struct {
+		Name       string   `json:"name"`
+		Type       string   `json:"type"`
+		Operations []string `json:"operations"`
+	}
+	require.NoError(t, json.Unmarshal(out.Bytes(), &plugins))
+
+	wantOperations := map[string][]string{
+		"github": {
+			"github.get_issue",
+			"github.get_pr",
+			"github.create_pr",
+			"github.create_issue",
+			"github.add_labels",
+			"github.list_comments",
+			"github.add_comment",
+			"github.batch",
+		},
+		"notify": {"notify.send"},
+		"http":   {"http.request"},
+	}
+	require.Len(t, plugins, len(wantOperations))
+	for _, plugin := range plugins {
+		expected, found := wantOperations[plugin.Name]
+		require.True(t, found, "unexpected plugin %q", plugin.Name)
+		assert.Equal(t, "builtin", plugin.Type)
+		assert.Equal(t, expected, plugin.Operations)
+	}
+}
+
 func TestPluginListCommand_WithPlugins(t *testing.T) {
 	tmpDir := t.TempDir()
 

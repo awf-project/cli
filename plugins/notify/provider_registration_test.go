@@ -92,18 +92,30 @@ func TestRegisterBackend_DuplicateRegistration(t *testing.T) {
 
 	err2 := provider.RegisterBackend("desktop", backend2)
 
-	assert.Error(t, err2, "duplicate registration should return error")
+	require.EqualError(t, err2, `backend "desktop" is already registered`)
 	assert.Same(t, backend1, provider.backends["desktop"], "original backend should remain registered")
 	assert.NotSame(t, backend2, provider.backends["desktop"], "second backend should not replace first")
 }
 
 func TestRegisterBackend_NilBackend(t *testing.T) {
-	provider := NewNotifyOperationProvider(&mockLogger{})
+	tests := []struct {
+		name    string
+		backend Backend
+	}{
+		{name: "nil interface"},
+		{name: "typed nil pointer", backend: (*mockBackend)(nil)},
+	}
 
-	err := provider.RegisterBackend("desktop", nil)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			provider := NewNotifyOperationProvider(&mockLogger{})
 
-	assert.Error(t, err, "registering nil backend should return error")
-	assert.NotContains(t, provider.backends, "desktop", "nil backend should not be registered")
+			err := provider.RegisterBackend("desktop", tt.backend)
+
+			require.EqualError(t, err, "backend implementation cannot be nil")
+			assert.NotContains(t, provider.backends, "desktop", "nil backend should not be registered")
+		})
+	}
 }
 
 func TestRegisterBackend_EmptyName(t *testing.T) {
@@ -113,7 +125,7 @@ func TestRegisterBackend_EmptyName(t *testing.T) {
 
 	err := provider.RegisterBackend("", backend)
 
-	assert.Error(t, err, "registering with empty name should return error")
+	require.EqualError(t, err, "backend name cannot be empty or whitespace-only")
 	assert.NotContains(t, provider.backends, "", "empty name should not be registered")
 }
 
@@ -138,7 +150,7 @@ func TestRegisterBackend_WhitespaceName(t *testing.T) {
 			err := provider.RegisterBackend(tt.backend, backend)
 
 			if tt.wantErr {
-				assert.Error(t, err, "registering with whitespace-only name should return error")
+				require.EqualError(t, err, "backend name cannot be empty or whitespace-only")
 			} else {
 				assert.NoError(t, err)
 			}
@@ -253,7 +265,8 @@ func TestExecute_UsesRegisteredBackend(t *testing.T) {
 		"message": "Test Message",
 	})
 
-	assert.NoError(t, err, "Execute should succeed with registered backend")
+	require.NoError(t, err, "Execute should succeed with registered backend")
+	require.NotNil(t, result)
 	assert.True(t, result.Success, "result should indicate success")
 	assert.Equal(t, "test", result.Outputs["backend"])
 	assert.Equal(t, 200, result.Outputs["status"])
@@ -268,10 +281,9 @@ func TestExecute_UnregisteredBackend(t *testing.T) {
 		"message": "Test",
 	})
 
-	assert.Error(t, err, "Execute should fail with unregistered backend")
+	require.EqualError(t, err, `notify.send: backend "nonexistent" not available (available: [])`)
 	assert.False(t, result.Success, "result should indicate failure")
-	assert.Contains(t, err.Error(), "not available", "error should mention backend unavailability")
-	assert.Contains(t, err.Error(), "nonexistent", "error should mention the requested backend")
+	assert.Empty(t, result.Outputs)
 }
 
 func TestExecute_BackendFailure(t *testing.T) {
@@ -288,9 +300,9 @@ func TestExecute_BackendFailure(t *testing.T) {
 		"message": "Test",
 	})
 
-	assert.Error(t, err, "Execute should propagate backend error")
+	require.EqualError(t, err, `notify.send: backend "failing" failed: backend send failed`)
 	assert.False(t, result.Success, "result should indicate failure")
-	assert.Contains(t, err.Error(), "backend \"failing\" failed", "error should identify failing backend")
+	assert.Empty(t, result.Outputs)
 }
 
 // --- Execute with default backend ---
@@ -314,9 +326,31 @@ func TestExecute_UsesDefaultBackend_WhenNoBackendInput(t *testing.T) {
 		"message": "Test Message",
 	})
 
-	assert.NoError(t, err, "Execute should succeed using default backend")
+	require.NoError(t, err, "Execute should succeed using default backend")
+	require.NotNil(t, result)
 	assert.True(t, result.Success, "result should indicate success")
 	assert.Equal(t, "default-backend", result.Outputs["backend"])
+}
+
+func TestExecute_UsesDefaultBackend_WhenBackendInputIsExplicitlyEmpty(t *testing.T) {
+	provider := NewNotifyOperationProvider(&mockLogger{})
+	backend := newMockBackend("default-backend", 200, "sent via default", nil)
+	require.NoError(t, provider.RegisterBackend("default-backend", backend))
+	provider.SetDefaultBackend("default-backend")
+
+	result, err := provider.Execute(context.Background(), "notify.send", map[string]any{
+		"backend": "",
+		"message": "Test Message",
+	})
+
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	assert.True(t, result.Success)
+	assert.Equal(t, map[string]any{
+		"backend":  "default-backend",
+		"status":   200,
+		"response": "sent via default",
+	}, result.Outputs)
 }
 
 func TestExecute_ExplicitBackendOverridesDefault(t *testing.T) {
@@ -338,7 +372,8 @@ func TestExecute_ExplicitBackendOverridesDefault(t *testing.T) {
 		"message": "Test",
 	})
 
-	assert.NoError(t, err)
+	require.NoError(t, err)
+	require.NotNil(t, result)
 	assert.True(t, result.Success)
 	assert.Equal(t, "explicit-backend", result.Outputs["backend"], "should use explicit backend, not default")
 }
@@ -356,7 +391,7 @@ func TestExecute_NoDefaultBackend_NoExplicitBackend_Fails(t *testing.T) {
 		"message": "Test",
 	})
 
-	assert.Error(t, err, "Execute should fail when no backend specified and no default set")
+	require.EqualError(t, err, "notify.send: no backend specified and no default backend configured")
 	assert.False(t, result.Success)
-	assert.Contains(t, err.Error(), "backend", "error should mention missing backend")
+	assert.Empty(t, result.Outputs)
 }

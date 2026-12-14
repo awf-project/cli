@@ -2,6 +2,7 @@
 
 // Feature: 25
 // Feature: F113
+// Feature: 498
 package cli_test
 
 import (
@@ -139,6 +140,7 @@ func TestRunCommandDispatchesNotifierOperationsThroughAutonomousPlugin(t *testin
 	for _, record := range records {
 		assert.Equal(t, fixture.pluginID, record.Adapter)
 		assert.Equal(t, "default-channel-output-canary", record.Inputs["channel"])
+		assert.NotContains(t, record.Inputs, "backend")
 	}
 	assert.Equal(t, "payload ; $(printf injected) ' quoted", records[0].Inputs["text"])
 	assert.Equal(t, "content > /tmp/not-created", records[3].Inputs["content"])
@@ -559,7 +561,7 @@ delegation:
 	moduleFile := fmt.Sprintf("module notifierfixture\n\ngo 1.24\n\nrequire github.com/awf-project/cli v0.0.0\n\nreplace github.com/awf-project/cli => %s\n", repoRoot)
 	require.NoError(t, os.WriteFile(filepath.Join(buildDir, "go.mod"), []byte(moduleFile), 0o600))
 	for _, name := range []string{"main.go", "plugin.go"} {
-		source, readErr := os.ReadFile(filepath.Join(repoRoot, "examples", "plugins", "awf-plugin-notifier", name)) //nolint:gosec // Repository-owned fixture source.
+		source, readErr := os.ReadFile(filepath.Join(repoRoot, "plugins", "notifier", name)) //nolint:gosec // Repository-owned fixture source.
 		require.NoError(t, readErr)
 		require.NoError(t, os.WriteFile(filepath.Join(buildDir, name), source, 0o600))
 	}
@@ -787,7 +789,9 @@ func (f notifierRunFixture) assertConfidential(t *testing.T, commandOutput strin
 		path := filepath.Join(f.pluginLogDir, pluginName+".log")
 		pluginLog, err := os.ReadFile(path) //nolint:gosec // test-owned path derived from fixture-owned plugin names.
 		require.NoError(t, err, "started plugin %s must have captured stderr", pluginName)
-		pluginLogs = append(pluginLogs, pluginLog...)
+		for _, logByte := range pluginLog {
+			pluginLogs = append(pluginLogs, logByte)
+		}
 	}
 	for _, canary := range canaries {
 		if canary == "" {

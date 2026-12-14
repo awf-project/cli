@@ -27,19 +27,19 @@ plugin_dir="$project_dir/.awf/plugins/notifier"
 make build
 awf_bin="$PWD/bin/awf"
 mkdir -p "$plugin_dir"
-go build -o "$plugin_dir/awf-plugin-notifier" ./examples/plugins/awf-plugin-notifier
-cp examples/plugins/awf-plugin-notifier/plugin.yaml "$plugin_dir/plugin.yaml"
+go build -o "$plugin_dir/awf-plugin-notifier" ./plugins/notifier
+cp plugins/notifier/plugin.yaml "$plugin_dir/plugin.yaml"
 (cd "$project_dir" && "$awf_bin" plugin enable notifier)
 ```
 
 If you set `AWF_PLUGINS_PATH`, use its `notifier` subdirectory as
 `plugin_dir`. Then edit the installed `plugin.yaml` to authorize your adapter
-operations. Existing workflows can keep their YAML. Move project defaults
-to the Notifier plugin configuration as described below.
+operations. Existing workflows can keep their YAML. Configure project defaults
+in the Notifier plugin configuration as described below.
 
 ## Authorize adapter operations
 
-Install and enable both the autonomous Notifier and an adapter that advertises the operation you need. The [example Notifier manifest](plugin.yaml) has an empty `delegation.allow` list. Add exact permissions to the installed Notifier's `plugin.yaml`, for example:
+Install and enable both the autonomous Notifier and an adapter that advertises the operation you need. The [Notifier source manifest](plugin.yaml) has an empty `delegation.allow` list. Add exact permissions to the installed Notifier's `plugin.yaml`, for example:
 
 ```yaml
 name: notifier

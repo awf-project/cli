@@ -1,5 +1,6 @@
 //go:build integration
 
+// Feature: 498
 package cli_test
 
 import (
@@ -88,6 +89,85 @@ func TestPluginCommand_HasDisableSubcommand(t *testing.T) {
 	}
 
 	assert.True(t, found, "plugin command should have 'disable' subcommand")
+}
+
+func TestPluginListDistinguishesBuiltinAndInstalledPlugins(t *testing.T) {
+	root := t.TempDir()
+	pluginsDir := filepath.Join(root, "plugins")
+	t.Setenv("XDG_DATA_HOME", filepath.Join(root, "xdg-data"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "xdg-config"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(root, "xdg-state"))
+	t.Setenv("AWF_PLUGINS_PATH", pluginsDir)
+
+	type pluginInfo struct {
+		Name       string   `json:"name"`
+		Type       string   `json:"type"`
+		Enabled    bool     `json:"enabled"`
+		Operations []string `json:"operations"`
+	}
+	list := func(t *testing.T) []pluginInfo {
+		t.Helper()
+		cmd, cleanup := cli.NewRootCommandAutoFacade()
+		t.Cleanup(cleanup)
+		var output bytes.Buffer
+		cmd.SetOut(&output)
+		cmd.SetErr(&output)
+		cmd.SetArgs([]string{"plugin", "list", "--format", "json", "--storage", root})
+		require.NoError(t, cmd.Execute(), output.String())
+		var plugins []pluginInfo
+		require.NoError(t, json.Unmarshal(output.Bytes(), &plugins))
+		return plugins
+	}
+	assertInventory := func(t *testing.T, plugins []pluginInfo, wantNotifier *bool) {
+		t.Helper()
+		wantBuiltins := map[string][]string{
+			"github": {
+				"github.get_issue", "github.get_pr", "github.create_pr", "github.create_issue",
+				"github.add_labels", "github.list_comments", "github.add_comment", "github.batch",
+			},
+			"http":   {"http.request"},
+			"notify": {"notify.send"},
+		}
+		actualBuiltins := make(map[string][]string, len(wantBuiltins))
+		builtinCount := 0
+		var notifier *pluginInfo
+		for i := range plugins {
+			plugin := &plugins[i]
+			if plugin.Type == "builtin" {
+				builtinCount++
+				actualBuiltins[plugin.Name] = plugin.Operations
+			}
+			if plugin.Name == "notifier" {
+				notifier = plugin
+			}
+		}
+		assert.Equal(t, len(wantBuiltins), builtinCount)
+		assert.Equal(t, wantBuiltins, actualBuiltins)
+		if wantNotifier == nil {
+			assert.Nil(t, notifier)
+			return
+		}
+		require.NotNil(t, notifier)
+		assert.Equal(t, "external", notifier.Type)
+		assert.Equal(t, *wantNotifier, notifier.Enabled)
+	}
+
+	assertInventory(t, list(t), nil)
+	pluginDir := filepath.Join(pluginsDir, "notifier")
+	require.NoError(t, os.MkdirAll(pluginDir, 0o700))
+	manifest := "name: notifier\nversion: 1.0.0\nawf_version: '>=0.1.0'\ncapabilities:\n  - operations\n"
+	require.NoError(t, os.WriteFile(filepath.Join(pluginDir, "plugin.yaml"), []byte(manifest), 0o600))
+	executable := filepath.Join(pluginDir, "awf-plugin-notifier")
+	require.NoError(t, os.WriteFile(executable, []byte("#!/bin/sh\nexit 0\n"), 0o700)) //nolint:gosec // Test-owned executable fixture.
+
+	enabled := true
+	assertInventory(t, list(t), &enabled)
+
+	cmd := cli.NewRootCommand()
+	cmd.SetArgs([]string{"plugin", "disable", "notifier", "--storage", root})
+	require.NoError(t, cmd.Execute())
+	disabled := false
+	assertInventory(t, list(t), &disabled)
 }
 
 func TestPluginListCommand_HasLsAlias(t *testing.T) {

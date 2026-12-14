@@ -37,7 +37,7 @@ states:
     operation: http.request
     inputs:
       method: GET
-      url: "https://api.example.com/users/1"
+      url: "ftp://not-http.invalid/users/1"
     on_success: done
   done:
     type: terminal
@@ -52,17 +52,10 @@ states:
 	cmd.SetArgs([]string{"--storage=" + tmpDir, "run", "http-test"})
 
 	err := cmd.Execute()
-	// THEN: Command instantiates without panicking from nil provider
-	// The actual operation will likely fail (network call to example.com),
-	// but the wiring should be correct and not cause nil pointer panics
-	// The error should be from execution, not from missing provider
-	if err != nil {
-		errMsg := err.Error()
-		// Provider wiring is correct if we get execution errors, not nil pointer errors
-		assert.NotContains(t, errMsg, "nil pointer", "should not panic from nil provider")
-		assert.NotContains(t, errMsg, "no operation provider", "provider should be wired")
-		// Expected errors: network error, timeout, DNS resolution, etc.
-	}
+	// THEN: The provider rejects the scheme locally, so this never reaches a network.
+	// This exact diagnostic cannot occur if NewRootCommand omits HTTP wiring.
+	require.Error(t, err)
+	assert.ErrorContains(t, err, "http.request: url must start with http:// or https://")
 }
 
 func TestRunCommand_WiresHTTPClientToProvider(t *testing.T) {

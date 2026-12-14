@@ -2,6 +2,7 @@
 
 // Feature: 354
 // Feature: F113
+// Feature: 498
 package cli_test
 
 import (
@@ -102,130 +103,75 @@ capabilities:
 	assert.NotContains(t, negativeDiagnostic, "USER.MCP_PROXY.UNKNOWN_PLUGIN")
 }
 
-func TestValidateCommandDoesNotLoadNotifierWhenPluginsAreSkipped(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping integration test")
-	}
+func TestValidateCommandDiscoversNotifierOperations(t *testing.T) {
+	fixture := newNotifierRunFixture(t, []string{"send", "update", "react", "upload"})
+	fixture.writePluginDefaults(t, fixture.pluginID, "validation-channel-output-canary")
+	fixture.writeWorkflow(t, notifierValidationStates)
 
-	root := t.TempDir()
-	pluginsDir := filepath.Join(root, "plugins")
-	pluginDir := filepath.Join(pluginsDir, validationPluginName)
-	workflowsDir := filepath.Join(root, "workflows")
-	storageDir := filepath.Join(root, "storage")
-	require.NoError(t, os.MkdirAll(pluginDir, 0o755))
-	require.NoError(t, os.MkdirAll(workflowsDir, 0o755))
-	require.NoError(t, os.MkdirAll(filepath.Join(root, ".awf"), 0o755))
-	installCurrentTestExecutable(t, filepath.Join(pluginDir, validationPluginName))
-	const adapterCredentialCanary = "adapter-credential-output-canary"
-	require.NoError(t, os.WriteFile(filepath.Join(pluginDir, "plugin.yaml"), []byte(`name: awf-plugin-validation-test
-version: 1.0.0
-awf_version: ">=0.1.0"
-capabilities:
-  - operations
-config:
-  adapter_credential:
-    type: string
-    default: adapter-credential-output-canary
-`), 0o600))
-	repoRoot, err := findRepoRoot()
-	require.NoError(t, err)
-	installAutonomousNotifier(t, root, repoRoot)
-	pluginState := notifierRunFixture{storageDir: storageDir}
-	pluginState.writePluginDefaults(t, validationPluginName, "notifier-channel-output-canary")
-	pluginLogDir := filepath.Join(root, "plugin-logs")
-	require.NoError(t, os.MkdirAll(pluginLogDir, 0o700))
-	t.Setenv("AWF_RECORDING_PLUGIN_LOG_DIR", pluginLogDir)
-	t.Setenv("AWF_RECORDING_LIFECYCLE_PATH", filepath.Join(root, "notifier-lifecycle.log"))
+	output, err := executeAutoFacadeCommand(t, []string{
+		"--no-color", "--storage=" + fixture.storageDir, "validate", fixture.workflowName,
+	})
+	require.NoError(t, err, output)
+	assert.Equal(t, "Workflow '"+fixture.workflowName+"' is valid\n", output)
+	assert.NotContains(t, output, "USER.MCP_PROXY.UNKNOWN_PLUGIN")
+	assert.NotContains(t, output, "USER.MCP_PROXY.UNKNOWN_OPERATION")
+	assert.Empty(t, fixture.readRecords(t), "validation must not invoke the adapter")
+	fixture.assertConfidential(t, output, []string{
+		"validation-payload-output-canary", "validation-channel-output-canary", recordingCredential,
+	})
+}
 
-	const fixture = `name: notifier-validation
-version: "1.0.0"
-states:
-  initial: notify
-  notify:
+func TestValidateCommandSkipPluginsRejectsNotifierOperations(t *testing.T) {
+	fixture := newNotifierRunFixture(t, []string{"send", "update", "react", "upload"})
+	fixture.writePluginDefaults(t, fixture.pluginID, "validation-channel-output-canary")
+	fixture.writeWorkflow(t, notifierValidationStates)
+
+	output, err := executeAutoFacadeCommand(t, []string{
+		"--no-color", "--storage=" + fixture.storageDir,
+		"validate", fixture.workflowName, "--skip-plugins",
+	})
+	require.ErrorContains(t, err, `operation "notifier.send" not found`)
+	assert.Empty(t, fixture.readLifecycle(t), "skip-plugins must not start Notifier or its adapter")
+	assert.Empty(t, fixture.readRecords(t), "skip-plugins must not dispatch the adapter")
+	fixture.assertConfidential(t, output+err.Error(), []string{
+		"validation-payload-output-canary", fixture.pluginID,
+		"validation-channel-output-canary", recordingCredential,
+	})
+}
+
+const notifierValidationStates = `
+  initial: send
+  send:
     type: operation
     operation: notifier.send
     inputs:
-      text: workflow-text-output-canary
+      text: validation-payload-output-canary
+    on_success: update
+  update:
+    type: operation
+    operation: notifier.update
+    inputs:
+      message_id: message-existing
+      text: validation-payload-output-canary
+    on_success: react
+  react:
+    type: operation
+    operation: notifier.react
+    inputs:
+      message_id: message-existing
+      emoji: white_check_mark
+    on_success: upload
+  upload:
+    type: operation
+    operation: notifier.upload
+    inputs:
+      filename: validation.txt
+      content: validation-payload-output-canary
     on_success: done
   done:
     type: terminal
     status: success
 `
-	workflowPath := filepath.Join(workflowsDir, "notifier-validation.yaml")
-	require.NoError(t, os.WriteFile(workflowPath, []byte(fixture), 0o600))
-	require.NoError(t, os.WriteFile(filepath.Join(root, ".awf", "config.yaml"), []byte(`notifier:
-  backend: awf-plugin-validation-test
-  default_channel: notifier-channel-output-canary
-`), 0o600))
-
-	lifecycleRecord := filepath.Join(root, "lifecycle.log")
-	dispatchRecord := filepath.Join(root, "dispatch.log")
-	t.Setenv("AWF_PLUGINS_PATH", pluginsDir)
-	t.Setenv("AWF_WORKFLOWS_PATH", workflowsDir)
-	t.Setenv("AWF_VALIDATION_LIFECYCLE_RECORD", lifecycleRecord)
-	t.Setenv("AWF_VALIDATION_DISPATCH_RECORD", dispatchRecord)
-	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "xdg-config"))
-	t.Setenv("XDG_DATA_HOME", filepath.Join(root, "xdg-data"))
-	t.Setenv("XDG_STATE_HOME", filepath.Join(root, "xdg-state"))
-	t.Chdir(root)
-	hostLog, err := os.CreateTemp(root, "validation-host-*.log")
-	require.NoError(t, err)
-	previousStderr := os.Stderr
-	os.Stderr = hostLog
-	t.Cleanup(func() {
-		os.Stderr = previousStderr
-		require.NoError(t, hostLog.Close())
-	})
-
-	cmd, cleanup := cli.NewRootCommandAutoFacade()
-	cleanupCommand := sync.OnceFunc(cleanup)
-	t.Cleanup(cleanupCommand)
-	stdout := new(bytes.Buffer)
-	stderr := new(bytes.Buffer)
-	cmd.SetOut(stdout)
-	cmd.SetErr(stderr)
-	cmd.SetArgs([]string{"--no-color", "--storage=" + storageDir, "validate", "notifier-validation"})
-
-	require.NoError(t, cmd.Execute())
-	cleanupDone := make(chan struct{})
-	go func() {
-		cleanupCommand()
-		close(cleanupDone)
-	}()
-	select {
-	case <-cleanupDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("adapter cleanup did not complete within 5s")
-	}
-
-	assert.Equal(t, "Workflow 'notifier-validation' is valid\n", stdout.String())
-	assert.Empty(t, stderr.String())
-	require.NoError(t, hostLog.Sync())
-	hostLogContents, readErr := os.ReadFile(hostLog.Name()) //nolint:gosec // test-owned host-log destination
-	require.NoError(t, readErr)
-	for _, canary := range []string{"workflow-text-output-canary", "notifier-channel-output-canary", adapterCredentialCanary} {
-		assert.NotContains(t, stdout.String(), canary)
-		assert.NotContains(t, stderr.String(), canary)
-		assert.NotContains(t, string(hostLogContents), canary)
-	}
-	lifecycle := string(requireReadFile(t, lifecycleRecord))
-	assert.Equal(t, 1, strings.Count(lifecycle, "start:"))
-	assert.Equal(t, 1, strings.Count(lifecycle, "exit:"))
-	dispatches, readErr := os.ReadFile(dispatchRecord) //nolint:gosec // test-owned record path
-	if !os.IsNotExist(readErr) {
-		require.NoError(t, readErr)
-	}
-	assert.Empty(t, dispatches)
-
-	t.Run("skip plugins leaves notifier unavailable", func(t *testing.T) {
-		_, err := executeAutoFacadeCommand(t, []string{
-			"--no-color", "--storage=" + storageDir,
-			"validate", "notifier-validation", "--skip-plugins",
-		})
-		require.ErrorContains(t, err, `operation "notifier.send" not found`)
-		assert.Equal(t, lifecycle, string(requireReadFile(t, lifecycleRecord)))
-	})
-}
 
 func TestValidateCommand_ChecksNotifierBackend(t *testing.T) {
 	const workflow = `name: notifier-backend-validation
