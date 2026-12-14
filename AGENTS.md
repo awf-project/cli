@@ -404,3 +404,42 @@ The MCP entry point is `tower mcp` from this workspace, or
 new daemon; coordinate shutdown with other clients. Reconnect the agent's MCP
 client if its tool catalogue predates startup. Never delete `.tower/db` to refresh
 configuration or indexing.
+
+<!-- zpm:mcp:start -->
+## ZPM MCP Usage
+
+Use ZPM's Prolog-backed memory to retain project knowledge, query relationships, and reason about dependencies.
+
+| Intent | ZPM MCP |
+| --- | --- |
+| Echo back the input message | echo |
+| Assert a Prolog fact into the knowledge base | remember_fact |
+| Assert a Prolog rule into the knowledge base | define_rule |
+| Execute a Prolog goal and return variable bindings | query_logic |
+| Trace transitive dependents of an atom via path/2 rules | trace_dependency |
+| Check the knowledge base for integrity violations | verify_consistency |
+| Trace the proof tree for a fact as structured JSON | explain_why |
+| Introspect all defined predicates and their arities | get_knowledge_schema |
+| Retract a Prolog fact from the knowledge base | forget_fact |
+| Retract all facts matching a Prolog term pattern | clear_context |
+| Atomically replace an existing Prolog fact | update_fact |
+| Insert or replace a Prolog fact | upsert_fact |
+| Assert a fact under a named assumption (TMS-tracked) | assume_fact |
+| Retract an assumption and propagate removal | retract_assumption |
+| Query whether a belief is currently supported | get_belief_status |
+| Return all facts supported by a given assumption | get_justification |
+| Return all registered named assumptions | list_assumptions |
+| Retract all assumptions matching a glob pattern | retract_assumptions |
+| Persist the knowledge base to a named snapshot file | save_snapshot |
+| Restore the knowledge base from a named snapshot | restore_snapshot |
+| List all available knowledge base snapshots | list_snapshots |
+| Query persistence subsystem health and status | get_persistence_status |
+| Create a new named memory module with an isolated Prolog namespace | create_memory |
+| Mount an existing named memory module into the active engine | mount_memory |
+| Unmount a named memory module from the active engine | unmount_memory |
+| List all known memory modules with their scope, mode, and mount status | list_memories |
+| Single-call overview of the knowledge base: predicates, assumptions, snapshots, persistence | get_kb_overview |
+| Find all clauses referencing a target predicate, walking rule bodies for meta-call nesting | find_predicate_references |
+| Rename a predicate across the knowledge base. Rewrites all facts, rule bodies, and truth maintenance justifications. | rename_predicate |
+| Diagnose knowledge-base initialization for a project | check_kb_initialized |
+<!-- zpm:mcp:end -->
