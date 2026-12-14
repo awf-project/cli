@@ -24,11 +24,15 @@ func (s *WorkflowService) SetAgentPluginRegistry(agentPluginRegistry ports.Agent
 }
 
 // validateRequirements checks the `requires:` block of a workflow before its steps, so that a missing plugin is named
-// with the command that installs it rather than reported as an unknown operation. With SkipPlugins, the awf plugins
-// are not checked.
+// with the command that installs it rather than reported as an unknown operation. With SkipPlugins, the awf and agent
+// plugins are not checked.
 func (s *WorkflowService) validateRequirements(ctx context.Context, wf *workflow.Workflow, opts ports.ValidateOptions) error {
+	if opts.SkipPlugins {
+		return nil
+	}
+
 	var errs []error
-	if s.pluginVersions != nil && !opts.SkipPlugins {
+	if s.pluginVersions != nil {
 		for _, name := range sortedKeys(wf.Requires.Plugins) {
 			if err := s.checkPluginRequirement(name, wf.Requires.Plugins[name]); err != nil {
 				errs = append(errs, err)

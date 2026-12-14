@@ -18,6 +18,8 @@ import (
 	"github.com/awf-project/cli/internal/domain/ports"
 	"github.com/awf-project/cli/internal/domain/transcript"
 	"github.com/awf-project/cli/internal/domain/workflow"
+	"github.com/awf-project/cli/internal/infrastructure/expression"
+	"github.com/awf-project/cli/internal/infrastructure/repository"
 	testmocks "github.com/awf-project/cli/internal/testutil/mocks"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1360,4 +1362,436 @@ func TestFacadeAdapter_NilRecorder_NoPanic(t *testing.T) {
 	}
 	assert.Equal(t, ports.EventWorkflowCompleted, last.Kind,
 		"nil-recorder run must still emit the terminal event")
+}
+
+type facadeCountingRepository struct {
+	delegate ports.WorkflowRepository
+	loads    map[string]int
+}
+
+func newFacadeCountingRepository(delegate ports.WorkflowRepository) *facadeCountingRepository {
+	return &facadeCountingRepository{delegate: delegate, loads: make(map[string]int)}
+}
+
+func (r *facadeCountingRepository) Load(ctx context.Context, name string) (*workflow.Workflow, error) {
+	r.loads[name]++
+	return r.delegate.Load(ctx, name)
+}
+
+func (r *facadeCountingRepository) List(ctx context.Context) ([]string, error) {
+	return r.delegate.List(ctx)
+}
+
+func (r *facadeCountingRepository) ListWithSource(ctx context.Context) ([]ports.WorkflowInfo, error) {
+	return r.delegate.ListWithSource(ctx)
+}
+
+func (r *facadeCountingRepository) Exists(ctx context.Context, name string) (bool, error) {
+	return r.delegate.Exists(ctx, name)
+}
+
+type facadeWorkflowRepository struct {
+	workflows map[string]*workflow.Workflow
+	errors    map[string]error
+}
+
+func (r *facadeWorkflowRepository) Load(_ context.Context, name string) (*workflow.Workflow, error) {
+	if err := r.errors[name]; err != nil {
+		return nil, err
+	}
+	wf, ok := r.workflows[name]
+	if !ok {
+		return nil, fmt.Errorf("workflow %q not found", name)
+	}
+	return wf, nil
+}
+
+func (r *facadeWorkflowRepository) List(context.Context) ([]string, error) {
+	return []string{}, nil
+}
+
+func (r *facadeWorkflowRepository) ListWithSource(context.Context) ([]ports.WorkflowInfo, error) {
+	return []ports.WorkflowInfo{}, nil
+}
+
+func (r *facadeWorkflowRepository) Exists(_ context.Context, name string) (bool, error) {
+	_, ok := r.workflows[name]
+	return ok, nil
+}
+
+type facadeCountingExpressionValidator struct {
+	delegate    ports.ExpressionValidator
+	expressions map[string]int
+}
+
+func (v *facadeCountingExpressionValidator) Compile(expr string) error {
+	v.expressions[expr]++
+	return v.delegate.Compile(expr)
+}
+
+type facadePluginVersions map[string]string
+
+func (v facadePluginVersions) EnabledPluginVersion(name string) (string, bool) {
+	version, ok := v[name]
+	return version, ok
+}
+
+type facadeAgentPlugins map[string]bool
+
+func (facadeAgentPlugins) Supports(provider string) bool { return provider == "claude" }
+
+func (p facadeAgentPlugins) Installed(_ context.Context, _, plugin string) (bool, error) {
+	return p[plugin], nil
+}
+
+type facadeValidatorProvider struct {
+	calls        int
+	hadDeadlines []bool
+	validate     func(context.Context) error
+}
+
+func (p *facadeValidatorProvider) ValidateWorkflow(ctx context.Context, _ []byte) ([]ports.ValidationResult, error) {
+	p.calls++
+	_, hasDeadline := ctx.Deadline()
+	p.hadDeadlines = append(p.hadDeadlines, hasDeadline)
+	if p.validate != nil {
+		return nil, p.validate(ctx)
+	}
+	return []ports.ValidationResult{}, nil
+}
+
+func (*facadeValidatorProvider) ValidateStep(context.Context, []byte, string) ([]ports.ValidationResult, error) {
+	return []ports.ValidationResult{}, nil
+}
+
+func facadeValidationWorkflow(name string, requires workflow.Requirements) *workflow.Workflow {
+	expr := fmt.Sprintf("inputs.%s == %q", strings.ReplaceAll(name, "-", "_"), name)
+	return &workflow.Workflow{
+		Name:     name,
+		Initial:  "run",
+		Requires: requires,
+		Steps: map[string]*workflow.Step{
+			"run": {
+				Name:    "run",
+				Type:    workflow.StepTypeCommand,
+				Command: "echo ok",
+				Transitions: workflow.Transitions{
+					{When: expr, Goto: "done"},
+				},
+			},
+			"done": {Name: "done", Type: workflow.StepTypeTerminal},
+		},
+	}
+}
+
+func writeFacadeWorkflowNames(t testing.TB, dir string, names []string) {
+	t.Helper()
+	for _, name := range names {
+		contents := fmt.Sprintf("name: %s\ninputs:\n  - name: choice\n    type: string\n    default: %s\nstates:\n  initial: run\n  run:\n    type: step\n    command: echo ok\n    transitions:\n      - when: 'inputs.choice == %q'\n        goto: done\n  done:\n    type: terminal\n", name, name, name)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name+".yaml"), []byte(contents), 0o600))
+	}
+}
+
+func newFacadeValidationAdapter(
+	t *testing.T,
+	directoryRepo ports.WorkflowRepository,
+	validatorProvider ports.WorkflowValidatorProvider,
+) (*Adapter, *facadeCountingRepository, *facadeCountingExpressionValidator) {
+	t.Helper()
+	projectRepo := newFacadeCountingRepository(&facadeWorkflowRepository{workflows: map[string]*workflow.Workflow{}})
+	exprValidator := &facadeCountingExpressionValidator{
+		delegate:    expression.NewExprValidator(),
+		expressions: make(map[string]int),
+	}
+	service := NewWorkflowService(projectRepo, nil, nil, nil, exprValidator)
+	service.SetPluginVersionLookup(facadePluginVersions{"installed": "1.0.0", "canary-plugin": "SECRET-PLUGIN-VERSION"})
+	service.SetAgentPluginRegistry(facadeAgentPlugins{"installed@market": true, "canary@private": true})
+	service.SetValidatorProvider(validatorProvider)
+	adapter := NewAdapter(service, nil, nil, nil, nil, nil)
+	adapter.directoryRepositoryFactory = func(string) ports.WorkflowRepository { return directoryRepo }
+	return adapter, projectRepo, exprValidator
+}
+
+func TestAdapterValidateDirAppliesWorkflowRequirements(t *testing.T) {
+	t.Run("requirements and failures remain isolated by workflow", func(t *testing.T) {
+		dir := t.TempDir()
+		names := []string{"load-failure", "missing-awf", "missing-claude", "missing-multiple", "valid"}
+		writeFacadeWorkflowNames(t, dir, names)
+
+		workflows := map[string]*workflow.Workflow{
+			"missing-awf": facadeValidationWorkflow("missing-awf", workflow.Requirements{
+				Plugins: map[string]string{"absent-awf": ""},
+			}),
+			"missing-claude": facadeValidationWorkflow("missing-claude", workflow.Requirements{
+				AgentPlugins: map[string][]string{"claude": {"absent@market"}},
+			}),
+			"missing-multiple": facadeValidationWorkflow("missing-multiple", workflow.Requirements{
+				Plugins:      map[string]string{"first-awf": "", "second-awf": ""},
+				AgentPlugins: map[string][]string{"claude": {"first@market", "second@market"}},
+			}),
+			"valid": facadeValidationWorkflow("valid", workflow.Requirements{}),
+		}
+		loadErr := errors.New("synthetic repository load failure")
+		directoryRepo := newFacadeCountingRepository(&facadeWorkflowRepository{
+			workflows: workflows,
+			errors:    map[string]error{"load-failure": loadErr},
+		})
+		provider := &facadeValidatorProvider{}
+		adapter, projectRepo, exprValidator := newFacadeValidationAdapter(t, directoryRepo, provider)
+		var factoryDir string
+		adapter.directoryRepositoryFactory = func(dir string) ports.WorkflowRepository {
+			factoryDir = dir
+			return directoryRepo
+		}
+
+		results, err := adapter.ValidateDir(context.Background(), filepath.Join(dir, "."), ports.ValidateOptions{})
+
+		require.NoError(t, err)
+		require.Len(t, results, len(names))
+		byName := make(map[string]ports.FileValidationResult, len(results))
+		for _, result := range results {
+			byName[result.Name] = result
+		}
+		assert.False(t, byName["load-failure"].Valid)
+		require.Len(t, byName["load-failure"].Errors, 1)
+		assert.Contains(t, byName["load-failure"].Errors[0].Message, loadErr.Error())
+		assert.Equal(t, ErrInternal, byName["load-failure"].Errors[0].Code)
+
+		assert.False(t, byName["missing-awf"].Valid)
+		assert.Contains(t, byName["missing-awf"].Errors[0].Message, "requires.plugins.absent-awf")
+		assert.Contains(t, byName["missing-awf"].Errors[0].Message, `awf plugin "absent-awf", which is not installed or not enabled`)
+		assert.Equal(t, ErrInternal, byName["missing-awf"].Errors[0].Code)
+
+		assert.False(t, byName["missing-claude"].Valid)
+		assert.Contains(t, byName["missing-claude"].Errors[0].Message, "requires.agent_plugins.claude")
+		assert.Contains(t, byName["missing-claude"].Errors[0].Message, `claude plugin "absent@market", which is not installed`)
+		assert.Equal(t, ErrInternal, byName["missing-claude"].Errors[0].Code)
+
+		assert.False(t, byName["missing-multiple"].Valid)
+		for _, diagnostic := range []string{"first-awf", "second-awf", "first@market", "second@market"} {
+			assert.Contains(t, byName["missing-multiple"].Errors[0].Message, diagnostic)
+		}
+		assert.Equal(t, ErrInternal, byName["missing-multiple"].Errors[0].Code)
+		assert.True(t, byName["valid"].Valid)
+		assert.Empty(t, byName["valid"].Errors)
+
+		expectedDir, absErr := filepath.Abs(filepath.Clean(dir))
+		require.NoError(t, absErr)
+		assert.Equal(t, expectedDir, factoryDir)
+		for _, name := range names {
+			assert.Equal(t, 1, directoryRepo.loads[name], "Load count for %s", name)
+		}
+		assert.Len(t, directoryRepo.loads, len(names))
+		assert.Empty(t, projectRepo.loads)
+		for name, wf := range workflows {
+			expr := wf.Steps["run"].Transitions[0].When
+			assert.Equal(t, 1, exprValidator.expressions[expr], "Compile count for %s", name)
+		}
+		assert.Len(t, exprValidator.expressions, len(workflows))
+		assert.Equal(t, 1, provider.calls)
+		assert.Equal(t, []bool{false}, provider.hadDeadlines)
+		for _, result := range results {
+			for _, validationErr := range result.Errors {
+				assert.NotContains(t, validationErr.Message, "SECRET-PLUGIN-VERSION")
+				assert.NotContains(t, validationErr.Message, "canary@private")
+			}
+		}
+	})
+
+	t.Run("validator options", testDirectoryValidatorOptions)
+
+	t.Run("malformed YAML is per-file data and validation continues", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFacadeWorkflowNames(t, dir, []string{"valid"})
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "malformed.yaml"), []byte("name: malformed\nstates: ["), 0o600))
+		realRepo := repository.NewCompositeRepository([]repository.SourcedPath{{Path: dir, Source: repository.SourceLocal}})
+		countingRepo := newFacadeCountingRepository(realRepo)
+		provider := &facadeValidatorProvider{}
+		adapter, projectRepo, exprValidator := newFacadeValidationAdapter(t, countingRepo, provider)
+
+		results, err := adapter.ValidateDir(context.Background(), dir, ports.ValidateOptions{})
+
+		require.NoError(t, err)
+		require.Len(t, results, 2)
+		byName := map[string]ports.FileValidationResult{results[0].Name: results[0], results[1].Name: results[1]}
+		assert.False(t, byName["malformed"].Valid)
+		require.Len(t, byName["malformed"].Errors, 1)
+		assert.Equal(t, domainerrors.ErrorCodeWorkflowParseYAMLSyntax, byName["malformed"].Errors[0].Code)
+		assert.True(t, byName["valid"].Valid)
+		assert.Equal(t, map[string]int{"malformed": 1, "valid": 1}, countingRepo.loads)
+		assert.Empty(t, projectRepo.loads)
+		assert.Equal(t, map[string]int{`inputs.choice == "valid"`: 1}, exprValidator.expressions)
+		assert.Equal(t, 1, provider.calls)
+	})
+
+	t.Run("request and directory boundaries retain error causes", testDirectoryBoundaries)
+}
+
+func testDirectoryValidatorOptions(t *testing.T) {
+	cases := []struct {
+		name          string
+		opts          ports.ValidateOptions
+		requires      workflow.Requirements
+		wantDeadlines []bool
+		wantTimeout   bool
+	}{
+		{
+			name: "SkipPlugins bypasses both prerequisite registries and provider",
+			opts: ports.ValidateOptions{SkipPlugins: true},
+			requires: workflow.Requirements{
+				Plugins:      map[string]string{"absent-awf": ""},
+				AgentPlugins: map[string][]string{"claude": {"absent@market"}},
+			},
+		},
+		{
+			name:          "positive validator timeout creates a deadline",
+			opts:          ports.ValidateOptions{ValidatorTimeout: 5 * time.Millisecond},
+			wantDeadlines: []bool{true},
+			wantTimeout:   true,
+		},
+		{
+			name:          "zero validator timeout adds no deadline",
+			wantDeadlines: []bool{false},
+		},
+	}
+
+	for i := range cases {
+		tc := &cases[i]
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			const name = "options"
+			writeFacadeWorkflowNames(t, dir, []string{name})
+			wf := facadeValidationWorkflow(name, tc.requires)
+			repo := newFacadeCountingRepository(&facadeWorkflowRepository{workflows: map[string]*workflow.Workflow{name: wf}})
+			provider := &facadeValidatorProvider{}
+			if tc.wantTimeout {
+				provider.validate = func(ctx context.Context) error {
+					if _, ok := ctx.Deadline(); !ok {
+						return errors.New("missing validator deadline")
+					}
+					<-ctx.Done()
+					return ctx.Err()
+				}
+			}
+			adapter, projectRepo, exprValidator := newFacadeValidationAdapter(t, repo, provider)
+
+			results, err := adapter.ValidateDir(context.Background(), dir, tc.opts)
+
+			require.NoError(t, err)
+			require.Len(t, results, 1)
+			assert.Equal(t, name, results[0].Name)
+			assert.Equal(t, !tc.wantTimeout, results[0].Valid)
+			if tc.wantTimeout {
+				require.Len(t, results[0].Errors, 1)
+				assert.Contains(t, results[0].Errors[0].Message, context.DeadlineExceeded.Error())
+				assert.Equal(t, ErrInternal, results[0].Errors[0].Code)
+			} else {
+				assert.Empty(t, results[0].Errors)
+			}
+			assert.Equal(t, tc.wantDeadlines, provider.hadDeadlines)
+			assert.Equal(t, len(tc.wantDeadlines), provider.calls)
+			assert.Equal(t, map[string]int{name: 1}, repo.loads)
+			assert.Empty(t, projectRepo.loads)
+			assert.Equal(t, map[string]int{wf.Steps["run"].Transitions[0].When: 1}, exprValidator.expressions)
+		})
+	}
+}
+
+func testDirectoryBoundaries(t *testing.T) {
+	t.Run("empty input", func(t *testing.T) {
+		adapter := NewAdapter(nil, nil, nil, nil, nil, nil)
+		results, err := adapter.ValidateDir(context.Background(), "", ports.ValidateOptions{})
+		assert.Nil(t, results)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ports.ErrInvalidRequest)
+		assert.Contains(t, err.Error(), "dir must not be empty")
+	})
+
+	t.Run("missing path", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "missing")
+		adapter := NewAdapter(nil, nil, nil, nil, nil, nil)
+		results, err := adapter.ValidateDir(context.Background(), path, ports.ValidateOptions{})
+		assert.Nil(t, results)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), fmt.Sprintf("read directory %q", path))
+		var pathErr *os.PathError
+		require.ErrorAs(t, err, &pathErr)
+		assert.True(t, os.IsNotExist(pathErr))
+	})
+
+	t.Run("non-directory path", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "workflow.yaml")
+		require.NoError(t, os.WriteFile(path, []byte("name: workflow"), 0o600))
+		adapter := NewAdapter(nil, nil, nil, nil, nil, nil)
+		results, err := adapter.ValidateDir(context.Background(), path, ports.ValidateOptions{})
+		assert.Nil(t, results)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), fmt.Sprintf("read directory %q", path))
+		var pathErr *os.PathError
+		assert.ErrorAs(t, err, &pathErr)
+	})
+
+	t.Run("unreadable directory", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("permission bits do not reliably make directories unreadable")
+		}
+		path := filepath.Join(t.TempDir(), "unreadable")
+		require.NoError(t, os.Mkdir(path, 0o700))
+		require.NoError(t, os.Chmod(path, 0o000))
+		t.Cleanup(func() { _ = os.Chmod(path, 0o700) })
+		adapter := NewAdapter(nil, nil, nil, nil, nil, nil)
+		results, err := adapter.ValidateDir(context.Background(), path, ports.ValidateOptions{})
+		assert.Nil(t, results)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), fmt.Sprintf("read directory %q", path))
+		var pathErr *os.PathError
+		require.ErrorAs(t, err, &pathErr)
+		assert.True(t, os.IsPermission(pathErr))
+	})
+
+	t.Run("workflow service not configured", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFacadeWorkflowNames(t, dir, []string{"valid"})
+		adapter := NewAdapter(nil, nil, nil, nil, nil, nil)
+
+		results, err := adapter.ValidateDir(context.Background(), dir, ports.ValidateOptions{})
+
+		require.EqualError(t, err, "ValidateDir: workflow service not configured")
+		assert.Nil(t, results)
+	})
+
+	t.Run("no direct YAML files", func(t *testing.T) {
+		dir := t.TempDir()
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "ignored.yml"), []byte("name: ignored"), 0o600))
+		nested := filepath.Join(dir, "nested")
+		require.NoError(t, os.Mkdir(nested, 0o700))
+		writeFacadeWorkflowNames(t, nested, []string{"nested"})
+		adapter := NewAdapter(nil, nil, nil, nil, nil, nil)
+		results, err := adapter.ValidateDir(context.Background(), dir, ports.ValidateOptions{})
+		require.NoError(t, err)
+		assert.NotNil(t, results)
+		assert.Empty(t, results)
+	})
+}
+
+func BenchmarkAdapterValidateDir(b *testing.B) {
+	dir := b.TempDir()
+	for _, name := range []string{"alpha", "beta", "gamma"} {
+		contents := fmt.Sprintf("name: %s\nstates:\n  initial: done\n  done:\n    type: terminal\n", name)
+		require.NoError(b, os.WriteFile(filepath.Join(dir, name+".yaml"), []byte(contents), 0o600))
+	}
+
+	service := NewWorkflowService(testmocks.NewMockWorkflowRepository(), nil, nil, nil, testmocks.NewMockExpressionValidator())
+	adapter := NewAdapter(service, nil, nil, nil, nil, nil)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		results, err := adapter.ValidateDir(context.Background(), dir, ports.ValidateOptions{})
+		if err != nil {
+			b.Fatal(err)
+		}
+		if len(results) != 3 {
+			b.Fatalf("ValidateDir returned %d results, want 3", len(results))
+		}
+	}
 }

@@ -15,7 +15,6 @@ import (
 	"github.com/awf-project/cli/internal/domain/ports"
 	"github.com/awf-project/cli/internal/domain/transcript"
 	"github.com/awf-project/cli/internal/domain/workflow"
-	"github.com/awf-project/cli/internal/infrastructure/expression"
 	"github.com/awf-project/cli/internal/infrastructure/repository"
 	"github.com/google/uuid"
 )
@@ -38,12 +37,13 @@ var (
 // the read lock. The core dependencies (workflowSvc, executionSvc, historySvc, resolver,
 // recorder, registry) are set once at construction and are read-only thereafter — no lock needed.
 type Adapter struct {
-	workflowSvc  *WorkflowService
-	executionSvc *ExecutionService
-	historySvc   *HistoryService
-	resolver     *Resolver
-	recorder     ports.Recorder
-	registry     *SessionRegistry
+	workflowSvc                *WorkflowService
+	executionSvc               *ExecutionService
+	historySvc                 *HistoryService
+	resolver                   *Resolver
+	recorder                   ports.Recorder
+	registry                   *SessionRegistry
+	directoryRepositoryFactory func(string) ports.WorkflowRepository
 
 	// mu guards the optional edge fields below. Set* acquire the write lock;
 	// internal getters (getUserInputReader, getRunRecorderFactory) acquire the read
@@ -87,6 +87,11 @@ func NewAdapter(
 		resolver:     resolver,
 		recorder:     recorder,
 		registry:     registry,
+		directoryRepositoryFactory: func(absDir string) ports.WorkflowRepository {
+			return repository.NewCompositeRepository([]repository.SourcedPath{
+				{Path: absDir, Source: repository.SourceLocal},
+			})
+		},
 	}
 }
 
@@ -362,15 +367,9 @@ func (a *Adapter) Run(ctx context.Context, req ports.RunRequest) (ports.RunSessi
 }
 
 // ValidateDir validates all .yaml workflow files found directly in dir (non-recursive).
-// It implements ports.BatchValidator. A WorkflowService is constructed ad hoc against
-// dir so that the validation runs on exactly the files in that directory, independent of
-// the project-level workflowSvc whose repository is scoped to the whole project tree.
-//
-// ValidateDir uses a dir-scoped ad-hoc WorkflowService with NO plugin validator provider
-// wired; therefore opts.SkipPlugins is inherently satisfied and opts.ValidatorTimeout
-// bounds nothing here. opts is accepted for BatchValidator interface symmetry and
-// forward-compatibility. The one thing it takes from the project service is the operation provider, so that a step
-// that calls an unknown operation is reported as the single-workflow form reports it.
+// It implements ports.BatchValidator. Workflows are loaded from a repository scoped to
+// dir, then validated through the configured WorkflowService so directory validation uses
+// the same prerequisite registries, plugin validator, and caller options as other paths.
 //
 // Returns ErrInvalidRequest when dir is empty. Returns an OS-level error when dir cannot
 // be read. Per-file validation failures are captured in FileValidationResult.Errors rather
@@ -389,7 +388,6 @@ func (a *Adapter) ValidateDir(ctx context.Context, dir string, opts ports.Valida
 		return nil, fmt.Errorf("read directory %q: %w", dir, err)
 	}
 
-	// Collect bare workflow names from .yaml files in the directory.
 	var names []string
 	for _, e := range entries {
 		if !e.IsDir() && strings.HasSuffix(e.Name(), ".yaml") {
@@ -399,33 +397,27 @@ func (a *Adapter) ValidateDir(ctx context.Context, dir string, opts ports.Valida
 	if len(names) == 0 {
 		return []ports.FileValidationResult{}, nil
 	}
-
-	// Build a minimal WorkflowService scoped to absDir so validation runs on exactly
-	// those files — we never touch the project-level workflowSvc here.
-	// repository.SourceLocal is the infra-layer int constant (not ports.SourceLocal which
-	// is a WorkflowSource string); SourcedPath.Source is typed as repository.Source (int).
-	repo := repository.NewCompositeRepository([]repository.SourcedPath{
-		{Path: absDir, Source: repository.SourceLocal},
-	})
-	validator := expression.NewExprValidator()
-	svc := NewWorkflowService(repo, nil, nil, nil, validator)
-	// The operations the project knows are the operations of the files too: without a provider the check that an operation
-	// exists, and that its inputs fit its schema, is skipped, and a workflow that calls an unknown operation is reported valid.
-	if a.workflowSvc != nil {
-		svc.SetPluginOperationProvider(a.workflowSvc.opProvider)
+	if a.workflowSvc == nil {
+		return nil, fmt.Errorf("ValidateDir: workflow service not configured")
 	}
+
+	repo := a.directoryRepositoryFactory(absDir)
 
 	results := make([]ports.FileValidationResult, 0, len(names))
 	for _, name := range names {
-		if verr := svc.ValidateWorkflow(ctx, name); verr != nil {
+		wf, fileErr := repo.Load(ctx, name)
+		if fileErr == nil {
+			fileErr = a.workflowSvc.ValidateLoadedWorkflow(ctx, wf, name, opts)
+		}
+		if fileErr != nil {
 			results = append(results, ports.FileValidationResult{
 				Name:   name,
 				Valid:  false,
-				Errors: []ports.ValidationError{{Message: verr.Error(), Code: MapError(verr)}},
+				Errors: []ports.ValidationError{{Message: fileErr.Error(), Code: MapError(fileErr)}},
 			})
-		} else {
-			results = append(results, ports.FileValidationResult{Name: name, Valid: true})
+			continue
 		}
+		results = append(results, ports.FileValidationResult{Name: name, Valid: true})
 	}
 	return results, nil
 }
