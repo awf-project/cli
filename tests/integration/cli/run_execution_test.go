@@ -10,17 +10,262 @@ package cli_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/awf-project/cli/internal/interfaces/cli"
+	"github.com/awf-project/cli/pkg/interpolation"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+const (
+	runPrerequisiteWorkflowName       = "child"
+	runPrerequisiteAvailablePlugin    = "awf-plugin-validation-test"
+	runPrerequisiteMissingPlugin      = "missing-review"
+	runPrerequisiteMissingAgentPlugin = "missing-agent-review@private-market"
+)
+
+type runPrerequisiteFixture struct {
+	env                rootCommandTestEnvironment
+	markerPath         string
+	pluginExecutable   string
+	pluginLifecycle    string
+	confidentialValues []string
+}
+
+type runPrerequisiteResult struct {
+	stdout string
+	stderr string
+	err    error
+}
+
+func newRunPrerequisiteFixture(t *testing.T, requirements string, installPlugin bool) runPrerequisiteFixture {
+	t.Helper()
+	env := newRootCommandTestEnvironment(t)
+	pluginsDir := filepath.Join(env.xdgDataDir, "awf", "plugins")
+	t.Setenv("AWF_PLUGINS_PATH", pluginsDir)
+	markerPath := filepath.Join(t.TempDir(), "work-completed")
+	fixture := runPrerequisiteFixture{
+		env:              env,
+		markerPath:       markerPath,
+		pluginExecutable: filepath.Join(pluginsDir, runPrerequisiteAvailablePlugin, runPrerequisiteAvailablePlugin),
+		pluginLifecycle:  filepath.Join(t.TempDir(), "plugin-lifecycle.log"),
+		confidentialValues: []string{
+			"RUN_PREREQUISITE_INPUT_CANARY",
+			"RUN_PREREQUISITE_ENV_CANARY",
+			"RUN_PREREQUISITE_CONFIG_CANARY",
+			"RUN_PREREQUISITE_TOKEN_CANARY",
+			"RUN_PREREQUISITE_MANIFEST_CANARY",
+			"RUN_PREREQUISITE_MARKER_CANARY",
+			"9.8.7",
+		},
+	}
+	t.Setenv("RUN_PREREQUISITE_ENVIRONMENT", fixture.confidentialValues[1])
+	t.Setenv("RUN_PREREQUISITE_TOKEN", fixture.confidentialValues[3])
+
+	if installPlugin {
+		t.Setenv("AWF_VALIDATION_LIFECYCLE_RECORD", fixture.pluginLifecycle)
+		pluginDir := filepath.Dir(fixture.pluginExecutable)
+		require.NoError(t, os.MkdirAll(pluginDir, 0o700))
+		installCurrentTestExecutable(t, fixture.pluginExecutable)
+		manifest := fmt.Sprintf(`name: %s
+version: 9.8.7
+description: %s
+awf_version: ">=0.1.0"
+capabilities:
+  - operations
+config:
+  fixture_value:
+    type: string
+    default: %q
+`, runPrerequisiteAvailablePlugin, fixture.confidentialValues[4], fixture.confidentialValues[2])
+		require.NoError(t, os.WriteFile(filepath.Join(pluginDir, "plugin.yaml"), []byte(manifest), 0o600))
+	}
+
+	env.writeWorkflow(t, runPrerequisiteWorkflowName, fmt.Sprintf(`name: %s
+version: "1.0.0"
+inputs:
+  - name: probe
+    type: string
+    required: false
+    default: %q
+requires:
+%s
+states:
+  initial: work
+  work:
+    type: step
+    command: "printf '%%s\\n' %s > %s"
+    on_success: done
+  done:
+    type: terminal
+`, runPrerequisiteWorkflowName, fixture.confidentialValues[0], requirements,
+		fixture.confidentialValues[5], interpolation.ShellEscape(markerPath)))
+	return fixture
+}
+
+func (f runPrerequisiteFixture) execute(t *testing.T, input io.Reader, args ...string) runPrerequisiteResult {
+	t.Helper()
+	cmd := cli.NewRootCommand(f.env.options...)
+	var stdout bytes.Buffer
+	var stderr bytes.Buffer
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+	if input != nil {
+		cmd.SetIn(input)
+	}
+	rootArgs := []string{"--storage", f.env.storageDir, "--no-color"}
+	cmd.SetArgs(append(rootArgs, args...))
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	err := cmd.ExecuteContext(ctx)
+	return runPrerequisiteResult{stdout: stdout.String(), stderr: stderr.String(), err: err}
+}
+
+func (f runPrerequisiteFixture) assertConfidentialValuesAbsent(t *testing.T, result runPrerequisiteResult) {
+	t.Helper()
+	observed := []string{result.stdout, result.stderr}
+	if result.err != nil {
+		observed = append(observed, result.err.Error())
+	}
+	for _, output := range observed {
+		for _, value := range append(f.confidentialValues, f.pluginExecutable) {
+			assert.NotContains(t, output, value)
+		}
+	}
+}
+
+func (f runPrerequisiteFixture) requireMarker(t *testing.T) {
+	t.Helper()
+	contents, err := os.ReadFile(f.markerPath)
+	require.NoError(t, err)
+	assert.Equal(t, "RUN_PREREQUISITE_MARKER_CANARY\n", string(contents))
+}
+
+func (f runPrerequisiteFixture) requirePluginLifecycle(t *testing.T) {
+	t.Helper()
+	contents, err := os.ReadFile(f.pluginLifecycle)
+	require.NoError(t, err)
+	lifecycle := string(contents)
+	assert.Equal(t, 1, strings.Count(lifecycle, "start:"))
+	assert.Equal(t, 1, strings.Count(lifecycle, "exit:"))
+}
+
+func availableAndMissingPluginRequirements() string {
+	return fmt.Sprintf("  plugins:\n    %s: \">=1.0.0\"\n    %s: \">=1.0.0\"",
+		runPrerequisiteAvailablePlugin, runPrerequisiteMissingPlugin)
+}
+
+func availablePluginRequirements() string {
+	return fmt.Sprintf("  plugins:\n    %s: \">=1.0.0\"", runPrerequisiteAvailablePlugin)
+}
+
+func skippedPluginRequirements() string {
+	return fmt.Sprintf("  plugins:\n    %s: \">=1.0.0\"\n  agent_plugins:\n    claude:\n      - %q",
+		runPrerequisiteMissingPlugin, runPrerequisiteMissingAgentPlugin)
+}
+
+func TestRunStepRejectsMissingRequiredPlugin(t *testing.T) {
+	fixture := newRunPrerequisiteFixture(t, availableAndMissingPluginRequirements(), true)
+	result := fixture.execute(t, nil,
+		"run", runPrerequisiteWorkflowName,
+		"--step", "work",
+		"--input", "probe="+fixture.confidentialValues[0],
+	)
+
+	require.Error(t, result.err, result.stdout+result.stderr)
+	var exitErr interface{ ExitCode() int }
+	require.True(t, errors.As(result.err, &exitErr))
+	assert.Equal(t, cli.ExitExecution, exitErr.ExitCode())
+	diagnostic := strings.Join([]string{result.stdout, result.stderr, result.err.Error()}, "\n")
+	assert.Contains(t, diagnostic, "requires.plugins."+runPrerequisiteMissingPlugin)
+	assert.Contains(t, diagnostic, runPrerequisiteMissingPlugin)
+	assert.NotContains(t, diagnostic, "requires.plugins."+runPrerequisiteAvailablePlugin)
+	assert.NoFileExists(t, fixture.markerPath)
+	fixture.requirePluginLifecycle(t)
+	fixture.assertConfidentialValuesAbsent(t, result)
+}
+
+func TestRunExecutesWhenRequiredPluginsAreAvailable(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+	}{
+		{name: "targeted_step", args: []string{"run", runPrerequisiteWorkflowName, "--step", "work"}},
+		{name: "interactive", args: []string{"run", runPrerequisiteWorkflowName, "--interactive", "--breakpoint", "unused"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fixture := newRunPrerequisiteFixture(t, availablePluginRequirements(), true)
+			result := fixture.execute(t, nil, tt.args...)
+
+			require.NoError(t, result.err, result.stdout+result.stderr)
+			fixture.requireMarker(t)
+			fixture.requirePluginLifecycle(t)
+		})
+	}
+}
+
+func TestRunSkipsUnmetPluginPrerequisitesWhenRequested(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+	}{
+		{name: "targeted_step", args: []string{
+			"run", runPrerequisiteWorkflowName, "--step", "work", "--skip-plugins",
+		}},
+		{name: "interactive", args: []string{
+			"run", runPrerequisiteWorkflowName, "--interactive", "--breakpoint", "unused", "--skip-plugins",
+		}},
+	}
+	forbidden := []string{
+		"requires.plugins",
+		"requires.agent_plugins",
+		runPrerequisiteMissingPlugin,
+		runPrerequisiteMissingAgentPlugin,
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fixture := newRunPrerequisiteFixture(t, skippedPluginRequirements(), false)
+			result := fixture.execute(t, nil, tt.args...)
+
+			require.NoError(t, result.err, result.stdout+result.stderr)
+			fixture.requireMarker(t)
+			for _, output := range []string{result.stdout, result.stderr} {
+				for _, value := range forbidden {
+					assert.NotContains(t, output, value)
+				}
+			}
+			fixture.assertConfidentialValuesAbsent(t, result)
+		})
+	}
+}
+
+func TestInteractiveRunSharesRequiredPluginWithConfirmedOperation(t *testing.T) {
+	fixture := newNotifierRunFixture(t, []string{"send"})
+	fixture.writePluginDefaults(t, fixture.pluginID, "alerts")
+	fixture.writeSingleOperationWorkflow(t, "notifier.send", "      text: confirmed\n")
+	path := filepath.Join(fixture.workflowDir, fixture.workflowName+".yaml")
+	data, err := os.ReadFile(path) //nolint:gosec // Test-owned workflow under t.TempDir.
+	require.NoError(t, err)
+	data = append(data, "requires:\n  plugins:\n    notifier: '>=1.0.0'\n"...)
+	require.NoError(t, os.WriteFile(path, data, 0o600))
+
+	output, err := fixture.executeInteractive(t, "c\nc\n")
+	require.NoError(t, err, output)
+	assert.ElementsMatch(t, []string{"notifier", fixture.pluginID}, fixture.readLifecycle(t))
+	require.Len(t, fixture.readRecords(t), 1)
+}
 
 func TestSingleStepCommandDispatchesNotifierThroughAutonomousPlugin(t *testing.T) {
 	fixture := newNotifierRunFixture(t, []string{"send"})

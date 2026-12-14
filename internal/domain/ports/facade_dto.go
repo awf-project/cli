@@ -181,10 +181,11 @@ type InputResponse struct {
 // RunStepRequest is the input for executing a single workflow step in isolation
 // (the `awf run --step` path). It bypasses the state machine and runs one step.
 type RunStepRequest struct {
-	Identifier string            // canonical "pack/workflow" identifier
-	StepName   string            // the step to execute
-	Inputs     map[string]any    // workflow input values
-	Mocks      map[string]string // mocked upstream state outputs
+	Identifier   string            // canonical "pack/workflow" identifier
+	StepName     string            // the step to execute
+	Inputs       map[string]any    // workflow input values
+	Mocks        map[string]string // mocked upstream state outputs
+	ValidateOpts ValidateOptions
 }
 
 // StepResult carries the outcome of a single isolated step execution.

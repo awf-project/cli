@@ -25,6 +25,202 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestAdapterRunStepEnforcesWorkflowPrerequisites(t *testing.T) {
+	const (
+		inputCanary          = "INPUT_SECRET_CANARY_7de1"
+		mockCanary           = "MOCK_SECRET_CANARY_20c4"
+		installedCanary      = "INSTALLED_VERSION_CANARY_4b9a"
+		tokenCanary          = "REGISTRY_TOKEN_CANARY_a28d"
+		registryConfigCanary = "REGISTRY_CONFIG_CANARY_951f"
+	)
+	canaries := []string{inputCanary, mockCanary, installedCanary, tokenCanary, registryConfigCanary}
+
+	type testSystem struct {
+		adapter  *Adapter
+		executor *testmocks.MockCommandExecutor
+		logger   *testmocks.MockLogger
+	}
+	newSystem := func(
+		t *testing.T,
+		requires workflow.Requirements,
+		versions ports.PluginVersionLookup,
+		agentPlugins ports.AgentPluginRegistry,
+	) testSystem {
+		t.Helper()
+		repo := testmocks.NewMockWorkflowRepository()
+		repo.AddWorkflow("needs", requiringWorkflow(requires))
+		store := testmocks.NewMockStateStore()
+		executor := testmocks.NewMockCommandExecutor()
+		executor.SetCommandResult("echo ok", &ports.CommandResult{
+			Stdout:   "observable command output\n",
+			Stderr:   "observable command stderr\n",
+			ExitCode: 0,
+		})
+		logger := testmocks.NewMockLogger()
+		workflowSvc := NewWorkflowService(repo, store, executor, logger, nil)
+		workflowSvc.SetPluginVersionLookup(versions)
+		workflowSvc.SetAgentPluginRegistry(agentPlugins)
+		executionSvc := NewExecutionService(
+			workflowSvc,
+			executor,
+			NewParallelExecutor(logger),
+			store,
+			logger,
+			newMockResolver(),
+			nil,
+		)
+		return testSystem{
+			adapter:  NewAdapter(workflowSvc, executionSvc, nil, nil, nil, nil),
+			executor: executor,
+			logger:   logger,
+		}
+	}
+	request := func(opts ports.ValidateOptions) ports.RunStepRequest {
+		return ports.RunStepRequest{
+			Identifier:   "needs",
+			StepName:     "run",
+			Inputs:       map[string]any{"secret": inputCanary},
+			Mocks:        map[string]string{"states.previous.output": mockCanary},
+			ValidateOpts: opts,
+		}
+	}
+	assertConfidentiality := func(
+		t *testing.T,
+		result ports.StepResult,
+		err error,
+		logger *testmocks.MockLogger,
+	) {
+		t.Helper()
+		diagnostics := fmt.Sprintf("result=%+v error=%v logs=%+v", result, err, logger.GetMessages())
+		for _, canary := range canaries {
+			assert.NotContains(t, diagnostics, canary)
+		}
+		assert.Empty(t, logger.GetMessages())
+	}
+
+	t.Run("missing prerequisite returns typed error without execution", func(t *testing.T) {
+		system := newSystem(
+			t,
+			workflow.Requirements{Plugins: map[string]string{"missing-awf": ""}},
+			fakePluginVersions{"unrelated-awf": installedCanary},
+			fakeAgentPlugins{installed: map[string]bool{tokenCanary: true, registryConfigCanary: true}},
+		)
+
+		result, err := system.adapter.RunStep(context.Background(), request(ports.ValidateOptions{}))
+
+		require.Error(t, err)
+		assert.Equal(t, ports.StepResult{}, result)
+		var validationErr workflow.ValidationError
+		require.True(t, errors.As(err, &validationErr))
+		assert.Equal(t, workflow.ValidationLevelError, validationErr.Level)
+		assert.Equal(t, workflow.ErrRequirementNotMet, validationErr.Code)
+		assert.Equal(t, "requires.plugins.missing-awf", validationErr.Path)
+		expected := workflow.ValidationError{
+			Level: workflow.ValidationLevelError,
+			Code:  workflow.ErrRequirementNotMet,
+			Message: "the workflow requires the awf plugin \"missing-awf\", which is not installed or not enabled: " +
+				"install it with `awf plugin install <owner>/<repository>`, then run `awf plugin enable missing-awf`",
+			Path: "requires.plugins.missing-awf",
+		}
+		assert.Equal(t, expected.Error(), err.Error())
+		assert.Empty(t, system.executor.GetCalls())
+		assertConfidentiality(t, result, err, system.logger)
+	})
+
+	t.Run("unreadable registry fails closed without execution", func(t *testing.T) {
+		registryErr := errors.New("agent plugin registry unavailable")
+		system := newSystem(
+			t,
+			workflow.Requirements{AgentPlugins: map[string][]string{"claude": {"required@market"}}},
+			fakePluginVersions{"unrelated-awf": installedCanary},
+			fakeAgentPlugins{
+				installed: map[string]bool{tokenCanary: true, registryConfigCanary: true},
+				err:       registryErr,
+			},
+		)
+
+		result, err := system.adapter.RunStep(context.Background(), request(ports.ValidateOptions{}))
+
+		require.Error(t, err)
+		assert.Equal(t, ports.StepResult{}, result)
+		var validationErr workflow.ValidationError
+		require.True(t, errors.As(err, &validationErr))
+		assert.Equal(t, workflow.ValidationLevelError, validationErr.Level)
+		assert.Equal(t, workflow.ErrRequirementNotMet, validationErr.Code)
+		assert.Equal(t, "requires.agent_plugins.claude", validationErr.Path)
+		expected := workflow.ValidationError{
+			Level:   workflow.ValidationLevelError,
+			Code:    workflow.ErrRequirementNotMet,
+			Message: `the plugins of the agent provider "claude" cannot be read: agent plugin registry unavailable`,
+			Path:    "requires.agent_plugins.claude",
+		}
+		assert.Equal(t, expected.Error(), err.Error())
+		assert.Empty(t, system.executor.GetCalls())
+		assertConfidentiality(t, result, err, system.logger)
+	})
+
+	t.Run("available prerequisites map observable command result", func(t *testing.T) {
+		system := newSystem(
+			t,
+			workflow.Requirements{
+				Plugins:      map[string]string{"available-awf": ">=1.0.0"},
+				AgentPlugins: map[string][]string{"claude": {"available@market"}},
+			},
+			fakePluginVersions{"available-awf": "1.2.0", "unrelated-awf": installedCanary},
+			fakeAgentPlugins{installed: map[string]bool{
+				"available@market":   true,
+				tokenCanary:          true,
+				registryConfigCanary: true,
+			}},
+		)
+
+		result, err := system.adapter.RunStep(
+			context.Background(),
+			request(ports.ValidateOptions{ValidatorTimeout: time.Second}),
+		)
+
+		require.NoError(t, err)
+		assert.Equal(t, "run", result.StepName)
+		assert.Equal(t, "observable command output\n", result.Output)
+		assert.Equal(t, "observable command stderr\n", result.Stderr)
+		assert.Zero(t, result.ExitCode)
+		assert.Equal(t, ports.RunState(workflow.StatusCompleted), result.Status)
+		assert.Empty(t, result.Error)
+		assert.False(t, result.StartedAt.IsZero())
+		assert.False(t, result.CompletedAt.IsZero())
+		assert.False(t, result.CompletedAt.Before(result.StartedAt))
+		calls := system.executor.GetCalls()
+		require.Len(t, calls, 1)
+		assert.Equal(t, "echo ok", calls[0].Program)
+		assertConfidentiality(t, result, err, system.logger)
+	})
+
+	t.Run("skipped prerequisites allow execution", func(t *testing.T) {
+		system := newSystem(
+			t,
+			workflow.Requirements{
+				Plugins:      map[string]string{"missing-awf": ""},
+				AgentPlugins: map[string][]string{"claude": {"missing@market"}},
+			},
+			fakePluginVersions{"unrelated-awf": installedCanary},
+			fakeAgentPlugins{installed: map[string]bool{tokenCanary: true, registryConfigCanary: true}},
+		)
+
+		result, err := system.adapter.RunStep(
+			context.Background(),
+			request(ports.ValidateOptions{SkipPlugins: true}),
+		)
+
+		require.NoError(t, err)
+		assert.Equal(t, ports.RunState(workflow.StatusCompleted), result.Status)
+		assert.Equal(t, "observable command output\n", result.Output)
+		calls := system.executor.GetCalls()
+		require.Len(t, calls, 1)
+		assert.Equal(t, "echo ok", calls[0].Program)
+		assertConfidentiality(t, result, err, system.logger)
+	})
+}
+
 func TestAdapterValidationRejectsProviderPreflightFailure(t *testing.T) {
 	readinessErr := errors.New("authentication failed canary-secret")
 	provider := &preflightTestProvider{name: "test", preflightErr: readinessErr}
