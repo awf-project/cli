@@ -105,11 +105,14 @@ func requirementService(versions ports.PluginVersionLookup, agentPlugins ports.A
 
 func TestValidateRequirements(t *testing.T) {
 	tests := []struct {
-		name     string
-		requires workflow.Requirements
-		opts     ports.ValidateOptions
-		agentErr error
-		wantErr  []string
+		name       string
+		requires   workflow.Requirements
+		opts       ports.ValidateOptions
+		agentErr   error
+		wantErr    []string
+		wantExact  *workflow.ValidationError
+		redacted   bool
+		flatErrors int
 	}{
 		{name: "no requirement"},
 		{name: "plugin installed, any version", requires: workflow.Requirements{Plugins: map[string]string{"nexus": ""}}},
@@ -118,6 +121,25 @@ func TestValidateRequirements(t *testing.T) {
 			name:     "plugin missing",
 			requires: workflow.Requirements{Plugins: map[string]string{"jira": ">=1.0.0"}},
 			wantErr:  []string{"requires.plugins.jira", `awf plugin "jira", which is not installed or not enabled`, "awf plugin enable jira"},
+			wantExact: &workflow.ValidationError{
+				Level:   workflow.ValidationLevelError,
+				Code:    workflow.ErrRequirementNotMet,
+				Message: `the workflow requires the awf plugin "jira", which is not installed or not enabled: install it with ` + "`awf plugin install <owner>/<repository>`" + `, then run ` + "`awf plugin enable jira`",
+				Path:    "requires.plugins.jira",
+			},
+			redacted: true,
+		},
+		{
+			name:     "plugin missing, any version",
+			requires: workflow.Requirements{Plugins: map[string]string{"jira": ""}},
+			wantErr:  []string{"requires.plugins.jira", `awf plugin "jira", which is not installed or not enabled`, "awf plugin enable jira"},
+			wantExact: &workflow.ValidationError{
+				Level:   workflow.ValidationLevelError,
+				Code:    workflow.ErrRequirementNotMet,
+				Message: `the workflow requires the awf plugin "jira", which is not installed or not enabled: install it with ` + "`awf plugin install <owner>/<repository>`" + `, then run ` + "`awf plugin enable jira`",
+				Path:    "requires.plugins.jira",
+			},
+			redacted: true,
 		},
 		{
 			name:     "plugin too old",
@@ -133,10 +155,29 @@ func TestValidateRequirements(t *testing.T) {
 		{name: "plugin missing, with SkipPlugins", requires: workflow.Requirements{Plugins: map[string]string{"jira": ""}}, opts: ports.ValidateOptions{SkipPlugins: true}},
 		{name: "agent plugin installed", requires: workflow.Requirements{AgentPlugins: map[string][]string{"claude": {"egm@egm"}}}},
 		{
-			name:     "agent plugin missing, reported with SkipPlugins too",
+			name:     "agent plugin missing, with SkipPlugins",
 			requires: workflow.Requirements{AgentPlugins: map[string][]string{"claude": {"egm@egm", "other@market"}}},
 			opts:     ports.ValidateOptions{SkipPlugins: true},
-			wantErr:  []string{`claude plugin "other@market", which is not installed`, "claude plugin install other@market"},
+		},
+		{
+			name:     "agent plugin missing",
+			requires: workflow.Requirements{AgentPlugins: map[string][]string{"claude": {"other@market"}}},
+			wantErr:  []string{"requires.agent_plugins.claude", `claude plugin "other@market", which is not installed`, "claude plugin install other@market"},
+			wantExact: &workflow.ValidationError{
+				Level:   workflow.ValidationLevelError,
+				Code:    workflow.ErrRequirementNotMet,
+				Message: `the workflow requires the claude plugin "other@market", which is not installed: install it with ` + "`claude plugin install other@market`",
+				Path:    "requires.agent_plugins.claude",
+			},
+			redacted: true,
+		},
+		{
+			name: "multiple agent plugins missing",
+			requires: workflow.Requirements{AgentPlugins: map[string][]string{
+				"claude": {"first@market", "second@market", "third@market"},
+			}},
+			wantErr:    []string{"first@market", "second@market", "third@market"},
+			flatErrors: 3,
 		},
 		{
 			name:     "unsupported agent provider",
@@ -153,8 +194,8 @@ func TestValidateRequirements(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			svc := requirementService(
-				fakePluginVersions{"nexus": "0.1.3", "github": "dev"},
-				fakeAgentPlugins{installed: map[string]bool{"egm@egm": true}, err: tt.agentErr},
+				fakePluginVersions{"nexus": "0.1.3", "github": "dev", "secret-token-plugin": "SUPER_SECRET_PLUGIN_TOKEN"},
+				fakeAgentPlugins{installed: map[string]bool{"egm@egm": true, "secret-config@private": true}, err: tt.agentErr},
 			)
 
 			err := svc.ValidateLoadedWorkflow(context.Background(), requiringWorkflow(tt.requires), "needs", tt.opts)
@@ -166,6 +207,25 @@ func TestValidateRequirements(t *testing.T) {
 			require.Error(t, err)
 			for _, part := range tt.wantErr {
 				assert.Contains(t, err.Error(), part)
+			}
+			if tt.wantExact != nil {
+				var validationErr workflow.ValidationError
+				require.ErrorAs(t, err, &validationErr)
+				assert.Equal(t, *tt.wantExact, validationErr)
+			}
+			if tt.redacted {
+				assert.NotContains(t, err.Error(), "secret-token-plugin")
+				assert.NotContains(t, err.Error(), "SUPER_SECRET_PLUGIN_TOKEN")
+				assert.NotContains(t, err.Error(), "secret-config@private")
+			}
+			if tt.flatErrors > 0 {
+				joined, ok := err.(interface{ Unwrap() []error })
+				require.True(t, ok)
+				require.Len(t, joined.Unwrap(), tt.flatErrors)
+				for _, child := range joined.Unwrap() {
+					_, nested := child.(interface{ Unwrap() []error })
+					assert.False(t, nested, "joined error must not contain nested joins")
+				}
 			}
 		})
 	}

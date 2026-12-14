@@ -6,7 +6,9 @@ package cli_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,6 +24,12 @@ import (
 )
 
 const validationPluginName = "awf-plugin-validation-test"
+
+const (
+	validationSecretCanary = "validation-secret-canary"
+	validationTokenCanary  = "validation-token-canary"
+	validationConfigCanary = "validation-config-canary"
+)
 
 func TestValidateAndDryRun_AcceptDiscoveredExternalPluginOperation(t *testing.T) {
 	if testing.Short() {
@@ -276,6 +284,282 @@ states:
 				})
 			}
 		})
+	}
+}
+
+func TestValidateDirectoryReportsMissingWorkflowRequirements(t *testing.T) {
+	requirements := []struct {
+		name        string
+		identifiers []string
+		yaml        string
+	}{
+		{
+			name:        "AWF prerequisite",
+			identifiers: []string{"missing-awf-validation-prerequisite"},
+			yaml: "requires:\n  plugins:\n" +
+				"    missing-awf-validation-prerequisite: \">=1.0.0\"\n",
+		},
+		{
+			name:        "Claude prerequisite",
+			identifiers: []string{"missing-claude-validation-prerequisite@private-market"},
+			yaml: "requires:\n  agent_plugins:\n" +
+				"    claude: [\"missing-claude-validation-prerequisite@private-market\"]\n",
+		},
+		{
+			name: "multiple prerequisites",
+			identifiers: []string{
+				"missing-awf-validation-prerequisite",
+				"missing-claude-validation-prerequisite@private-market",
+			},
+			yaml: "requires:\n  plugins:\n" +
+				"    missing-awf-validation-prerequisite: \">=1.0.0\"\n" +
+				"  agent_plugins:\n" +
+				"    claude: [\"missing-claude-validation-prerequisite@private-market\"]\n",
+		},
+	}
+
+	for _, requirement := range requirements {
+		t.Run(requirement.name, func(t *testing.T) {
+			const workflowName = "workflow-with-unmet-prerequisite"
+			checkFailure := func(t *testing.T, args []string) string {
+				t.Helper()
+				output, commandErr, hostOutput := executeAutoFacadeCommandCapturingHost(t, args)
+				require.Error(t, commandErr, "%s", output)
+				diagnostic := output + commandErr.Error()
+				for _, identifier := range requirement.identifiers {
+					assert.Contains(t, diagnostic, identifier)
+				}
+				assert.Contains(t, diagnostic, workflowName)
+				assertValidationCanariesAbsent(t, output, commandErr.Error(), hostOutput)
+				return output
+			}
+
+			var singleWorkflowErrors []string
+			t.Run("single workflow", func(t *testing.T) {
+				args := prerequisiteValidationArgs(t, "single workflow", workflowName, requirement.yaml, false)
+				output := checkFailure(t, append([]string{"--format=json"}, args...))
+				var result struct {
+					Errors []string `json:"errors"`
+				}
+				require.NoError(t, json.Unmarshal([]byte(output), &result))
+				require.Len(t, result.Errors, 1)
+				singleWorkflowErrors = strings.Split(result.Errors[0], "\n")
+				require.Len(t, singleWorkflowErrors, len(requirement.identifiers))
+
+				_, textErr := executeAutoFacadeCommand(t, args)
+				require.Error(t, textErr)
+				assert.NotContains(t, textErr.Error(), "failed validation:")
+			})
+
+			var directoryOutput string
+			t.Run("directory", func(t *testing.T) {
+				args := prerequisiteValidationArgs(t, "directory", workflowName, requirement.yaml, false)
+				directoryOutput = checkFailure(t, args)
+			})
+
+			require.Len(t, singleWorkflowErrors, len(requirement.identifiers))
+			for _, diagnostic := range singleWorkflowErrors {
+				assert.Contains(t, directoryOutput, diagnostic)
+			}
+			assert.Equal(t, len(singleWorkflowErrors), strings.Count(directoryOutput, "[error] requires."))
+		})
+	}
+}
+
+func TestValidateDirectorySkipsWorkflowRequirementsWhenRequested(t *testing.T) {
+	requirements := []struct {
+		name string
+		yaml string
+	}{
+		{
+			name: "AWF prerequisite",
+			yaml: "requires:\n  plugins:\n" +
+				"    missing-awf-skip-prerequisite: \">=1.0.0\"\n",
+		},
+		{
+			name: "Claude prerequisite",
+			yaml: "requires:\n  agent_plugins:\n" +
+				"    claude: [\"missing-claude-skip-prerequisite@private-market\"]\n",
+		},
+	}
+
+	for _, requirement := range requirements {
+		t.Run(requirement.name, func(t *testing.T) {
+			for _, mode := range []string{"single workflow", "directory"} {
+				t.Run(mode, func(t *testing.T) {
+					args := prerequisiteValidationArgs(t, mode, "workflow-with-skipped-requirement", requirement.yaml, true)
+					output, err := executeAutoFacadeCommand(t, args)
+
+					require.NoError(t, err, "%s", output)
+					assert.NotContains(t, output, "which is not installed")
+					assert.NotContains(t, output, "requires.plugins")
+					assert.NotContains(t, output, "requires.agent_plugins")
+				})
+			}
+		})
+	}
+
+	t.Run("non-plugin validation remains active", func(t *testing.T) {
+		for _, mode := range []string{"single workflow", "directory"} {
+			t.Run(mode, func(t *testing.T) {
+				root := t.TempDir()
+				workflowDir := filepath.Join(root, "workflows")
+				require.NoError(t, os.MkdirAll(workflowDir, 0o755))
+				workflowName := "workflow-with-invalid-transition"
+				writeInvalidTransitionWorkflow(t, workflowDir, workflowName)
+				storageDir := isolateValidationCommand(t, root, workflowDir)
+
+				output, err := executeAutoFacadeCommand(
+					t,
+					validationCommandArgs(mode, storageDir, workflowDir, workflowName, true),
+				)
+
+				require.Error(t, err, "%s", output)
+				assert.Contains(t, output, "transition references unknown state 'missing_target'")
+			})
+		}
+	})
+}
+
+func TestValidateDirectoryPreservesValidNeighborsAndReturnsFailure(t *testing.T) {
+	root := t.TempDir()
+	workflowDir := filepath.Join(root, "workflows")
+	require.NoError(t, os.MkdirAll(workflowDir, 0o755))
+	writeValidationWorkflow(t, workflowDir, "valid-neighbor", "")
+	const missingPlugin = "missing-mixed-directory-prerequisite"
+	writeValidationWorkflow(
+		t,
+		workflowDir,
+		"failing-neighbor",
+		"requires:\n  plugins:\n    "+missingPlugin+": \">=1.0.0\"\n",
+	)
+	storageDir := isolateValidationCommand(t, root, workflowDir)
+
+	output, err := executeAutoFacadeCommand(t, []string{
+		"--no-color",
+		"--storage=" + storageDir,
+		"validate",
+		"--dir",
+		workflowDir,
+	})
+
+	require.EqualError(t, err, "1 of 2 workflow(s) failed validation")
+	assert.Contains(t, output, "OK    valid-neighbor")
+	assert.Contains(t, output, "FAIL  failing-neighbor")
+	assert.Contains(t, output, missingPlugin)
+}
+
+func writeValidationWorkflow(t *testing.T, dir, name, requirements string) {
+	t.Helper()
+	definition := "name: " + name + "\n" + requirements + `states:
+  initial: done
+  done:
+    type: terminal
+    status: success
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, name+".yaml"), []byte(definition), 0o600))
+}
+
+func writeInvalidTransitionWorkflow(t *testing.T, dir, name string) {
+	t.Helper()
+	definition := "name: " + name + `
+states:
+  initial: route
+  route:
+    type: step
+    command: echo route
+    transitions:
+      - goto: missing_target
+  done:
+    type: terminal
+    status: success
+`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, name+".yaml"), []byte(definition), 0o600))
+}
+
+func isolateValidationCommand(t *testing.T, root, workflowDir string) string {
+	t.Helper()
+	pluginsDir := filepath.Join(root, "plugins")
+	claudeConfigDir := filepath.Join(root, "claude")
+	configDir := filepath.Join(root, validationConfigCanary)
+	require.NoError(t, os.MkdirAll(pluginsDir, 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(claudeConfigDir, "plugins"), 0o755))
+	require.NoError(t, os.MkdirAll(configDir, 0o755))
+	require.NoError(t, os.WriteFile(
+		filepath.Join(claudeConfigDir, "plugins", "installed_plugins.json"),
+		[]byte(`{"version":2,"plugins":{"unrelated@private":[{"scope":"user","installPath":"/private/`+validationConfigCanary+`"}]}}`),
+		0o600,
+	))
+	configPath := filepath.Join(configDir, "config.yaml")
+	require.NoError(t, os.WriteFile(configPath, []byte("{}\n"), 0o600))
+
+	t.Setenv("AWF_PLUGINS_PATH", pluginsDir)
+	t.Setenv("CLAUDE_CONFIG_DIR", claudeConfigDir)
+	t.Setenv("AWF_WORKFLOWS_PATH", workflowDir)
+	t.Setenv("AWF_CONFIG_PATH", configPath)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "xdg-config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(root, "xdg-data"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(root, "xdg-state"))
+	t.Setenv("VALIDATION_SECRET", validationSecretCanary)
+	t.Setenv("VALIDATION_TOKEN", validationTokenCanary)
+	t.Chdir(root)
+	return filepath.Join(root, "storage")
+}
+
+func prerequisiteValidationArgs(t *testing.T, mode, name, requirements string, skipPlugins bool) []string {
+	t.Helper()
+	root := t.TempDir()
+	workflowDir := filepath.Join(root, "workflows")
+	require.NoError(t, os.MkdirAll(workflowDir, 0o755))
+	writeValidationWorkflow(t, workflowDir, name, requirements)
+	storageDir := isolateValidationCommand(t, root, workflowDir)
+	return validationCommandArgs(mode, storageDir, workflowDir, name, skipPlugins)
+}
+
+func validationCommandArgs(mode, storageDir, workflowDir, workflowName string, skipPlugins bool) []string {
+	args := []string{"--no-color", "--storage=" + storageDir, "validate"}
+	if mode == "directory" {
+		args = append(args, "--dir", workflowDir)
+	} else {
+		args = append(args, workflowName)
+	}
+	if skipPlugins {
+		args = append(args, "--skip-plugins")
+	}
+	return args
+}
+
+func executeAutoFacadeCommandCapturingHost(t *testing.T, args []string) (string, error, string) {
+	t.Helper()
+	hostLog, err := os.CreateTemp(t.TempDir(), "validation-host-*.log")
+	require.NoError(t, err)
+	previousStderr := os.Stderr
+	previousLogWriter := log.Writer()
+	restored := false
+	restore := func() {
+		if restored {
+			return
+		}
+		log.SetOutput(previousLogWriter)
+		os.Stderr = previousStderr
+		require.NoError(t, hostLog.Close())
+		restored = true
+	}
+	t.Cleanup(restore)
+	os.Stderr = hostLog
+	log.SetOutput(hostLog)
+
+	output, commandErr := executeAutoFacadeCommand(t, args)
+	restore()
+	return output, commandErr, string(requireReadFile(t, hostLog.Name()))
+}
+
+func assertValidationCanariesAbsent(t *testing.T, commandOutput, errorOutput, hostOutput string) {
+	t.Helper()
+	for _, canary := range []string{validationSecretCanary, validationTokenCanary, validationConfigCanary} {
+		assert.NotContains(t, commandOutput, canary, "command output exposed a canary")
+		assert.NotContains(t, errorOutput, canary, "returned error exposed a canary")
+		assert.NotContains(t, hostOutput, canary, "host output exposed a canary")
 	}
 }
 
