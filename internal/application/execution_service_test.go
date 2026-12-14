@@ -255,6 +255,49 @@ func TestExecutionServicePersistsSimpleAgentCost(t *testing.T) {
 	assert.InDelta(t, reportedCost, *state.CostUSD, 1e-9)
 }
 
+func TestExecutionServicePersistsTheModelOfAnAgentStep(t *testing.T) {
+	tests := []struct {
+		name         string
+		conversation *workflow.ConversationConfig
+		interactive  bool
+	}{
+		{name: "ordinary"},
+		{name: "resumable", conversation: &workflow.ConversationConfig{}},
+		{name: "interactive", conversation: &workflow.ConversationConfig{}, interactive: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			provider := testmocks.NewMockAgentProvider("claude")
+			provider.SetExecuteFunc(func(context.Context, string, map[string]any, io.Writer, io.Writer) (*workflow.AgentResult, error) {
+				return &workflow.AgentResult{Provider: "claude", Model: "claude-sonnet-4-5", Output: "answer", Tokens: 12}, nil
+			})
+			provider.SetConversationFunc(func(_ context.Context, state *workflow.ConversationState, _ string, _ map[string]any, _, _ io.Writer) (*workflow.ConversationResult, error) {
+				return &workflow.ConversationResult{Provider: "claude", Model: "claude-sonnet-4-5", State: state, Output: "answer", TokensTotal: 12}, nil
+			})
+			wf := agentCostWorkflow(tt.conversation)
+			if tt.interactive {
+				wf.Steps["ask"].Agent.Mode = "conversation"
+			}
+			svc := newCostMappingExecutionService(t, provider)
+			if tt.interactive {
+				registry := testmocks.NewMockAgentRegistry()
+				require.NoError(t, registry.Register(provider))
+				manager := NewConversationManager(newMockLogger(), newMockResolver(), registry)
+				manager.SetUserInputReader(testmocks.NewMockUserInputReader(""))
+				svc.SetConversationManager(manager)
+			}
+
+			execCtx, err := svc.RunWithWorkflowAndRunID(context.Background(), wf, nil, "agent-model-run")
+
+			require.NoError(t, err)
+			state, ok := execCtx.GetStepState("ask")
+			require.True(t, ok)
+			assert.Equal(t, "claude-sonnet-4-5", state.Model)
+		})
+	}
+}
+
 func TestExecutionServicePreservesReportedZeroCost(t *testing.T) {
 	providerErr := errors.New("provider failed after reporting usage")
 	tests := []struct {

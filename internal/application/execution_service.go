@@ -3060,7 +3060,7 @@ func (s *ExecutionService) executeAgentStep(
 		var convResult *workflow.ConversationResult
 		convResult, execErr = s.executeResumableAgentCall(stepCtx, step, provider, resolvedProvider, resolvedPrompt, opts, execCtx, wf.SourceDir)
 		if convResult != nil {
-			applyStepResult(&state, convResult.Output, convResult.DisplayOutput, convResult.Response, convResult.TokensTotal, convResult.CostUSD)
+			applyStepResult(&state, convResult.Output, convResult.DisplayOutput, convResult.Response, convResult.TokensTotal, convResult.CostUSD, convResult.Model)
 			state.TokensInput = convResult.TokensInput
 			state.TokensOutput = convResult.TokensOutput
 			state.TokensEstimated = convResult.TokensEstimated
@@ -3072,6 +3072,7 @@ func (s *ExecutionService) executeAgentStep(
 				Response:    convResult.Response,
 				Tokens:      convResult.TokensTotal,
 				CostUSD:     convResult.CostUSD,
+				Model:       convResult.Model,
 				StartedAt:   convResult.StartedAt,
 				CompletedAt: convResult.CompletedAt,
 			}
@@ -3082,7 +3083,7 @@ func (s *ExecutionService) executeAgentStep(
 	} else {
 		result, execErr = provider.Execute(stepCtx, resolvedPrompt, opts, s.stdoutWriter, s.stderrWriter)
 		if result != nil {
-			applyStepResult(&state, result.Output, result.DisplayOutput, result.Response, result.Tokens, result.CostUSD)
+			applyStepResult(&state, result.Output, result.DisplayOutput, result.Response, result.Tokens, result.CostUSD, result.Model)
 			state.TokensOutput = result.Tokens
 			state.TokensEstimated = result.TokensEstimated
 
@@ -3341,7 +3342,7 @@ func (s *ExecutionService) executeConversationStep(
 	}
 
 	if result != nil {
-		applyStepResult(&state, result.Output, result.DisplayOutput, result.Response, result.TokensTotal, result.CostUSD)
+		applyStepResult(&state, result.Output, result.DisplayOutput, result.Response, result.TokensTotal, result.CostUSD, result.Model)
 		state.Conversation = result.State
 
 		// F065: Apply output format post-processing
@@ -3378,12 +3379,14 @@ func applyStepResult(
 	response map[string]any,
 	tokensUsed int,
 	costUSD *float64,
+	model string,
 ) {
 	state.Output = resultOutput
 	state.DisplayOutput = displayOutput
 	state.Response = response
 	state.TokensUsed = tokensUsed
 	state.CostUSD = costUSD
+	state.Model = model
 }
 
 // cloneAndInjectOutputFormat shallow-clones opts and injects output_format as string.

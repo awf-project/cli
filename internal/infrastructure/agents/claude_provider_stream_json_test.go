@@ -225,6 +225,27 @@ func TestExtractClaudeTokenUsagePreservesReportedZero(t *testing.T) {
 	assert.Empty(t, log.GetMessages(), "invalid cost data must not expose provider output through logs")
 }
 
+func TestExtractClaudeTokenUsageGivesTheModelOfTheSession(t *testing.T) {
+	provider := NewClaudeProviderWithOptions()
+
+	usage := provider.extractClaudeTokenUsage(
+		`{"type":"system","subtype":"init","session_id":"sess_1","model":"claude-sonnet-4-5"}` + "\n" +
+			`{"type":"result","subtype":"success","usage":{"input_tokens":6,"output_tokens":4},"total_cost_usd":0.01}`,
+	)
+
+	require.NotNil(t, usage)
+	assert.Equal(t, "claude-sonnet-4-5", usage.Model)
+}
+
+func TestExtractClaudeTokenUsageLeavesTheModelEmptyWithoutInitEvent(t *testing.T) {
+	provider := NewClaudeProviderWithOptions()
+
+	usage := provider.extractClaudeTokenUsage(`{"type":"result","subtype":"success","usage":{"input_tokens":6,"output_tokens":4}}`)
+
+	require.NotNil(t, usage)
+	assert.Empty(t, usage.Model)
+}
+
 func float64Ptr(value float64) *float64 {
 	return &value
 }
