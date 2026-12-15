@@ -145,14 +145,13 @@ type tokenUsage struct {
 	OutputTokens int
 	TotalTokens  int
 	CostUSD      *float64
-	Model        string // model the provider reported for the execution; empty when unreported
 }
 
 // noopMCPCleanup is a no-op cleanup for providers that have no MCP side-effects.
 func noopMCPCleanup() error { return nil }
 
 // cliProviderHooks captures provider-specific behavior as function values.
-// Optional hooks (extractTextContent, validateOptions, parseDisplayEvents, extractTokenUsage, mcpInjector) may be nil.
+// Optional hooks (extractTextContent, validateOptions, parseDisplayEvents, extractTokenUsage, extractModel, mcpInjector) may be nil.
 type cliProviderHooks struct {
 	buildExecuteArgs      func(prompt string, options map[string]any) ([]string, error)
 	buildConversationArgs func(state *workflow.ConversationState, prompt string, options map[string]any) ([]string, error)
@@ -161,6 +160,8 @@ type cliProviderHooks struct {
 	validateOptions       func(options map[string]any) error
 	parseDisplayEvents    DisplayEventParser
 	extractTokenUsage     func(rawOutput string) *tokenUsage
+	extractModel          func(rawOutput string) string
+	discardFailureUsage   bool
 	// mcpInjector appends provider-specific MCP flags to args and optionally mutates
 	// options (e.g. prepending a system_prompt for Codex/OpenCode coexistence mode).
 	// ctx is the parent context of the agent execution; injectors that spawn sub-processes
@@ -190,6 +191,7 @@ type baseCLIProvider struct {
 	hooks     cliProviderHooks
 }
 
+//nolint:gocritic // hooks is immutable constructor configuration copied once into the provider.
 func newBaseCLIProvider(name, binary string, executor ports.CLIExecutor, log ports.Logger, hooks cliProviderHooks) *baseCLIProvider {
 	if log == nil {
 		log = logger.NopLogger{}
@@ -338,13 +340,17 @@ func (b *baseCLIProvider) execute(ctx context.Context, prompt string, options ma
 	var outputTokens int
 	var costUSD *float64
 	var model string
-	// Failed commands may emit only diagnostics. Keep reported usage, but never estimate it.
+	if b.hooks.extractModel != nil {
+		model = b.hooks.extractModel(rawOutput)
+	}
+	// Failed commands may emit only diagnostics. Never estimate their usage, and let
+	// providers whose failure contract excludes usage discard reported values too.
 	shouldEstimate := commandErr == nil
-	if b.hooks.extractTokenUsage != nil {
+	shouldExtractUsage := commandErr == nil || !b.hooks.discardFailureUsage
+	if b.hooks.extractTokenUsage != nil && shouldExtractUsage {
 		if usage := b.hooks.extractTokenUsage(rawOutput); usage != nil {
 			outputTokens = usage.TotalTokens
 			costUSD = usage.CostUSD
-			model = usage.Model
 			shouldEstimate = false
 		}
 	}
@@ -467,14 +473,18 @@ func (b *baseCLIProvider) executeConversation(ctx context.Context, state *workfl
 	var assistantTokens, inputTokens int
 	var costUSD *float64
 	var model string
-	// Failed commands may emit only diagnostics. Keep reported usage, but never estimate it.
+	if b.hooks.extractModel != nil {
+		model = b.hooks.extractModel(rawOutput)
+	}
+	// Failed commands may emit only diagnostics. Never estimate their usage, and let
+	// providers whose failure contract excludes usage discard reported values too.
 	shouldEstimate := commandErr == nil
-	if b.hooks.extractTokenUsage != nil {
+	shouldExtractUsage := commandErr == nil || !b.hooks.discardFailureUsage
+	if b.hooks.extractTokenUsage != nil && shouldExtractUsage {
 		if usage := b.hooks.extractTokenUsage(rawOutput); usage != nil {
 			assistantTokens = usage.OutputTokens
 			inputTokens = usage.InputTokens
 			costUSD = usage.CostUSD
-			model = usage.Model
 			shouldEstimate = false
 		}
 	}

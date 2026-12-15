@@ -30,27 +30,44 @@ import (
 // - Edge Cases: Minimal config, empty responses, single turn
 // - Error Handling: Nil manager, invalid config, provider errors
 
-func TestExecutionServicePersistsConversationCost(t *testing.T) {
+func TestExecutionServicePersistsConversationMetadata(t *testing.T) {
 	providerErr := errors.New("provider authentication failed after reporting usage")
+	reportedCost := 0.0042
 	tests := []struct {
-		name        string
-		mode        string
-		interactive bool
-		nilResult   bool
-		unreported  bool
-		resultErr   error
-		wantStatus  workflow.ExecutionStatus
+		name             string
+		result           *workflow.ConversationResult
+		resultErr        error
+		wantStatus       workflow.ExecutionStatus
+		wantModel        string
+		wantOutput       string
+		wantTokensUsed   int
+		wantTokensInput  int
+		wantTokensOutput int
+		wantEstimated    bool
+		wantCost         *float64
 	}{
-		{name: "single turn conversation", wantStatus: workflow.StatusCompleted},
-		{name: "single turn without reported cost", unreported: true, wantStatus: workflow.StatusCompleted},
-		{name: "interactive conversation", mode: "conversation", interactive: true, wantStatus: workflow.StatusCompleted},
-		{name: "result plus error", mode: "conversation", interactive: true, resultErr: providerErr, wantStatus: workflow.StatusFailed},
-		{name: "nil result failure", mode: "conversation", interactive: true, nilResult: true, resultErr: providerErr, wantStatus: workflow.StatusFailed},
+		{
+			name: "success", result: &workflow.ConversationResult{
+				Provider: "claude", Model: "claude-sonnet-4-5", Output: "complete answer",
+				TokensInput: 21, TokensOutput: 13, TokensTotal: 34, TokensEstimated: true,
+				CostUSD: &reportedCost,
+			},
+			wantStatus: workflow.StatusCompleted, wantModel: "claude-sonnet-4-5", wantOutput: "complete answer",
+			wantTokensUsed: 34, wantTokensInput: 21, wantTokensOutput: 13, wantEstimated: true, wantCost: &reportedCost,
+		},
+		{
+			name: "partial result failure", result: &workflow.ConversationResult{
+				Provider: "claude", Model: "claude-opus-4-5", Output: "partial answer",
+				TokensInput: 8, TokensOutput: 5, TokensTotal: 13,
+			}, resultErr: providerErr,
+			wantStatus: workflow.StatusFailed, wantModel: "claude-opus-4-5", wantOutput: "partial answer",
+			wantTokensUsed: 13, wantTokensInput: 8, wantTokensOutput: 5,
+		},
+		{name: "nil result failure", resultErr: providerErr, wantStatus: workflow.StatusFailed},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			reportedCost := 0.0042
 			convState := &workflow.ConversationState{
 				Turns: []workflow.Turn{
 					{Role: workflow.TurnRoleUser, Content: "Hello"},
@@ -60,22 +77,10 @@ func TestExecutionServicePersistsConversationCost(t *testing.T) {
 				TotalTokens: 50,
 				StoppedBy:   workflow.StopReasonUserExit,
 			}
-			result := &workflow.ConversationResult{
-				Provider:     "claude",
-				State:        convState,
-				Output:       "Hi there!",
-				TokensInput:  25,
-				TokensOutput: 25,
-				TokensTotal:  50,
-				CostUSD:      &reportedCost,
-				StartedAt:    time.Now(),
-				CompletedAt:  time.Now(),
-			}
-			if tt.unreported {
-				result.CostUSD = nil
-			}
-			if tt.nilResult {
-				result = nil
+			if tt.result != nil {
+				tt.result.State = convState
+				tt.result.StartedAt = time.Now()
+				tt.result.CompletedAt = time.Now()
 			}
 			wf := &workflow.Workflow{
 				Name:    "conversation-cost",
@@ -86,7 +91,7 @@ func TestExecutionServicePersistsConversationCost(t *testing.T) {
 						Type: workflow.StepTypeAgent,
 						Agent: &workflow.AgentConfig{
 							Provider:     "claude",
-							Mode:         tt.mode,
+							Mode:         "conversation",
 							Prompt:       "Hello",
 							Conversation: &workflow.ConversationConfig{},
 						},
@@ -97,9 +102,6 @@ func TestExecutionServicePersistsConversationCost(t *testing.T) {
 			}
 			registry := testmocks.NewMockAgentRegistry()
 			provider := testmocks.NewMockAgentProvider("claude")
-			provider.SetConversationFunc(func(context.Context, *workflow.ConversationState, string, map[string]any, io.Writer, io.Writer) (*workflow.ConversationResult, error) {
-				return result, tt.resultErr
-			})
 			require.NoError(t, registry.Register(provider))
 			store := testmocks.NewMockStateStore()
 			executor := testmocks.NewMockCommandExecutor()
@@ -109,9 +111,7 @@ func TestExecutionServicePersistsConversationCost(t *testing.T) {
 				newMockLogger(), newMockResolver(), nil,
 			)
 			svc.SetAgentRegistry(registry)
-			if tt.interactive {
-				svc.SetConversationManager(&mockConversationManagerT009{result: result, err: tt.resultErr})
-			}
+			svc.SetConversationManager(&mockConversationManagerT009{result: tt.result, err: tt.resultErr})
 
 			execCtx, err := svc.RunWithWorkflowAndRunID(context.Background(), wf, nil, "conversation-cost-run")
 			if tt.resultErr != nil {
@@ -122,23 +122,28 @@ func TestExecutionServicePersistsConversationCost(t *testing.T) {
 			state, exists := execCtx.GetStepState("chat")
 			require.True(t, exists)
 			assert.Equal(t, tt.wantStatus, state.Status)
-			if tt.nilResult {
-				assert.Empty(t, state.Output)
-				assert.Zero(t, state.TokensUsed)
+			assert.Equal(t, tt.wantModel, state.Model)
+			assert.Equal(t, tt.wantOutput, state.Output)
+			assert.Equal(t, tt.wantTokensUsed, state.TokensUsed)
+			assert.Equal(t, tt.wantTokensInput, state.TokensInput)
+			assert.Equal(t, tt.wantTokensOutput, state.TokensOutput)
+			assert.Equal(t, tt.wantEstimated, state.TokensEstimated)
+			if tt.result == nil {
+				assert.Nil(t, state.Conversation)
+			} else {
+				assert.Same(t, convState, state.Conversation)
+			}
+			if tt.wantCost == nil {
 				assert.Nil(t, state.CostUSD)
 			} else {
-				assert.Equal(t, "Hi there!", state.Output)
-				assert.Equal(t, 50, state.TokensUsed)
-				if tt.unreported {
-					assert.Nil(t, state.CostUSD)
-				} else {
-					require.NotNil(t, state.CostUSD)
-					assert.Same(t, result.CostUSD, state.CostUSD)
-					assert.InDelta(t, reportedCost, *state.CostUSD, 1e-9)
-				}
+				require.NotNil(t, state.CostUSD)
+				assert.Same(t, tt.wantCost, state.CostUSD)
+				assert.InDelta(t, *tt.wantCost, *state.CostUSD, 1e-9)
 			}
 			if tt.resultErr != nil {
-				assert.Contains(t, state.Error, tt.resultErr.Error())
+				assert.Equal(t, tt.resultErr.Error(), state.Error)
+			} else {
+				assert.Empty(t, state.Error)
 			}
 		})
 	}

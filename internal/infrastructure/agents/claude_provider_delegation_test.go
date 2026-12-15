@@ -2,13 +2,57 @@ package agents
 
 import (
 	"context"
+	"io"
 	"testing"
+	"time"
 
+	"github.com/awf-project/cli/internal/domain/ports"
 	"github.com/awf-project/cli/internal/domain/workflow"
 	"github.com/awf-project/cli/internal/testutil/mocks"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+type overlappingClaudeExecutor struct {
+	*mocks.MockCLIExecutor
+	arrived chan string
+	release <-chan struct{}
+}
+
+func (e *overlappingClaudeExecutor) Run(
+	ctx context.Context,
+	_ string,
+	_, _ io.Writer,
+	args ...string,
+) ([]byte, []byte, error) {
+	prompt := ""
+	for i, arg := range args {
+		if arg == "-p" && i+1 < len(args) {
+			prompt = args[i+1]
+			break
+		}
+	}
+	e.arrived <- prompt
+	select {
+	case <-e.release:
+	case <-ctx.Done():
+		return nil, nil, ctx.Err()
+	}
+
+	model := "claude-ordinary"
+	sessionID := "ordinary-session"
+	result := "ordinary response"
+	if prompt == "conversation-prompt" {
+		model = "claude-conversation"
+		sessionID = "conversation-session"
+		result = "conversation response"
+	}
+	output := `{"type":"system","subtype":"init","model":"` + model + `"}` + "\n" +
+		`{"type":"result","subtype":"success","result":"` + result + `","session_id":"` + sessionID + `"}`
+	return []byte(output), nil, nil
+}
+
+var _ ports.CLIExecutor = (*overlappingClaudeExecutor)(nil)
 
 // T002: Test ClaudeProvider delegation to baseCLIProvider
 // These tests verify that buildExecuteArgs and buildConversationArgs
@@ -253,6 +297,62 @@ func TestClaudeProvider_DelegationIntegration_ExecuteConversation(t *testing.T) 
 	assert.NotZero(t, result.TokensOutput, "TokensOutput should be calculated")
 	assert.NotZero(t, result.StartedAt)
 	assert.NotZero(t, result.CompletedAt)
+}
+
+func TestClaudeProviderConcurrentExecutionsKeepReportedModelsIsolated(t *testing.T) {
+	arrived := make(chan string, 2)
+	release := make(chan struct{})
+	executor := &overlappingClaudeExecutor{
+		MockCLIExecutor: mocks.NewMockCLIExecutor(),
+		arrived:         arrived,
+		release:         release,
+	}
+	provider := NewClaudeProviderWithOptions(WithClaudeExecutor(executor))
+
+	type agentOutcome struct {
+		result *workflow.AgentResult
+		err    error
+	}
+	type conversationOutcome struct {
+		result *workflow.ConversationResult
+		err    error
+	}
+	agentResult := make(chan agentOutcome, 1)
+	conversationResult := make(chan conversationOutcome, 1)
+
+	go func() {
+		result, err := provider.Execute(context.Background(), "ordinary-prompt", nil, nil, nil)
+		agentResult <- agentOutcome{result: result, err: err}
+	}()
+	go func() {
+		result, err := provider.ExecuteConversation(
+			context.Background(), workflow.NewConversationState("system"), "conversation-prompt", nil, nil, nil,
+		)
+		conversationResult <- conversationOutcome{result: result, err: err}
+	}()
+
+	seen := make(map[string]bool, 2)
+	for range 2 {
+		select {
+		case prompt := <-arrived:
+			seen[prompt] = true
+		case <-time.After(2 * time.Second):
+			t.Fatal("executions did not overlap at the executor barrier")
+		}
+	}
+	close(release)
+	assert.True(t, seen["ordinary-prompt"])
+	assert.True(t, seen["conversation-prompt"])
+
+	agent := <-agentResult
+	require.NoError(t, agent.err)
+	require.NotNil(t, agent.result)
+	assert.Equal(t, "claude-ordinary", agent.result.Model)
+
+	conversation := <-conversationResult
+	require.NoError(t, conversation.err)
+	require.NotNil(t, conversation.result)
+	assert.Equal(t, "claude-conversation", conversation.result.Model)
 }
 
 func TestClaudeProvider_InvalidModel_ValidationError(t *testing.T) {
