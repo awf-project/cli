@@ -52,6 +52,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   permissions would otherwise come last. Such a step runs opencode on a private
   server (`--standalone`) that reads the rules from `OPENCODE_CONFIG_CONTENT`,
   merged into any inline configuration already set.
+- Conversation steps accept `conversation.session`, a template that starts the
+  step on an existing provider session id, so a new run can resume an agent
+  session produced by an earlier run or on another machine. An empty value
+  starts a new session. `session` and `continue_from` are mutually exclusive.
+  `openai_compatible` resumes from turns, not an id, so it rejects `session`.
+  An unknown id is the provider's problem: some providers create an empty
+  session silently.
 
 ### Fixed
 

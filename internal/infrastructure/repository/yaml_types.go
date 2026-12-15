@@ -190,6 +190,7 @@ type yamlTemplateParam struct {
 // yamlConversationConfig is the YAML representation of conversation configuration.
 type yamlConversationConfig struct {
 	ContinueFrom string `yaml:"continue_from"`
+	Session      string `yaml:"session"`
 }
 
 // yamlPluginToolExpose is the YAML representation of a plugin tool exposure entry.

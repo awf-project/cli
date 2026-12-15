@@ -3233,11 +3233,12 @@ func (s *ExecutionService) executeResumableAgentCall(
 ) (*workflow.ConversationResult, error) {
 	// Resolve composed prompt BEFORE state init so the persisted state
 	// carries the full role+inline system prompt (mirrors the ConversationManager fix).
-	composed, roleErr := s.buildRoleAwareSystemPrompt(ctx, step, workflowDir, s.buildInterpolationContext(execCtx))
+	intCtx := s.buildInterpolationContext(execCtx)
+	composed, roleErr := s.buildRoleAwareSystemPrompt(ctx, step, workflowDir, intCtx)
 	if roleErr != nil {
 		return nil, fmt.Errorf("resolve role: %w", roleErr)
 	}
-	state, err := s.buildResumableState(step, resolvedProvider, execCtx, composed)
+	state, err := s.buildResumableState(step, resolvedProvider, execCtx, intCtx, composed)
 	if err != nil {
 		return nil, err
 	}
@@ -3252,34 +3253,16 @@ func (s *ExecutionService) executeResumableAgentCall(
 
 // buildResumableState constructs the conversation state seed for a resumable
 // agent call. When continue_from is set, it clones the referenced step's
-// conversation state; otherwise it creates a fresh state with the system prompt.
+// conversation state; when session is set, it starts on that provider session
+// id; otherwise it creates a fresh state with the system prompt.
 func (s *ExecutionService) buildResumableState(
 	step *workflow.Step,
 	resolvedProvider string,
 	execCtx *workflow.ExecutionContext,
+	intCtx *interpolation.Context,
 	composedSystemPrompt string,
 ) (*workflow.ConversationState, error) {
-	cfg := step.Agent.Conversation
-	if cfg == nil || cfg.ContinueFrom == "" {
-		return workflow.NewConversationState(composedSystemPrompt), nil
-	}
-
-	priorStepState, ok := execCtx.GetStepState(cfg.ContinueFrom)
-	if !ok {
-		return nil, fmt.Errorf("continue_from: step %q not found in execution context", cfg.ContinueFrom)
-	}
-	if priorStepState.Conversation == nil {
-		return nil, fmt.Errorf("continue_from: step %q has no conversation state", cfg.ContinueFrom)
-	}
-	prior := priorStepState.Conversation
-	if prior.SessionID == "" && len(prior.Turns) == 0 {
-		return nil, fmt.Errorf("continue_from: step %q has no session ID or conversation history to resume", cfg.ContinueFrom)
-	}
-	if resolvedProvider == openAICompatibleProviderName && len(prior.Turns) == 0 {
-		return nil, fmt.Errorf("continue_from: step %q has no conversation turns for HTTP-based provider %q", cfg.ContinueFrom, resolvedProvider)
-	}
-
-	return cloneContinuationState(prior), nil
+	return seedConversationState(s.resolver, step.Agent.Conversation, step.Name, resolvedProvider, execCtx, intCtx, composedSystemPrompt)
 }
 
 // executeConversationStep orchestrates a multi-turn agent conversation following F033 spec.

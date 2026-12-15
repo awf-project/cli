@@ -125,9 +125,68 @@ func (m *ConversationManager) validateConversationInputs(
 	return nil
 }
 
+// seedConversationState builds the conversation state a step starts from.
+//
+// continue_from clones the referenced step's session and turns. session starts
+// the step on an existing provider session id, resolved as a template; the new
+// state has no turns or token counts, and the provider resumes from the id. An
+// empty or empty-resolving session means a fresh state, today's behavior.
+// Validation rejects setting both. A provider that resumes from turns alone
+// rejects session, which would otherwise start a new conversation silently.
+func seedConversationState(
+	resolver interpolation.Resolver,
+	cfg *workflow.ConversationConfig,
+	stepName string,
+	resolvedProvider string,
+	execCtx *workflow.ExecutionContext,
+	intCtx *interpolation.Context,
+	systemPrompt string,
+) (*workflow.ConversationState, error) {
+	if cfg == nil || cfg.ContinueFrom == "" {
+		if cfg == nil || cfg.Session == "" {
+			return workflow.NewConversationState(systemPrompt), nil
+		}
+		sessionID, err := resolver.Resolve(cfg.Session, intCtx)
+		if err != nil {
+			return nil, fmt.Errorf("step %s: resolve session: %w", stepName, err)
+		}
+		if sessionID == "" {
+			return workflow.NewConversationState(systemPrompt), nil
+		}
+		// openAICompatibleProviderName resumes from Turns, not SessionID: a
+		// seeded id would be reported back while a new conversation starts.
+		if resolvedProvider == openAICompatibleProviderName {
+			return nil, fmt.Errorf("session: step %q cannot start on a session id with HTTP-based provider %q", stepName, resolvedProvider)
+		}
+		return &workflow.ConversationState{
+			SessionID: sessionID,
+			Turns:     make([]workflow.Turn, 0),
+		}, nil
+	}
+
+	priorStepState, ok := execCtx.GetStepState(cfg.ContinueFrom)
+	if !ok {
+		return nil, fmt.Errorf("continue_from: step %q not found in execution context", cfg.ContinueFrom)
+	}
+	if priorStepState.Conversation == nil {
+		return nil, fmt.Errorf("continue_from: step %q has no conversation state", cfg.ContinueFrom)
+	}
+	prior := priorStepState.Conversation
+	if prior.SessionID == "" && len(prior.Turns) == 0 {
+		return nil, fmt.Errorf("continue_from: step %q has no session ID or conversation history to resume", cfg.ContinueFrom)
+	}
+	// openAICompatibleProviderName uses Turns for session resume, not SessionID
+	if resolvedProvider == openAICompatibleProviderName && len(prior.Turns) == 0 {
+		return nil, fmt.Errorf("continue_from: step %q has no conversation turns for HTTP-based provider %q", cfg.ContinueFrom, resolvedProvider)
+	}
+	// Clone prior state for the new step
+	return cloneContinuationState(prior), nil
+}
+
 // initializeConversationState initializes conversation state with system prompt
 // and resolves initial prompt with interpolation. When config.ContinueFrom is set,
-// loads prior conversation state from the referenced predecessor step.
+// loads prior conversation state from the referenced predecessor step. When
+// config.Session is set instead, starts on that provider session id.
 func (m *ConversationManager) initializeConversationState(
 	step *workflow.Step,
 	resolvedProvider string,
@@ -136,29 +195,12 @@ func (m *ConversationManager) initializeConversationState(
 	buildContext ContextBuilderFunc,
 	composedSystemPrompt string,
 ) (*workflow.ConversationState, string, error) {
-	var state *workflow.ConversationState
-	if config != nil && config.ContinueFrom != "" {
-		priorStepState, ok := execCtx.GetStepState(config.ContinueFrom)
-		if !ok {
-			return nil, "", fmt.Errorf("continue_from: step %q not found in execution context", config.ContinueFrom)
-		}
-		if priorStepState.Conversation == nil {
-			return nil, "", fmt.Errorf("continue_from: step %q has no conversation state", config.ContinueFrom)
-		}
-		prior := priorStepState.Conversation
-		if prior.SessionID == "" && len(prior.Turns) == 0 {
-			return nil, "", fmt.Errorf("continue_from: step %q has no session ID or conversation history to resume", config.ContinueFrom)
-		}
-		// openAICompatibleProviderName uses Turns for session resume, not SessionID
-		if resolvedProvider == openAICompatibleProviderName && len(prior.Turns) == 0 {
-			return nil, "", fmt.Errorf("continue_from: step %q has no conversation turns for HTTP-based provider %q", config.ContinueFrom, resolvedProvider)
-		}
-		state = cloneContinuationState(prior)
-	} else {
-		state = workflow.NewConversationState(composedSystemPrompt)
+	intCtx := buildContext(execCtx)
+	state, err := seedConversationState(m.resolver, config, step.Name, resolvedProvider, execCtx, intCtx, composedSystemPrompt)
+	if err != nil {
+		return nil, "", err
 	}
 
-	intCtx := buildContext(execCtx)
 	resolvedPrompt, err := m.resolver.Resolve(step.Agent.Prompt, intCtx)
 	if err != nil {
 		return nil, "", fmt.Errorf("step %s: resolve prompt: %w", step.Name, err)

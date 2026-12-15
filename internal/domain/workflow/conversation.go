@@ -65,6 +65,7 @@ func (t *Turn) Validate() error {
 // ConversationConfig holds configuration for conversation mode execution.
 type ConversationConfig struct {
 	ContinueFrom string // step name to continue conversation from
+	Session      string // provider session ID template to start this step on
 }
 
 // Validate checks if the conversation configuration is valid.

@@ -272,6 +272,13 @@ func (w *Workflow) Validate(validator ExpressionCompiler, checker StepTypeChecke
 				return fmt.Errorf("step '%s': continue_from references unknown step '%s'", name, step.Agent.Conversation.ContinueFrom)
 			}
 		}
+
+		// Validate session and continue_from are not both set: each decides where
+		// the step's conversation starts, so they cannot agree.
+		if step.Agent != nil && step.Agent.Conversation != nil &&
+			step.Agent.Conversation.ContinueFrom != "" && step.Agent.Conversation.Session != "" {
+			return fmt.Errorf("step '%s': session and continue_from are mutually exclusive", name)
+		}
 	}
 
 	// Return all accumulated step validation errors together so the caller

@@ -9,6 +9,7 @@ import (
 
 	"github.com/awf-project/cli/internal/domain/workflow"
 	testmocks "github.com/awf-project/cli/internal/testutil/mocks"
+	"github.com/awf-project/cli/pkg/interpolation"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -551,3 +552,53 @@ func (m *mockConversationManagerWithBuildContextT009) ExecuteConversation(
 }
 
 // Note: mockLogger and mockResolver are defined in execution_service_helpers_test.go
+
+func TestBuildResumableState_SeedSession(t *testing.T) {
+	tests := []struct {
+		name          string
+		session       string
+		inputs        map[string]any
+		wantSessionID string
+	}{
+		{
+			name:          "literal session id",
+			session:       "ses_seeded",
+			wantSessionID: "ses_seeded",
+		},
+		{
+			name:          "session id resolved from an input",
+			session:       "{{.inputs.review_session}}",
+			inputs:        map[string]any{"review_session": "ses_from_input"},
+			wantSessionID: "ses_from_input",
+		},
+		{
+			name:          "empty session starts a new conversation",
+			session:       "",
+			wantSessionID: "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := &ExecutionService{resolver: interpolation.NewTemplateResolver()}
+			step := &workflow.Step{
+				Name: "review",
+				Type: workflow.StepTypeAgent,
+				Agent: &workflow.AgentConfig{
+					Provider:     "claude",
+					Prompt:       "Hello",
+					Conversation: &workflow.ConversationConfig{Session: tt.session},
+				},
+			}
+			execCtx := workflow.NewExecutionContext("test-wf", "test-workflow")
+			intCtx := interpolation.NewContext()
+			intCtx.Inputs = tt.inputs
+
+			state, err := svc.buildResumableState(step, "claude", execCtx, intCtx, "")
+
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantSessionID, state.SessionID)
+			assert.Empty(t, state.Turns)
+		})
+	}
+}
