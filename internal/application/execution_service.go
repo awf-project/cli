@@ -3326,6 +3326,9 @@ func (s *ExecutionService) executeConversationStep(
 
 	if result != nil {
 		applyStepResult(&state, result.Output, result.DisplayOutput, result.Response, result.TokensTotal, result.CostUSD, result.Model)
+		state.TokensInput = result.TokensInput
+		state.TokensOutput = result.TokensOutput
+		state.TokensEstimated = result.TokensEstimated
 		state.Conversation = result.State
 
 		// F065: Apply output format post-processing

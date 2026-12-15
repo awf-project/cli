@@ -5,6 +5,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/awf-project/cli/pkg/interpolation"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -129,6 +130,23 @@ func TestBuildInterpolationContext_SessionIDFromConversation(t *testing.T) {
 
 	assert.Equal(t, "ses_abc", intCtx.States["ask"].SessionID)
 	assert.Equal(t, "", intCtx.States["shell"].SessionID)
+}
+
+func TestBuildInterpolationContextDoesNotExposeReportedModel(t *testing.T) {
+	execCtx := workflow.NewExecutionContext("wf-id", "wf")
+	execCtx.SetStepState("ask", workflow.StepState{
+		Status: workflow.StatusCompleted,
+		Output: "answer",
+		Model:  "claude-sonnet-4-5",
+	})
+	var process processSnapshot
+
+	intCtx := buildInterpolationContext(execCtx, nil, &process)
+	resolved, err := interpolation.NewTemplateResolver().Resolve("{{states.ask.model}}", intCtx)
+
+	require.Error(t, err)
+	assert.Empty(t, resolved)
+	assert.ErrorContains(t, err, "model")
 }
 
 func BenchmarkBuildInterpolationContext(b *testing.B) {

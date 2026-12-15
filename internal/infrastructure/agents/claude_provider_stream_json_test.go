@@ -160,7 +160,39 @@ func TestClaudeProvider_ExecuteConversation_ForcesStreamJSON(t *testing.T) {
 	}
 }
 
-func TestClaudeProvider_CostPresenceInResults(t *testing.T) {
+func TestClaudeProviderExecutePreservesModelWhenUsageIsUnavailable(t *testing.T) {
+	tests := []struct {
+		name      string
+		usageJSON string
+	}{
+		{name: "absent usage"},
+		{name: "null usage", usageJSON: `,"usage":null`},
+		{name: "malformed usage", usageJSON: `,"usage":"unavailable"`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			output := `{"type":"system","subtype":"init","model":"claude-sonnet-4-5"}` + "\n" +
+				`{"type":"result","subtype":"success","result":"response text","session_id":"sess-estimated"` + tt.usageJSON + `}`
+			mockExec := mocks.NewMockCLIExecutor()
+			mockExec.SetOutput([]byte(output), nil)
+			provider := NewClaudeProviderWithOptions(WithClaudeExecutor(mockExec))
+
+			result, err := provider.Execute(context.Background(), "prompt", nil, nil, nil)
+
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			assert.Equal(t, "claude-sonnet-4-5", result.Model)
+			assert.Equal(t, "response text", result.Output)
+			assert.Equal(t, output, result.RawOutput)
+			assert.Positive(t, result.Tokens)
+			assert.True(t, result.TokensEstimated)
+			assert.Nil(t, result.CostUSD)
+		})
+	}
+}
+
+func TestClaudeProviderExecutePreservesReportedUsageAndModel(t *testing.T) {
 	tests := []struct {
 		name     string
 		costJSON string
@@ -175,7 +207,8 @@ func TestClaudeProvider_CostPresenceInResults(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			output := []byte(`{"type":"result","subtype":"success","result":"response text","session_id":"sess-cost","usage":{"input_tokens":6,"output_tokens":4}` + tt.costJSON + `}`)
+			output := []byte(`{"type":"system","subtype":"init","model":"claude-opus-4-1"}` + "\n" +
+				`{"type":"result","subtype":"success","result":"response text","session_id":"sess-cost","usage":{"input_tokens":6,"output_tokens":4}` + tt.costJSON + `}`)
 
 			t.Run("agent result", func(t *testing.T) {
 				mockExec := mocks.NewMockCLIExecutor()
@@ -186,6 +219,8 @@ func TestClaudeProvider_CostPresenceInResults(t *testing.T) {
 				require.NoError(t, err)
 				assert.Equal(t, "response text", result.Output)
 				assert.Equal(t, 10, result.Tokens)
+				assert.False(t, result.TokensEstimated)
+				assert.Equal(t, "claude-opus-4-1", result.Model)
 				assertOptionalCost(t, tt.wantCost, result.CostUSD)
 			})
 
@@ -200,10 +235,138 @@ func TestClaudeProvider_CostPresenceInResults(t *testing.T) {
 				assert.Equal(t, 6, result.TokensInput)
 				assert.Equal(t, 4, result.TokensOutput)
 				assert.Equal(t, 10, result.TokensTotal)
+				assert.False(t, result.TokensEstimated)
+				assert.Equal(t, "claude-opus-4-1", result.Model)
 				assertOptionalCost(t, tt.wantCost, result.CostUSD)
 			})
 		})
 	}
+}
+
+func checkUnreportedClaudeModels(t *testing.T, answer string, check func(*testing.T, *ClaudeProvider, string)) {
+	t.Helper()
+	tests := []struct {
+		name       string
+		modelEvent string
+	}{
+		{name: "absent", modelEvent: `{"type":"system","subtype":"init"}`},
+		{name: "empty", modelEvent: `{"type":"system","subtype":"init","model":""}`},
+		{name: "numeric model", modelEvent: `{"type":"system","subtype":"init","model":42}`},
+		{name: "malformed", modelEvent: `{"type":"system","subtype":"init","model":`},
+		{name: "boolean model", modelEvent: `{"type":"system","subtype":"init","model":false}`},
+		{name: "non-system event", modelEvent: `{"type":"assistant","subtype":"init","model":"claude-incorrect"}`},
+		{name: "non-init metadata", modelEvent: `{"type":"system","subtype":"status","model":"claude-incorrect"}`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			output := tt.modelEvent + "\n" +
+				`{"type":"result","subtype":"success","result":"` + answer + `","session_id":"sess-no-model","usage":{"input_tokens":6,"output_tokens":4}}`
+			assert.Empty(t, claudeSessionModel(output))
+
+			mockExec := mocks.NewMockCLIExecutor()
+			mockExec.SetOutput([]byte(output), nil)
+			provider := NewClaudeProviderWithOptions(WithClaudeExecutor(mockExec))
+
+			check(t, provider, output)
+		})
+	}
+}
+
+func TestClaudeProviderExecuteOmitsUnreportedModel(t *testing.T) {
+	checkUnreportedClaudeModels(t, "response text", func(t *testing.T, provider *ClaudeProvider, output string) {
+		result, err := provider.Execute(context.Background(), "prompt", nil, nil, nil)
+
+		require.NoError(t, err)
+		require.NotNil(t, result)
+		assert.Empty(t, result.Model)
+		assert.Equal(t, "response text", result.Output)
+		assert.Equal(t, output, result.RawOutput)
+		assert.Equal(t, 10, result.Tokens)
+		assert.False(t, result.TokensEstimated)
+		assert.Nil(t, result.CostUSD)
+	})
+}
+
+func TestClaudeProviderExecuteFailureOmitsUnreportedModel(t *testing.T) {
+	commandErr := &partialResultCommandError{}
+	output := `{"type":"system","subtype":"init","model":null}` + "\n" +
+		`{"type":"result","subtype":"error","result":"partial response","session_id":"sess-failed"}`
+	executor := &capturedCommandFailureExecutor{
+		MockCLIExecutor: mocks.NewMockCLIExecutor(),
+		stdout:          []byte(output),
+		err:             commandErr,
+	}
+	provider := NewClaudeProviderWithOptions(WithClaudeExecutor(executor))
+
+	result, err := provider.Execute(context.Background(), "prompt", nil, nil, nil)
+
+	assertAuthoritativeCommandError(t, err, commandErr)
+	require.NotNil(t, result)
+	assert.Empty(t, result.Model)
+	assert.Equal(t, "partial response", result.Output)
+	assert.Equal(t, output, result.RawOutput)
+	assert.Zero(t, result.Tokens)
+	assert.False(t, result.TokensEstimated)
+	assert.Nil(t, result.CostUSD)
+}
+
+func TestClaudeProviderExecuteConversationPreservesModelWhenUsageIsUnavailable(t *testing.T) {
+	tests := []struct {
+		name      string
+		usageJSON string
+	}{
+		{name: "absent usage"},
+		{name: "null usage", usageJSON: `,"usage":null`},
+		{name: "malformed usage", usageJSON: `,"usage":[]`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			output := `{"type":"system","subtype":"init","model":"claude-haiku-3-5"}` + "\n" +
+				`{"type":"result","subtype":"success","result":"conversation response","session_id":"sess-conversation"` + tt.usageJSON + `}`
+			mockExec := mocks.NewMockCLIExecutor()
+			mockExec.SetOutput([]byte(output), nil)
+			provider := NewClaudeProviderWithOptions(WithClaudeExecutor(mockExec))
+			state := workflow.NewConversationState("system prompt")
+			stateBefore := cloneState(state)
+
+			result, err := provider.ExecuteConversation(context.Background(), state, "prompt", nil, nil, nil)
+
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			assert.Equal(t, "claude-haiku-3-5", result.Model)
+			assert.Equal(t, "conversation response", result.Output)
+			require.NotNil(t, result.State)
+			assert.Equal(t, "sess-conversation", result.State.SessionID)
+			assert.Equal(t, stateBefore, state)
+			assert.Positive(t, result.TokensInput)
+			assert.Positive(t, result.TokensOutput)
+			assert.Equal(t, result.TokensInput+result.TokensOutput, result.TokensTotal)
+			assert.True(t, result.TokensEstimated)
+			assert.Nil(t, result.CostUSD)
+		})
+	}
+}
+
+func TestClaudeProviderExecuteConversationOmitsUnreportedModel(t *testing.T) {
+	checkUnreportedClaudeModels(t, "conversation response", func(t *testing.T, provider *ClaudeProvider, _ string) {
+		result, err := provider.ExecuteConversation(
+			context.Background(), workflow.NewConversationState("system prompt"), "prompt", nil, nil, nil,
+		)
+
+		require.NoError(t, err)
+		require.NotNil(t, result)
+		assert.Empty(t, result.Model)
+		assert.Equal(t, "conversation response", result.Output)
+		require.NotNil(t, result.State)
+		assert.Equal(t, "sess-no-model", result.State.SessionID)
+		assert.Equal(t, 6, result.TokensInput)
+		assert.Equal(t, 4, result.TokensOutput)
+		assert.Equal(t, 10, result.TokensTotal)
+		assert.False(t, result.TokensEstimated)
+		assert.Nil(t, result.CostUSD)
+	})
 }
 
 func TestExtractClaudeTokenUsagePreservesReportedZero(t *testing.T) {
@@ -223,27 +386,6 @@ func TestExtractClaudeTokenUsagePreservesReportedZero(t *testing.T) {
 	require.NotNil(t, usage.CostUSD)
 	assert.InDelta(t, 0, *usage.CostUSD, 1e-9)
 	assert.Empty(t, log.GetMessages(), "invalid cost data must not expose provider output through logs")
-}
-
-func TestExtractClaudeTokenUsageGivesTheModelOfTheSession(t *testing.T) {
-	provider := NewClaudeProviderWithOptions()
-
-	usage := provider.extractClaudeTokenUsage(
-		`{"type":"system","subtype":"init","session_id":"sess_1","model":"claude-sonnet-4-5"}` + "\n" +
-			`{"type":"result","subtype":"success","usage":{"input_tokens":6,"output_tokens":4},"total_cost_usd":0.01}`,
-	)
-
-	require.NotNil(t, usage)
-	assert.Equal(t, "claude-sonnet-4-5", usage.Model)
-}
-
-func TestExtractClaudeTokenUsageLeavesTheModelEmptyWithoutInitEvent(t *testing.T) {
-	provider := NewClaudeProviderWithOptions()
-
-	usage := provider.extractClaudeTokenUsage(`{"type":"result","subtype":"success","usage":{"input_tokens":6,"output_tokens":4}}`)
-
-	require.NotNil(t, usage)
-	assert.Empty(t, usage.Model)
 }
 
 func float64Ptr(value float64) *float64 {

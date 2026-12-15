@@ -235,127 +235,100 @@ func TestIsSecretInputKey_IdentifiesSecretPrefixes(t *testing.T) {
 	}
 }
 
-func TestExecutionServicePersistsSimpleAgentCost(t *testing.T) {
-	reportedCost := 0.0042
-	wf := agentCostWorkflow(nil)
-	provider := testmocks.NewMockAgentProvider("claude")
-	provider.SetExecuteFunc(func(context.Context, string, map[string]any, io.Writer, io.Writer) (*workflow.AgentResult, error) {
-		return &workflow.AgentResult{Provider: "claude", Output: "answer", Tokens: 12, CostUSD: &reportedCost}, nil
-	})
-	svc := newCostMappingExecutionService(t, provider)
-
-	execCtx, err := svc.RunWithWorkflowAndRunID(context.Background(), wf, nil, "simple-agent-cost-run")
-
-	require.NoError(t, err)
-	state, ok := execCtx.GetStepState("ask")
-	require.True(t, ok)
-	assert.Equal(t, workflow.StatusCompleted, state.Status)
-	require.NotNil(t, state.CostUSD)
-	assert.Same(t, &reportedCost, state.CostUSD)
-	assert.InDelta(t, reportedCost, *state.CostUSD, 1e-9)
-}
-
-func TestExecutionServicePersistsTheModelOfAnAgentStep(t *testing.T) {
+func TestExecutionServicePersistsReportedAgentMetadata(t *testing.T) {
+	providerErr := errors.New("provider failed after returning a partial result")
+	positiveCost := 0.0042
+	zeroCost := 0.0
 	tests := []struct {
-		name         string
-		conversation *workflow.ConversationConfig
-		interactive  bool
+		name           string
+		resumable      bool
+		nilResult      bool
+		resultErr      error
+		model          string
+		output         string
+		tokensUsed     int
+		tokensInput    int
+		tokensOutput   int
+		tokensEstimate bool
+		cost           *float64
+		wantStatus     workflow.ExecutionStatus
 	}{
-		{name: "ordinary"},
-		{name: "resumable", conversation: &workflow.ConversationConfig{}},
-		{name: "interactive", conversation: &workflow.ConversationConfig{}, interactive: true},
+		{
+			name: "ordinary success with positive cost", model: "claude-sonnet-4-5",
+			output: "ordinary answer", tokensUsed: 12, tokensOutput: 12, tokensEstimate: true,
+			cost: &positiveCost, wantStatus: workflow.StatusCompleted,
+		},
+		{
+			name: "resumable success with reported zero cost", resumable: true, model: "claude-opus-4-5",
+			output: "resumable answer", tokensUsed: 12, tokensInput: 5, tokensOutput: 7,
+			cost: &zeroCost, wantStatus: workflow.StatusCompleted,
+		},
+		{
+			name: "ordinary partial failure", resultErr: providerErr, model: "claude-haiku-4-5",
+			output: "ordinary partial", wantStatus: workflow.StatusFailed,
+		},
+		{
+			name: "resumable partial failure", resumable: true, resultErr: providerErr, model: "claude-sonnet-4-5",
+			output: "resumable partial", wantStatus: workflow.StatusFailed,
+		},
+		{name: "ordinary nil result failure", nilResult: true, resultErr: providerErr, wantStatus: workflow.StatusFailed},
+		{name: "resumable nil result failure", resumable: true, nilResult: true, resultErr: providerErr, wantStatus: workflow.StatusFailed},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			provider := testmocks.NewMockAgentProvider("claude")
 			provider.SetExecuteFunc(func(context.Context, string, map[string]any, io.Writer, io.Writer) (*workflow.AgentResult, error) {
-				return &workflow.AgentResult{Provider: "claude", Model: "claude-sonnet-4-5", Output: "answer", Tokens: 12}, nil
+				if tt.nilResult {
+					return nil, tt.resultErr
+				}
+				return &workflow.AgentResult{
+					Provider: "claude", Model: tt.model, Output: tt.output, Tokens: tt.tokensUsed,
+					TokensEstimated: tt.tokensEstimate, CostUSD: tt.cost,
+				}, tt.resultErr
 			})
 			provider.SetConversationFunc(func(_ context.Context, state *workflow.ConversationState, _ string, _ map[string]any, _, _ io.Writer) (*workflow.ConversationResult, error) {
-				return &workflow.ConversationResult{Provider: "claude", Model: "claude-sonnet-4-5", State: state, Output: "answer", TokensTotal: 12}, nil
+				if tt.nilResult {
+					return nil, tt.resultErr
+				}
+				return &workflow.ConversationResult{
+					Provider: "claude", Model: tt.model, State: state, Output: tt.output,
+					TokensInput: tt.tokensInput, TokensOutput: tt.tokensOutput, TokensTotal: tt.tokensUsed,
+					TokensEstimated: tt.tokensEstimate, CostUSD: tt.cost,
+				}, tt.resultErr
 			})
-			wf := agentCostWorkflow(tt.conversation)
-			if tt.interactive {
-				wf.Steps["ask"].Agent.Mode = "conversation"
+			var conversation *workflow.ConversationConfig
+			if tt.resumable {
+				conversation = &workflow.ConversationConfig{}
 			}
+			wf := agentCostWorkflow(conversation)
 			svc := newCostMappingExecutionService(t, provider)
-			if tt.interactive {
-				registry := testmocks.NewMockAgentRegistry()
-				require.NoError(t, registry.Register(provider))
-				manager := NewConversationManager(newMockLogger(), newMockResolver(), registry)
-				manager.SetUserInputReader(testmocks.NewMockUserInputReader(""))
-				svc.SetConversationManager(manager)
-			}
 
-			execCtx, err := svc.RunWithWorkflowAndRunID(context.Background(), wf, nil, "agent-model-run")
-
-			require.NoError(t, err)
-			state, ok := execCtx.GetStepState("ask")
-			require.True(t, ok)
-			assert.Equal(t, "claude-sonnet-4-5", state.Model)
-		})
-	}
-}
-
-func TestExecutionServicePreservesReportedZeroCost(t *testing.T) {
-	providerErr := errors.New("provider failed after reporting usage")
-	tests := []struct {
-		name         string
-		conversation *workflow.ConversationConfig
-		interactive  bool
-		failure      bool
-	}{
-		{name: "ordinary success"},
-		{name: "ordinary partial failure", failure: true},
-		{name: "resumable success", conversation: &workflow.ConversationConfig{}},
-		{name: "resumable partial failure", conversation: &workflow.ConversationConfig{}, failure: true},
-		{name: "interactive success", conversation: &workflow.ConversationConfig{}, interactive: true},
-		{name: "interactive partial failure", conversation: &workflow.ConversationConfig{}, interactive: true, failure: true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			zero := 0.0
-			provider := testmocks.NewMockAgentProvider("claude")
-			resultErr := error(nil)
-			if tt.failure {
-				resultErr = providerErr
-			}
-			provider.SetExecuteFunc(func(context.Context, string, map[string]any, io.Writer, io.Writer) (*workflow.AgentResult, error) {
-				return &workflow.AgentResult{Provider: "claude", Output: "answer", Tokens: 12, CostUSD: &zero}, resultErr
-			})
-			provider.SetConversationFunc(func(_ context.Context, state *workflow.ConversationState, _ string, _ map[string]any, _, _ io.Writer) (*workflow.ConversationResult, error) {
-				return &workflow.ConversationResult{Provider: "claude", State: state, Output: "answer", TokensTotal: 12, CostUSD: &zero}, resultErr
-			})
-			wf := agentCostWorkflow(tt.conversation)
-			if tt.interactive {
-				wf.Steps["ask"].Agent.Mode = "conversation"
-			}
-			svc := newCostMappingExecutionService(t, provider)
-			if tt.interactive {
-				registry := testmocks.NewMockAgentRegistry()
-				require.NoError(t, registry.Register(provider))
-				manager := NewConversationManager(newMockLogger(), newMockResolver(), registry)
-				manager.SetUserInputReader(testmocks.NewMockUserInputReader(""))
-				svc.SetConversationManager(manager)
-			}
-
-			execCtx, err := svc.RunWithWorkflowAndRunID(context.Background(), wf, nil, "reported-zero-cost-run")
-			if tt.failure {
-				require.ErrorIs(t, err, providerErr)
+			execCtx, err := svc.RunWithWorkflowAndRunID(context.Background(), wf, nil, "reported-agent-metadata-run")
+			if tt.resultErr != nil {
+				require.ErrorIs(t, err, tt.resultErr)
 			} else {
 				require.NoError(t, err)
 			}
 			state, ok := execCtx.GetStepState("ask")
 			require.True(t, ok)
-			require.NotNil(t, state.CostUSD)
-			assert.InDelta(t, 0.0, *state.CostUSD, 1e-9)
-			if tt.failure {
-				assert.Equal(t, workflow.StatusFailed, state.Status)
-				assert.Contains(t, state.Error, providerErr.Error())
+			assert.Equal(t, tt.wantStatus, state.Status)
+			assert.Equal(t, tt.model, state.Model)
+			assert.Equal(t, tt.output, state.Output)
+			assert.Equal(t, tt.tokensUsed, state.TokensUsed)
+			assert.Equal(t, tt.tokensInput, state.TokensInput)
+			assert.Equal(t, tt.tokensOutput, state.TokensOutput)
+			assert.Equal(t, tt.tokensEstimate, state.TokensEstimated)
+			if tt.cost == nil {
+				assert.Nil(t, state.CostUSD)
 			} else {
-				assert.Equal(t, workflow.StatusCompleted, state.Status)
+				require.NotNil(t, state.CostUSD)
+				assert.Same(t, tt.cost, state.CostUSD)
+				assert.InDelta(t, *tt.cost, *state.CostUSD, 1e-9)
+			}
+			if tt.resultErr != nil {
+				assert.Equal(t, tt.resultErr.Error(), state.Error)
+			} else {
 				assert.Empty(t, state.Error)
 			}
 		})

@@ -29,7 +29,9 @@ type partialResultProviderCase struct {
 	output     string
 	wantOutput string
 	wantCost   *float64
+	wantModel  string
 	emptyReply bool
+	zeroTokens bool
 	new        func(ports.CLIExecutor, ports.Logger) ports.AgentProvider
 }
 
@@ -37,10 +39,11 @@ func partialResultProviderCases() []partialResultProviderCase {
 	return []partialResultProviderCase{
 		{
 			name: "claude",
-			output: `{"type":"system","metadata":"` + partialResultWrapperCanary + `"}` + "\n" +
-				`{"type":"result","subtype":"success","result":"claude answer","session_id":"claude-session","usage":{"input_tokens":6,"output_tokens":4},"total_cost_usd":0.0042}`,
+			output: `{"type":"system","subtype":"init","model":"claude-sonnet-4-5","metadata":"` + partialResultWrapperCanary + `"}` + "\n" +
+				`{"type":"result","subtype":"error","result":"claude answer","session_id":"claude-session","usage":{"input_tokens":6,"output_tokens":4},"total_cost_usd":0.0042}`,
 			wantOutput: "claude answer",
-			wantCost:   float64Ptr(0.0042),
+			wantModel:  "claude-sonnet-4-5",
+			zeroTokens: true,
 			new: func(executor ports.CLIExecutor, log ports.Logger) ports.AgentProvider {
 				return NewClaudeProviderWithOptions(WithClaudeExecutor(executor), WithClaudeLogger(log))
 			},
@@ -163,9 +166,10 @@ func TestCLIProvidersPropagatePartialAgentResultOnFailure(t *testing.T) {
 			assertAuthoritativeCommandError(t, err, commandErr)
 			require.NotNil(t, result)
 			assert.Equal(t, tt.wantOutput, result.Output)
+			assert.Equal(t, tt.wantModel, result.Model)
 			assertOptionalCost(t, tt.wantCost, result.CostUSD)
 			assert.False(t, result.TokensEstimated)
-			if tt.emptyReply {
+			if tt.emptyReply || tt.zeroTokens {
 				assert.Zero(t, result.Tokens)
 			}
 			assertPartialResultConfidentiality(t, result.RawOutput, result.Output, result.DisplayOutput, result.Response, err, log)
@@ -195,8 +199,14 @@ func TestCLIProvidersPropagatePartialConversationResultOnFailure(t *testing.T) {
 			assertAuthoritativeCommandError(t, err, commandErr)
 			require.NotNil(t, result)
 			assert.Equal(t, tt.wantOutput, result.Output)
+			assert.Equal(t, tt.wantModel, result.Model)
 			assertOptionalCost(t, tt.wantCost, result.CostUSD)
 			assert.False(t, result.TokensEstimated)
+			if tt.zeroTokens {
+				assert.Zero(t, result.TokensInput)
+				assert.Zero(t, result.TokensOutput)
+				assert.Zero(t, result.TokensTotal)
+			}
 			if tt.emptyReply {
 				require.NotNil(t, result.State)
 				require.NotEmpty(t, result.State.Turns)
