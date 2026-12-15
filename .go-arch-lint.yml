@@ -274,6 +274,9 @@ components:
   plugin-notifier-contract:
     in: plugins/notifier/contract
 
+  plugin-tracker:
+    in: plugins/tracker
+
   infra-expression:
     in: internal/infrastructure/expression
 
@@ -542,6 +545,12 @@ deps:
       - go-stdlib
 
   plugin-notifier-contract:
+    canUse:
+      - go-stdlib
+
+  plugin-tracker:
+    mayDependOn:
+      - pkg-plugin-sdk
     canUse:
       - go-stdlib
 
