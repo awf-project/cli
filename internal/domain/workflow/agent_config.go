@@ -127,6 +127,7 @@ type AgentResult struct {
 	Tokens          int            // token usage (if reported by provider)
 	TokensEstimated bool           // true if Tokens is an estimation, false if actual count
 	CostUSD         *float64       // what the provider charged for this execution, in USD (nil when unreported)
+	Model           string         // model the provider ran the execution with (empty when unreported)
 	Error           error          // execution error, if any
 	StartedAt       time.Time
 	CompletedAt     time.Time

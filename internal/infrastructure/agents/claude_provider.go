@@ -461,7 +461,23 @@ func (p *ClaudeProvider) extractClaudeTokenUsage(rawOutput string) *tokenUsage {
 		OutputTokens: output,
 		TotalTokens:  input + output,
 		CostUSD:      costUSD,
+		Model:        claudeSessionModel(rawOutput),
 	}
+}
+
+// claudeSessionModel reads the model of the session from the system/init event of the stream; empty when the stream has none.
+func claudeSessionModel(rawOutput string) string {
+	for line := range strings.SplitSeq(rawOutput, "\n") {
+		var evt struct {
+			Type    string `json:"type"`
+			Subtype string `json:"subtype"`
+			Model   string `json:"model"`
+		}
+		if json.Unmarshal([]byte(strings.TrimSpace(line)), &evt) == nil && evt.Type == "system" && evt.Subtype == "init" {
+			return evt.Model
+		}
+	}
+	return ""
 }
 
 func (p *ClaudeProvider) parseClaudeDisplayEvents(line []byte) []DisplayEvent {

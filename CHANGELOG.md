@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The state of an agent step records `Model`, the model the provider ran the
+  step with, next to its tokens and `CostUSD`. The `claude` provider reads it
+  from the `system/init` event of its stream. A tool that prices a run from the
+  state file, such as a cost dashboard, no longer has to guess the model. The
+  field stays empty, and out of the JSON, when the provider does not report a
+  model.
 - The `opencode` provider accepts a `fork` option on a conversation step:
   when the step resumes a session, `opencode run --fork` copies that session
   instead of appending to it, so an interrupted attempt keeps its own

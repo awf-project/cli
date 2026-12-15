@@ -145,6 +145,7 @@ type tokenUsage struct {
 	OutputTokens int
 	TotalTokens  int
 	CostUSD      *float64
+	Model        string // model the provider reported for the execution; empty when unreported
 }
 
 // noopMCPCleanup is a no-op cleanup for providers that have no MCP side-effects.
@@ -336,12 +337,14 @@ func (b *baseCLIProvider) execute(ctx context.Context, prompt string, options ma
 
 	var outputTokens int
 	var costUSD *float64
+	var model string
 	// Failed commands may emit only diagnostics. Keep reported usage, but never estimate it.
 	shouldEstimate := commandErr == nil
 	if b.hooks.extractTokenUsage != nil {
 		if usage := b.hooks.extractTokenUsage(rawOutput); usage != nil {
 			outputTokens = usage.TotalTokens
 			costUSD = usage.CostUSD
+			model = usage.Model
 			shouldEstimate = false
 		}
 	}
@@ -359,6 +362,7 @@ func (b *baseCLIProvider) execute(ctx context.Context, prompt string, options ma
 		Tokens:          outputTokens,
 		TokensEstimated: shouldEstimate && b.tokenizer.IsEstimate(),
 		CostUSD:         costUSD,
+		Model:           model,
 	}
 
 	if commandErr != nil {
@@ -462,6 +466,7 @@ func (b *baseCLIProvider) executeConversation(ctx context.Context, state *workfl
 
 	var assistantTokens, inputTokens int
 	var costUSD *float64
+	var model string
 	// Failed commands may emit only diagnostics. Keep reported usage, but never estimate it.
 	shouldEstimate := commandErr == nil
 	if b.hooks.extractTokenUsage != nil {
@@ -469,6 +474,7 @@ func (b *baseCLIProvider) executeConversation(ctx context.Context, state *workfl
 			assistantTokens = usage.OutputTokens
 			inputTokens = usage.InputTokens
 			costUSD = usage.CostUSD
+			model = usage.Model
 			shouldEstimate = false
 		}
 	}
@@ -512,6 +518,7 @@ func (b *baseCLIProvider) executeConversation(ctx context.Context, state *workfl
 		TokensTotal:     inputTokens + assistantTurn.Tokens,
 		TokensEstimated: shouldEstimate && b.tokenizer.IsEstimate(),
 		CostUSD:         costUSD,
+		Model:           model,
 		StartedAt:       startedAt,
 		CompletedAt:     completedAt,
 	}
