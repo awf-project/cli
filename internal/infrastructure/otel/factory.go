@@ -2,6 +2,7 @@ package otel
 
 import (
 	"context"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -15,12 +16,23 @@ type TracerConfig struct {
 	ServiceName string
 }
 
+// Standard OpenTelemetry environment variables, read when the config leaves a
+// value empty, so one shell setting can enable tracing for every project.
+const (
+	envTracesEndpoint = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"
+	envEndpoint       = "OTEL_EXPORTER_OTLP_ENDPOINT"
+	envServiceName    = "OTEL_SERVICE_NAME"
+)
+
 // NewTracerFromConfig creates a tracer from the given config.
-// Returns NopTracer when Endpoint is empty (tracing disabled).
-// The caller must defer the returned shutdown func.
+// An empty Endpoint falls back to OTEL_EXPORTER_OTLP_TRACES_ENDPOINT, then
+// OTEL_EXPORTER_OTLP_ENDPOINT; an empty ServiceName falls back to
+// OTEL_SERVICE_NAME, then "awf". Returns NopTracer when no endpoint is found
+// (tracing disabled). The caller must defer the returned shutdown func.
 func NewTracerFromConfig(ctx context.Context, cfg TracerConfig) (ports.Tracer, func(), error) {
 	noop := func() {}
 
+	cfg = resolveFromEnv(cfg)
 	if cfg.Endpoint == "" {
 		return ports.NopTracer{}, noop, nil
 	}
@@ -35,9 +47,6 @@ func NewTracerFromConfig(ctx context.Context, cfg TracerConfig) (ports.Tracer, f
 	}
 
 	serviceName := cfg.ServiceName
-	if serviceName == "" {
-		serviceName = "awf"
-	}
 
 	tp, err := NewTracerProvider(ctx, Config{
 		Endpoint:    endpoint,
@@ -58,4 +67,24 @@ func NewTracerFromConfig(ctx context.Context, cfg TracerConfig) (ports.Tracer, f
 	}
 
 	return tp, shutdown, nil
+}
+
+// resolveFromEnv fills the values cfg leaves empty from the standard
+// OpenTelemetry environment variables. ServiceName always ends up set ("awf"
+// by default); Endpoint stays empty when no variable provides one.
+func resolveFromEnv(cfg TracerConfig) TracerConfig {
+	return TracerConfig{
+		Endpoint:    firstNonEmpty(cfg.Endpoint, os.Getenv(envTracesEndpoint), os.Getenv(envEndpoint)),
+		ServiceName: firstNonEmpty(cfg.ServiceName, os.Getenv(envServiceName), "awf"),
+	}
+}
+
+// firstNonEmpty returns the first non-empty value, or "" if there is none.
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
 }

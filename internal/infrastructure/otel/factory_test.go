@@ -9,6 +9,9 @@ import (
 )
 
 func TestNewTracerFromConfig_Empty(t *testing.T) {
+	t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "")
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+
 	tracer, shutdown, err := infraotel.NewTracerFromConfig(context.Background(), infraotel.TracerConfig{})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -34,5 +37,20 @@ func TestNewTracerFromConfig_ParsesHTTPS(t *testing.T) {
 	defer shutdown()
 	if _, ok := tracer.(ports.NopTracer); ok {
 		t.Error("expected real tracer for non-empty endpoint, got NopTracer")
+	}
+}
+
+func TestNewTracerFromConfig_EndpointFromEnv(t *testing.T) {
+	t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "")
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4317")
+
+	tracer, shutdown, err := infraotel.NewTracerFromConfig(context.Background(), infraotel.TracerConfig{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	defer shutdown()
+
+	if _, ok := tracer.(ports.NopTracer); ok {
+		t.Error("expected real tracer when OTEL_EXPORTER_OTLP_ENDPOINT is set, got NopTracer")
 	}
 }
