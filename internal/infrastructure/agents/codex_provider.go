@@ -9,6 +9,7 @@ import (
 	"io"
 	"maps"
 	"os/exec"
+	"slices"
 	"strings"
 
 	"github.com/awf-project/cli/internal/domain/ports"
@@ -179,7 +180,8 @@ func codexStatusUnsupported(stderr []byte) bool {
 }
 
 func (p *CodexProvider) buildExecuteArgs(prompt string, options map[string]any) ([]string, error) {
-	args := []string{"exec", "--json", prompt}
+	args := append([]string{"exec"}, codexSandboxArgs(options)...)
+	args = append(args, "--json", prompt)
 	args = appendCodexOptions(args, options)
 	return args, nil
 }
@@ -191,12 +193,14 @@ func (p *CodexProvider) buildConversationArgs(state *workflow.ConversationState,
 		// interactive TUI (session picker, no --json); headless JSONL resume lives under
 		// `codex exec resume <SESSION_ID> [PROMPT] --json` (codex-cli >= 0.x). Using the TUI
 		// resume here makes the CLI reject --json with "unexpected argument '--json'".
-		args = []string{"exec", "resume", state.SessionID, "--json", prompt}
+		args = append([]string{"exec"}, codexSandboxArgs(options)...)
+		args = append(args, "resume", state.SessionID, "--json", prompt)
 	} else {
 		// Codex CLI has no --system-prompt flag; inline the system prompt into
 		// the first-turn message only when a session is not yet established.
 		effectivePrompt := buildFirstTurnPrompt(prompt, options)
-		args = []string{"exec", "--json", effectivePrompt}
+		args = append([]string{"exec"}, codexSandboxArgs(options)...)
+		args = append(args, "--json", effectivePrompt)
 	}
 	args = appendCodexOptions(args, options)
 	return args, nil
@@ -211,6 +215,19 @@ func appendCodexOptions(args []string, options map[string]any) []string {
 	}
 	return args
 }
+
+// codexSandboxArgs returns the --sandbox flag for the "sandbox" option. Callers place it
+// right after "exec": `codex exec resume` only accepts --sandbox before the resume
+// subcommand ("codex exec --sandbox <mode> resume <id>").
+func codexSandboxArgs(options map[string]any) []string {
+	if sandbox, ok := getStringOption(options, "sandbox"); ok && sandbox != "" {
+		return []string{"--sandbox", sandbox}
+	}
+	return nil
+}
+
+// codexSandboxModes are the values accepted by `codex exec --sandbox`.
+var codexSandboxModes = []string{"read-only", "workspace-write", "danger-full-access"}
 
 func (p *CodexProvider) extractThreadStartedEvent(output string) map[string]any {
 	return findFirstNDJSONEvent(output, "thread.started")
@@ -309,6 +326,16 @@ func validateCodexOptions(options map[string]any) error {
 		}
 	}
 
+	if raw, present := options["sandbox"]; present {
+		sandbox, ok := raw.(string)
+		if !ok || !slices.Contains(codexSandboxModes, sandbox) {
+			return fmt.Errorf("invalid sandbox: %v (must be one of %s)", raw, strings.Join(codexSandboxModes, ", "))
+		}
+		if skip, ok := getBoolOption(options, "dangerously_skip_permissions"); ok && skip {
+			return errors.New("sandbox conflicts with dangerously_skip_permissions, which disables the sandbox")
+		}
+	}
+
 	return nil
 }
 
@@ -348,7 +375,15 @@ func (p *CodexProvider) codexMCPInjector(_ context.Context, args []string, cfg *
 	if cfg.InterceptBuiltins {
 		// -s read-only: restrict Codex to read-only sandbox mode as best-effort
 		// mitigation when intercept_builtins=true (coexistence mode, not full enforcement).
-		newArgs = append(newArgs, "-s", "read-only")
+		// Codex rejects a repeated --sandbox flag, so a step's own sandbox option must agree.
+		switch sandbox, _ := getStringOption(options, "sandbox"); sandbox {
+		case "":
+			newArgs = append(newArgs, "-s", "read-only")
+		case "read-only":
+			// Already passed by codexSandboxArgs.
+		default:
+			return nil, options, noopMCPCleanup, fmt.Errorf("codex option sandbox=%s conflicts with mcp_proxy intercept_builtins, which requires read-only", sandbox)
+		}
 		p.logger.Warn("mcp_proxy on provider=codex runs in coexistence mode; built-in tools are not blocked")
 
 		// Prepend MCP-only instruction to system_prompt (coexistence mitigation — T011 AC).

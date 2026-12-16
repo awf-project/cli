@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The `codex` provider accepts a `sandbox` option (`read-only`,
+  `workspace-write` or `danger-full-access`), passed to `codex exec --sandbox`.
+  A workflow can now let Codex edit the working directory without
+  `dangerously_skip_permissions`, which lifts every protection. The flag is
+  placed before `resume`, the only place `codex exec resume` accepts it. awf
+  rejects an unknown mode, the option combined with
+  `dangerously_skip_permissions`, and any mode other than `read-only` with
+  `mcp_proxy.intercept_builtins`, which already forces `read-only`.
 - The state of an agent step records `Model`, the model the provider ran the
   step with, next to its tokens and `CostUSD`. The `claude` provider reads it
   from the `system/init` event of its stream. A tool that prices a run from the
