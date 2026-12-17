@@ -3,9 +3,11 @@ package sdk
 import (
 	"context"
 	"errors"
+	"io"
 	"math"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,8 +18,311 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/test/bufconn"
 )
+
+type streamingOperationPlugin struct {
+	BasePlugin
+	calls int
+}
+
+func (p *streamingOperationPlugin) Operations() []string { return []string{"stream"} }
+
+func (p *streamingOperationPlugin) HandleOperation(
+	_ context.Context,
+	_ string,
+	_ map[string]any,
+) (*OperationResult, error) {
+	p.calls++
+	return &OperationResult{Success: true, Output: "unary"}, nil
+}
+
+func (p *streamingOperationPlugin) HandleOperationStream(
+	_ context.Context,
+	_ string,
+	_ map[string]any,
+	write ExecutionOutputWriter,
+) (*OperationResult, error) {
+	p.calls++
+	write(ExecutionOutput{Stream: ExecutionOutputStreamStdout, Data: []byte("first")})
+	write(ExecutionOutput{Stream: ExecutionOutputStreamStderr, Data: []byte("warning")})
+	return &OperationResult{Success: true, Output: "complete"}, nil
+}
+
+func TestOperationServiceServer_ExecuteStreamSendsOutputBeforeFinalResult(t *testing.T) {
+	plugin := &streamingOperationPlugin{}
+	listener := bufconn.Listen(1024 * 1024)
+	server := grpc.NewServer()
+	pluginv1.RegisterExecutionStreamServiceServer(server, &executionStreamServiceServer{operations: &operationServiceServer{impl: plugin}})
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(func() {
+		server.Stop()
+		require.NoError(t, listener.Close())
+	})
+
+	conn, err := grpc.NewClient(
+		"passthrough:///plugin-stream",
+		grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return listener.Dial() }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, conn.Close()) })
+
+	stream, err := pluginv1.NewExecutionStreamServiceClient(conn).ExecuteStream(
+		context.Background(), &pluginv1.ExecuteRequest{Operation: "stream"},
+	)
+	require.NoError(t, err)
+	first, err := stream.Recv()
+	require.NoError(t, err)
+	assert.Equal(t, []byte("first"), first.GetOutput().GetData())
+	assert.Equal(t, pluginv1.ExecutionOutputStream_EXECUTION_OUTPUT_STREAM_STDOUT, first.GetOutput().GetStream())
+	second, err := stream.Recv()
+	require.NoError(t, err)
+	assert.Equal(t, []byte("warning"), second.GetOutput().GetData())
+	assert.Equal(t, pluginv1.ExecutionOutputStream_EXECUTION_OUTPUT_STREAM_STDERR, second.GetOutput().GetStream())
+	result, err := stream.Recv()
+	require.NoError(t, err)
+	assert.Equal(t, "complete", result.GetResult().GetOutput())
+	assert.Equal(t, 1, plugin.calls)
+}
+
+type streamingStepPlugin struct {
+	BasePlugin
+	calls int
+}
+
+func (p *streamingStepPlugin) StepTypes() []StepTypeInfo {
+	return []StepTypeInfo{{Name: "stream-step"}}
+}
+
+func (p *streamingStepPlugin) ExecuteStep(
+	_ context.Context,
+	_ StepExecuteRequest,
+) (StepExecuteResult, error) {
+	p.calls++
+	return StepExecuteResult{Output: "unary"}, nil
+}
+
+func (p *streamingStepPlugin) ExecuteStepStream(
+	_ context.Context,
+	_ StepExecuteRequest,
+	write ExecutionOutputWriter,
+) (StepExecuteResult, error) {
+	p.calls++
+	write(ExecutionOutput{Stream: ExecutionOutputStreamStdout, Data: []byte("step output")})
+	return StepExecuteResult{Output: "failed", ExitCode: 7}, nil
+}
+
+func TestStepTypeServiceServer_ExecuteStepStreamSendsOutputBeforeFailedResult(t *testing.T) {
+	plugin := &streamingStepPlugin{}
+	server := &stepTypeServiceServer{impl: plugin}
+	stream := &recordingServerStream[pluginv1.ExecuteStepStreamResponse]{ctx: context.Background()}
+
+	err := server.ExecuteStepStream(&pluginv1.ExecuteStepRequest{
+		StepName: "example",
+		StepType: "stream-step",
+	}, stream)
+
+	require.NoError(t, err)
+	require.Len(t, stream.messages, 2)
+	assert.Equal(t, []byte("step output"), stream.messages[0].GetOutput().GetData())
+	assert.Equal(t, int32(7), stream.messages[1].GetResult().GetExitCode())
+	assert.Equal(t, "failed", stream.messages[1].GetResult().GetOutput())
+	assert.Equal(t, 1, plugin.calls)
+}
+
+type concurrentStreamingPlugin struct {
+	BasePlugin
+}
+
+func (p *concurrentStreamingPlugin) Operations() []string { return []string{"stream"} }
+func (p *concurrentStreamingPlugin) HandleOperation(context.Context, string, map[string]any) (*OperationResult, error) {
+	return &OperationResult{Success: true}, nil
+}
+
+func (p *concurrentStreamingPlugin) HandleOperationStream(
+	_ context.Context,
+	_ string,
+	_ map[string]any,
+	write ExecutionOutputWriter,
+) (*OperationResult, error) {
+	var writers sync.WaitGroup
+	writers.Add(2)
+	for _, output := range []ExecutionOutput{
+		{Stream: ExecutionOutputStreamStdout, Data: []byte("stdout")},
+		{Stream: ExecutionOutputStreamStderr, Data: []byte("stderr")},
+	} {
+		go func() {
+			defer writers.Done()
+			write(output)
+		}()
+	}
+	writers.Wait()
+	return &OperationResult{Success: true, Output: "complete"}, nil
+}
+
+type overlapDetectingStream[T any] struct {
+	recordingServerStream[T]
+	active     atomic.Int32
+	overlapped atomic.Bool
+	mu         sync.Mutex
+}
+
+func (s *overlapDetectingStream[T]) Send(message *T) error {
+	if s.active.Add(1) != 1 {
+		s.overlapped.Store(true)
+	}
+	defer s.active.Add(-1)
+	time.Sleep(time.Millisecond)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.recordingServerStream.Send(message)
+}
+
+func TestOperationServiceServer_ExecuteStreamSerializesConcurrentOutput(t *testing.T) {
+	server := &operationServiceServer{impl: &concurrentStreamingPlugin{}}
+	stream := &overlapDetectingStream[pluginv1.ExecuteStreamResponse]{
+		recordingServerStream: recordingServerStream[pluginv1.ExecuteStreamResponse]{ctx: context.Background()},
+	}
+
+	err := server.ExecuteStream(&pluginv1.ExecuteRequest{Operation: "stream"}, stream)
+
+	require.NoError(t, err)
+	assert.False(t, stream.overlapped.Load())
+	assert.Len(t, stream.messages, 3)
+	assert.NotNil(t, stream.messages[2].GetResult())
+}
+
+type concurrentStreamingStepPlugin struct {
+	BasePlugin
+}
+
+func (p *concurrentStreamingStepPlugin) StepTypes() []StepTypeInfo {
+	return []StepTypeInfo{{Name: "stream-step"}}
+}
+
+func (p *concurrentStreamingStepPlugin) ExecuteStep(context.Context, StepExecuteRequest) (StepExecuteResult, error) {
+	return StepExecuteResult{}, nil
+}
+
+func (p *concurrentStreamingStepPlugin) ExecuteStepStream(
+	_ context.Context,
+	_ StepExecuteRequest,
+	write ExecutionOutputWriter,
+) (StepExecuteResult, error) {
+	var writers sync.WaitGroup
+	writers.Add(2)
+	for _, output := range []ExecutionOutput{
+		{Stream: ExecutionOutputStreamStdout, Data: []byte("stdout")},
+		{Stream: ExecutionOutputStreamStderr, Data: []byte("stderr")},
+	} {
+		go func() {
+			defer writers.Done()
+			write(output)
+		}()
+	}
+	writers.Wait()
+	return StepExecuteResult{Output: "complete"}, nil
+}
+
+func TestStepTypeServiceServer_ExecuteStepStreamSerializesConcurrentOutput(t *testing.T) {
+	server := &stepTypeServiceServer{impl: &concurrentStreamingStepPlugin{}}
+	stream := &overlapDetectingStream[pluginv1.ExecuteStepStreamResponse]{
+		recordingServerStream: recordingServerStream[pluginv1.ExecuteStepStreamResponse]{ctx: context.Background()},
+	}
+
+	err := server.ExecuteStepStream(&pluginv1.ExecuteStepRequest{StepType: "stream-step"}, stream)
+
+	require.NoError(t, err)
+	assert.False(t, stream.overlapped.Load())
+	assert.Len(t, stream.messages, 3)
+	assert.NotNil(t, stream.messages[2].GetResult())
+}
+
+type panickingStreamingPlugin struct {
+	BasePlugin
+}
+
+func (p *panickingStreamingPlugin) Operations() []string { return []string{"stream"} }
+func (p *panickingStreamingPlugin) HandleOperation(context.Context, string, map[string]any) (*OperationResult, error) {
+	panic("unary must not be replayed")
+}
+
+func (p *panickingStreamingPlugin) HandleOperationStream(
+	_ context.Context,
+	_ string,
+	_ map[string]any,
+	_ ExecutionOutputWriter,
+) (*OperationResult, error) {
+	panic("stream operation failed")
+}
+
+func TestOperationServiceServer_ExecuteStreamContainsHandlerPanic(t *testing.T) {
+	server := &operationServiceServer{impl: &panickingStreamingPlugin{}}
+	stream := &recordingServerStream[pluginv1.ExecuteStreamResponse]{ctx: context.Background()}
+
+	err := server.ExecuteStream(&pluginv1.ExecuteRequest{Operation: "stream"}, stream)
+
+	require.NoError(t, err)
+	require.Len(t, stream.messages, 1)
+	assert.Equal(t, "plugin panic: stream operation failed", stream.messages[0].GetResult().GetError())
+}
+
+type panickingStreamingStepPlugin struct {
+	BasePlugin
+}
+
+func (p *panickingStreamingStepPlugin) StepTypes() []StepTypeInfo {
+	return []StepTypeInfo{{Name: "stream-step"}}
+}
+
+func (p *panickingStreamingStepPlugin) ExecuteStep(context.Context, StepExecuteRequest) (StepExecuteResult, error) {
+	panic("unary must not be replayed")
+}
+
+func (p *panickingStreamingStepPlugin) ExecuteStepStream(
+	context.Context,
+	StepExecuteRequest,
+	ExecutionOutputWriter,
+) (StepExecuteResult, error) {
+	panic("stream step failed")
+}
+
+func TestStepTypeServiceServer_ExecuteStepStreamContainsHandlerPanic(t *testing.T) {
+	server := &stepTypeServiceServer{impl: &panickingStreamingStepPlugin{}}
+	stream := &recordingServerStream[pluginv1.ExecuteStepStreamResponse]{ctx: context.Background()}
+
+	err := server.ExecuteStepStream(&pluginv1.ExecuteStepRequest{StepType: "stream-step"}, stream)
+
+	require.NoError(t, err)
+	require.Len(t, stream.messages, 1)
+	assert.Equal(t, "plugin panic: stream step failed", stream.messages[0].GetResult().GetOutput())
+	assert.Equal(t, int32(1), stream.messages[0].GetResult().GetExitCode())
+}
+
+type recordingServerStream[T any] struct {
+	ctx      context.Context
+	messages []*T
+}
+
+func (s *recordingServerStream[T]) Send(message *T) error {
+	s.messages = append(s.messages, message)
+	return nil
+}
+
+func (s *recordingServerStream[T]) SetHeader(metadata.MD) error  { return nil }
+func (s *recordingServerStream[T]) SendHeader(metadata.MD) error { return nil }
+func (s *recordingServerStream[T]) SetTrailer(metadata.MD)       {}
+func (s *recordingServerStream[T]) Context() context.Context     { return s.ctx }
+func (s *recordingServerStream[T]) SendMsg(message any) error {
+	typed, ok := message.(*T)
+	if !ok {
+		return errors.New("unexpected stream message type")
+	}
+	return s.Send(typed)
+}
+func (s *recordingServerStream[T]) RecvMsg(any) error { return io.EOF }
 
 // brokerAwareTestPlugin implements both Plugin and BrokerAwarePlugin.
 type brokerAwareTestPlugin struct {

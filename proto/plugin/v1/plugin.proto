@@ -30,6 +30,12 @@ service StepTypeService {
   rpc ExecuteStep(ExecuteStepRequest) returns (ExecuteStepResponse);
 }
 
+// Optional live output, separate from the legacy unary services.
+service ExecutionStreamService {
+  rpc ExecuteStream(ExecuteRequest) returns (stream ExecuteStreamResponse);
+  rpc ExecuteStepStream(ExecuteStepRequest) returns (stream ExecuteStepStreamResponse);
+}
+
 message GetInfoRequest {}
 
 message GetInfoResponse {
@@ -74,6 +80,24 @@ message ExecuteResponse {
   string output = 2;
   map<string, bytes> data = 3;
   string error = 4;
+}
+
+enum ExecutionOutputStream {
+  EXECUTION_OUTPUT_STREAM_UNSPECIFIED = 0;
+  EXECUTION_OUTPUT_STREAM_STDOUT = 1;
+  EXECUTION_OUTPUT_STREAM_STDERR = 2;
+}
+
+message ExecutionOutputChunk {
+  ExecutionOutputStream stream = 1;
+  bytes data = 2;
+}
+
+message ExecuteStreamResponse {
+  oneof payload {
+    ExecutionOutputChunk output = 1;
+    ExecuteResponse result = 2;
+  }
 }
 
 message DelegateOperationRequest {
@@ -188,6 +212,13 @@ message ExecuteStepResponse {
   string output = 1;
   bytes data = 2;
   int32 exit_code = 3;
+}
+
+message ExecuteStepStreamResponse {
+  oneof payload {
+    ExecutionOutputChunk output = 1;
+    ExecuteStepResponse result = 2;
+  }
 }
 
 service EventService {

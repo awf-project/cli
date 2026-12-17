@@ -19,13 +19,13 @@ import (
 func TestOfficialPluginSourcesHaveOneAuthoritativeLocation(t *testing.T) {
 	repoRoot := getRepoRoot(t)
 
-	for _, path := range []string{"plugins/github", "plugins/http", "plugins/notify", "plugins/notifier"} {
+	for _, path := range []string{"plugins/docker", "plugins/github", "plugins/http", "plugins/notify", "plugins/notifier"} {
 		info, err := os.Stat(filepath.Join(repoRoot, path))
 		require.NoError(t, err)
 		assert.True(t, info.IsDir(), path)
 	}
 
-	for _, path := range []string{"plugins/github", "plugins/http", "plugins/notify"} {
+	for _, path := range []string{"plugins/docker", "plugins/github", "plugins/http", "plugins/notify"} {
 		assertPackageSource(t, filepath.Join(repoRoot, path))
 	}
 	for _, path := range []string{
