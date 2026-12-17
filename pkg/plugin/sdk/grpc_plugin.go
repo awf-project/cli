@@ -9,6 +9,8 @@ import (
 
 	goplugin "github.com/hashicorp/go-plugin"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/awf-project/cli/internal/domain/pluginmodel"
 	pluginv1 "github.com/awf-project/cli/proto/plugin/v1"
@@ -337,6 +339,91 @@ func (s *operationServiceServer) Execute(ctx context.Context, req *pluginv1.Exec
 	return response, nil
 }
 
+type executionStreamServiceServer struct {
+	pluginv1.UnimplementedExecutionStreamServiceServer
+	operations *operationServiceServer
+	steps      *stepTypeServiceServer
+}
+
+func (s *executionStreamServiceServer) ExecuteStream(req *pluginv1.ExecuteRequest, stream pluginv1.ExecutionStreamService_ExecuteStreamServer) error {
+	return s.operations.ExecuteStream(req, stream)
+}
+
+func (s *executionStreamServiceServer) ExecuteStepStream(req *pluginv1.ExecuteStepRequest, stream pluginv1.ExecutionStreamService_ExecuteStepStreamServer) error {
+	return s.steps.ExecuteStepStream(req, stream)
+}
+
+func (s *operationServiceServer) ExecuteStream(req *pluginv1.ExecuteRequest, stream pluginv1.ExecutionStreamService_ExecuteStreamServer) (returnErr error) {
+	provider, ok := s.impl.(StreamingOperationProvider)
+	if !ok {
+		return fmt.Errorf("execute stream: %w", status.Error(codes.Unimplemented, "plugin does not implement streaming operations"))
+	}
+	var sendMu sync.Mutex
+	var sendErr error
+	send := func(response *pluginv1.ExecuteStreamResponse) error {
+		sendMu.Lock()
+		defer sendMu.Unlock()
+		if sendErr == nil {
+			if err := stream.Send(response); err != nil {
+				sendErr = fmt.Errorf("send stream response: %w", err)
+			}
+		}
+		return sendErr
+	}
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			response := &pluginv1.ExecuteResponse{Error: fmt.Sprintf("plugin panic: %v", recovered)}
+			if err := send(&pluginv1.ExecuteStreamResponse{Payload: &pluginv1.ExecuteStreamResponse_Result{Result: response}}); err != nil {
+				returnErr = fmt.Errorf("send execution result: %w", err)
+			}
+		}
+	}()
+	inputs := make(map[string]any, len(req.Inputs))
+	for key, data := range req.Inputs {
+		var value any
+		if err := json.Unmarshal(data, &value); err != nil {
+			value = string(data)
+		}
+		inputs[key] = value
+	}
+	write := func(output ExecutionOutput) {
+		for offset := 0; offset < len(output.Data); offset += MaxExecutionOutputChunkSize {
+			end := min(offset+MaxExecutionOutputChunkSize, len(output.Data))
+			if err := send(&pluginv1.ExecuteStreamResponse{Payload: &pluginv1.ExecuteStreamResponse_Output{Output: encodeExecutionOutput(output.Stream, output.Data[offset:end])}}); err != nil {
+				return
+			}
+		}
+	}
+	result, err := provider.HandleOperationStream(withDelegationScope(stream.Context(), req.GetDelegationScopeId()), req.Operation, inputs, write)
+	sendMu.Lock()
+	outputErr := sendErr
+	sendMu.Unlock()
+	if outputErr != nil {
+		return fmt.Errorf("send execution output: %w", outputErr)
+	}
+	response := operationResultResponse(result, err)
+	if err := send(&pluginv1.ExecuteStreamResponse{Payload: &pluginv1.ExecuteStreamResponse_Result{Result: response}}); err != nil {
+		return fmt.Errorf("send execution result: %w", err)
+	}
+	return nil
+}
+
+func operationResultResponse(result *OperationResult, err error) *pluginv1.ExecuteResponse {
+	if err != nil {
+		return &pluginv1.ExecuteResponse{Error: err.Error()}
+	}
+	if result == nil {
+		return &pluginv1.ExecuteResponse{Error: "plugin returned no result"}
+	}
+	data := make(map[string][]byte, len(result.Data))
+	for key, value := range result.Data {
+		if encoded, marshalErr := json.Marshal(value); marshalErr == nil {
+			data[key] = encoded
+		}
+	}
+	return &pluginv1.ExecuteResponse{Success: result.Success, Output: result.Output, Data: data, Error: result.Error}
+}
+
 // GRPCServer implements the go-plugin GRPCPlugin interface by registering
 // the PluginService and OperationService gRPC servers.
 func (b *GRPCPluginBridge) GRPCServer(broker *goplugin.GRPCBroker, s *grpc.Server) (err error) {
@@ -365,9 +452,12 @@ func (b *GRPCPluginBridge) GRPCServer(broker *goplugin.GRPCBroker, s *grpc.Serve
 	}
 
 	pluginv1.RegisterPluginServiceServer(s, pluginServer)
-	pluginv1.RegisterOperationServiceServer(s, &operationServiceServer{impl: b.impl})
+	operations := &operationServiceServer{impl: b.impl}
+	steps := &stepTypeServiceServer{impl: b.impl}
+	pluginv1.RegisterOperationServiceServer(s, operations)
 	pluginv1.RegisterValidatorServiceServer(s, &validatorServiceServer{impl: b.impl})
-	pluginv1.RegisterStepTypeServiceServer(s, &stepTypeServiceServer{impl: b.impl})
+	pluginv1.RegisterStepTypeServiceServer(s, steps)
+	pluginv1.RegisterExecutionStreamServiceServer(s, &executionStreamServiceServer{operations: operations, steps: steps})
 	pluginv1.RegisterEventServiceServer(s, &eventServiceServer{impl: b.impl})
 
 	return nil

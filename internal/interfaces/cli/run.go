@@ -353,7 +353,14 @@ func runWorkflow(cmd *cobra.Command, cfg *Config, workflowName string, inputFlag
 	}
 
 	if stdoutWriter != nil {
-		setupOpts = append(setupOpts, application.WithOutputWriters(stdoutWriter, stderrWriter))
+		setupOpts = append(setupOpts, application.WithOutputWriters(stdoutWriter, stderrWriter), application.WithStepOutputFactory(func() (ports.ExecutionOutputWriters, func()) {
+			stdout, finishStdout := stdoutWriter.NewStepOutput(cfg.OutputMode == OutputBuffered)
+			stderr, finishStderr := stderrWriter.NewStepOutput(cfg.OutputMode == OutputBuffered)
+			return ports.ExecutionOutputWriters{Stdout: stdout, Stderr: stderr}, func() {
+				finishStdout()
+				finishStderr()
+			}
+		}))
 	}
 
 	setupResult, err := setup.build(ctx, projectCfg, packName, repo, stateStore, shellExecutor, setupOpts...)

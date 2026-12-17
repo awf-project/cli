@@ -178,6 +178,17 @@ vendors:
       - github.com/coder/acp-go-sdk
       - github.com/coder/acp-go-sdk/**
 
+  go-docker:
+    in:
+      - github.com/containerd/errdefs
+      - github.com/moby/moby/api
+      - github.com/moby/moby/api/**
+      - github.com/moby/moby/client
+      - github.com/moby/moby/client/**
+      - github.com/moby/patternmatcher
+      - github.com/moby/patternmatcher/**
+      - github.com/distribution/reference
+
 components:
   # DOMAIN LAYER
   domain-workflow:
@@ -264,6 +275,9 @@ components:
 
   plugin-github:
     in: plugins/github
+
+  plugin-docker:
+    in: plugins/docker
 
   plugin-http:
     in: plugins/http
@@ -527,6 +541,13 @@ deps:
       - go-stdlib
       - go-sync
 
+  plugin-docker:
+    mayDependOn:
+      - pkg-plugin-sdk
+    canUse:
+      - go-stdlib
+      - go-docker
+
   plugin-http:
     mayDependOn:
       - domain-workflow
@@ -591,6 +612,7 @@ deps:
       - domain-ports
       - domain-errors
       - domain_schema
+      - pkg-plugin-sdk
       - proto-plugin
       - pkg-httpx
       - pkg-registry

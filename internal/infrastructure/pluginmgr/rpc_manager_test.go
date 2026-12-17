@@ -7,10 +7,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1861,12 +1863,16 @@ func TestRPCPluginManager_ShutdownAll_AccumulatesErrors(t *testing.T) {
 
 type mockOperationServiceClient struct {
 	// Configured responses for testing
-	listOpsResp *pluginv1.ListOperationsResponse
-	listOpsErr  error
-	getOpResp   *pluginv1.GetOperationResponse
-	getOpErr    error
-	execResp    *pluginv1.ExecuteResponse
-	execErr     error
+	listOpsResp  *pluginv1.ListOperationsResponse
+	listOpsErr   error
+	getOpResp    *pluginv1.GetOperationResponse
+	getOpErr     error
+	execResp     *pluginv1.ExecuteResponse
+	execErr      error
+	streamClient grpc.ServerStreamingClient[pluginv1.ExecuteStreamResponse]
+	streamErr    error
+	streamCalls  atomic.Int32
+	execCalls    atomic.Int32
 }
 
 func (m *mockOperationServiceClient) ListOperations(ctx context.Context, _ *pluginv1.ListOperationsRequest, _ ...grpc.CallOption) (*pluginv1.ListOperationsResponse, error) {
@@ -1884,10 +1890,144 @@ func (m *mockOperationServiceClient) GetOperation(ctx context.Context, req *plug
 }
 
 func (m *mockOperationServiceClient) Execute(ctx context.Context, req *pluginv1.ExecuteRequest, _ ...grpc.CallOption) (*pluginv1.ExecuteResponse, error) {
+	m.execCalls.Add(1)
 	if m.execErr != nil {
 		return nil, m.execErr
 	}
 	return m.execResp, nil
+}
+
+func (m *mockOperationServiceClient) ExecuteStream(ctx context.Context, _ *pluginv1.ExecuteRequest, _ ...grpc.CallOption) (grpc.ServerStreamingClient[pluginv1.ExecuteStreamResponse], error) {
+	m.streamCalls.Add(1)
+	if m.streamClient == nil && m.streamErr == nil {
+		return &sliceClientStream[pluginv1.ExecuteStreamResponse]{
+			ctx:     ctx,
+			recvErr: status.Error(codes.Unimplemented, "legacy plugin"),
+		}, nil
+	}
+	return m.streamClient, m.streamErr
+}
+
+func TestRPCPluginManager_ExecuteDoesNotReplayAfterStreamingTransportFailure(t *testing.T) {
+	transportErr := status.Error(codes.Unavailable, "connection lost")
+	client := &mockOperationServiceClient{
+		streamClient: &sliceClientStream[pluginv1.ExecuteStreamResponse]{
+			ctx: context.Background(),
+			messages: []*pluginv1.ExecuteStreamResponse{{
+				Payload: &pluginv1.ExecuteStreamResponse_Output{Output: &pluginv1.ExecutionOutputChunk{
+					Stream: pluginv1.ExecutionOutputStream_EXECUTION_OUTPUT_STREAM_STDOUT,
+					Data:   []byte("started"),
+				}},
+			}},
+			recvErr: transportErr,
+		},
+		execResp: &pluginv1.ExecuteResponse{Success: true, Output: "replayed"},
+	}
+	manager := NewRPCPluginManager(nil)
+	manager.connections = map[string]*pluginConnection{
+		"plugin": {operation: client},
+	}
+
+	result, err := manager.Execute(ports.WithExecutionOutputWriters(t.Context(), ports.ExecutionOutputWriters{Stdout: io.Discard}), "plugin.operation", nil)
+
+	require.Error(t, err)
+	assert.Nil(t, result)
+	assert.Equal(t, int32(0), client.execCalls.Load())
+}
+
+func TestRPCPluginManager_ExecuteWritesOutputBeforeStreamingResult(t *testing.T) {
+	var stdout bytes.Buffer
+	client := &mockOperationServiceClient{
+		streamClient: &sliceClientStream[pluginv1.ExecuteStreamResponse]{
+			ctx: context.Background(),
+			messages: []*pluginv1.ExecuteStreamResponse{
+				{Payload: &pluginv1.ExecuteStreamResponse_Output{Output: &pluginv1.ExecutionOutputChunk{
+					Stream: pluginv1.ExecutionOutputStream_EXECUTION_OUTPUT_STREAM_STDOUT,
+					Data:   []byte("first"),
+				}}},
+				{Payload: &pluginv1.ExecuteStreamResponse_Result{Result: &pluginv1.ExecuteResponse{
+					Success: true,
+					Output:  "complete",
+				}}},
+			},
+			beforeRecv: func(remaining int) {
+				if remaining == 1 {
+					assert.Equal(t, "first", stdout.String(), "output must reach the execution writer before the final result")
+				}
+			},
+		},
+	}
+	manager := NewRPCPluginManager(nil)
+	manager.connections = map[string]*pluginConnection{"plugin": {operation: client}}
+	ctx := ports.WithExecutionOutputWriters(context.Background(), ports.ExecutionOutputWriters{Stdout: &stdout})
+
+	result, err := manager.Execute(ctx, "plugin.operation", nil)
+
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	assert.Equal(t, "complete", result.Outputs["output"])
+	assert.Equal(t, int32(0), client.execCalls.Load())
+}
+
+func TestRPCPluginManager_ExecuteDoesNotReplayOnStreamStartError(t *testing.T) {
+	client := &mockOperationServiceClient{
+		streamErr: status.Error(codes.Unimplemented, "could not start stream"),
+		execResp:  &pluginv1.ExecuteResponse{Success: true, Output: "must not replay"},
+	}
+	manager := NewRPCPluginManager(nil)
+	manager.connections = map[string]*pluginConnection{"plugin": {operation: client}}
+
+	result, err := manager.Execute(ports.WithExecutionOutputWriters(t.Context(), ports.ExecutionOutputWriters{Stdout: io.Discard}), "plugin.operation", nil)
+
+	require.Error(t, err)
+	assert.Nil(t, result)
+	assert.Equal(t, int32(0), client.execCalls.Load())
+}
+
+func TestRPCPluginManager_ExecuteFallsBackOnlyAfterFirstStreamUnimplemented(t *testing.T) {
+	client := &mockOperationServiceClient{
+		execResp: &pluginv1.ExecuteResponse{Success: true, Output: "legacy"},
+	}
+	manager := NewRPCPluginManager(nil)
+	manager.connections = map[string]*pluginConnection{
+		"plugin": {operation: client},
+	}
+
+	result, err := manager.Execute(ports.WithExecutionOutputWriters(t.Context(), ports.ExecutionOutputWriters{Stdout: io.Discard}), "plugin.operation", nil)
+
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	assert.Equal(t, "legacy", result.Outputs["output"])
+	assert.Equal(t, int32(1), client.streamCalls.Load(), "streaming must be attempted before legacy fallback")
+	assert.Equal(t, int32(1), client.execCalls.Load(), "legacy fallback must execute exactly once")
+}
+
+func TestRPCPluginManager_ExecuteDoesNotFallbackAfterOutputThenUnimplemented(t *testing.T) {
+	client := &mockOperationServiceClient{
+		streamClient: &sliceClientStream[pluginv1.ExecuteStreamResponse]{
+			ctx: context.Background(),
+			messages: []*pluginv1.ExecuteStreamResponse{{
+				Payload: &pluginv1.ExecuteStreamResponse_Output{Output: &pluginv1.ExecutionOutputChunk{
+					Stream: pluginv1.ExecutionOutputStream_EXECUTION_OUTPUT_STREAM_STDOUT,
+					Data:   []byte("started"),
+				}},
+			}},
+			recvErr: status.Error(codes.Unimplemented, "stream failed after dispatch"),
+		},
+		execResp: &pluginv1.ExecuteResponse{Success: true, Output: "must not replay"},
+	}
+	manager := NewRPCPluginManager(nil)
+	manager.connections = map[string]*pluginConnection{
+		"plugin": {operation: client},
+	}
+
+	result, err := manager.Execute(ports.WithExecutionOutputWriters(t.Context(), ports.ExecutionOutputWriters{Stdout: io.Discard}), "plugin.operation", nil)
+
+	require.Error(t, err)
+	assert.Nil(t, result)
+	assert.Equal(t, codes.Unimplemented, status.Code(err))
+	assert.Equal(t, int32(1), client.streamCalls.Load())
+	assert.Equal(t, int32(0), client.execCalls.Load(), "a dispatched execution must never be replayed through unary RPC")
 }
 
 func (m *mockOperationServiceClient) Shutdown(ctx context.Context, _ *pluginv1.ShutdownRequest, _ ...grpc.CallOption) (*pluginv1.ShutdownResponse, error) {
@@ -2626,7 +2766,7 @@ func TestRPCPluginManager_Execute_UnprefixedSkipsNonOperationProviders(t *testin
 	manager.connections["events-only"] = &pluginConnection{operation: eventsOnlyClient}
 	manager.connections["real-provider"] = &pluginConnection{operation: realProviderClient}
 
-	ctx := context.Background()
+	ctx := ports.WithExecutionOutputWriters(t.Context(), ports.ExecutionOutputWriters{Stdout: io.Discard})
 	// Unprefixed call — triggers the fallback loop across all plugins.
 	result, err := manager.Execute(ctx, "do_thing", nil)
 
@@ -2637,6 +2777,8 @@ func TestRPCPluginManager_Execute_UnprefixedSkipsNonOperationProviders(t *testin
 	// and Error would be the operationsNotImplementedMarker string.
 	assert.True(t, result.Success, "fallback must skip non-operation-provider responses and return the real result")
 	assert.Empty(t, result.Error, "result must not contain the non-operation-provider error marker")
+	assert.Zero(t, eventsOnlyClient.streamCalls.Load())
+	assert.Zero(t, realProviderClient.streamCalls.Load())
 }
 
 // --- validatorClients Tests ---
@@ -2900,6 +3042,13 @@ func (m *mockStepTypeServiceClient) ExecuteStep(ctx context.Context, in *pluginv
 		return nil, args.Error(1)
 	}
 	return args.Get(0).(*pluginv1.ExecuteStepResponse), args.Error(1)
+}
+
+func (m *mockStepTypeServiceClient) ExecuteStepStream(ctx context.Context, _ *pluginv1.ExecuteStepRequest, _ ...grpc.CallOption) (grpc.ServerStreamingClient[pluginv1.ExecuteStepStreamResponse], error) {
+	return &sliceClientStream[pluginv1.ExecuteStepStreamResponse]{
+		ctx:     ctx,
+		recvErr: status.Error(codes.Unimplemented, "legacy plugin"),
+	}, nil
 }
 
 type mockLogger struct {
@@ -3420,6 +3569,13 @@ func (c *delegationOperationServiceClient) Execute(
 		return &pluginv1.ExecuteResponse{Success: true}, nil
 	}
 	return executeFunc(ctx, request)
+}
+
+func (c *delegationOperationServiceClient) ExecuteStream(ctx context.Context, _ *pluginv1.ExecuteRequest, _ ...grpc.CallOption) (grpc.ServerStreamingClient[pluginv1.ExecuteStreamResponse], error) {
+	return &sliceClientStream[pluginv1.ExecuteStreamResponse]{
+		ctx:     ctx,
+		recvErr: status.Error(codes.Unimplemented, "legacy plugin"),
+	}, nil
 }
 
 func (*delegationOperationServiceClient) Shutdown(
