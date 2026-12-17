@@ -938,6 +938,7 @@ func (s *ExecutionService) prepareResumedHistoryAttempt(ctx context.Context, exe
 	execCtx.StartedAt = time.Now()
 	execCtx.UpdatedAt = execCtx.StartedAt
 	execCtx.CompletedAt = time.Time{}
+	execCtx.ExitCode = 0
 	return s.persistHistoryAttemptAllocation(ctx, execCtx)
 }
 

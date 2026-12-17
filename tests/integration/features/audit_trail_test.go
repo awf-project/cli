@@ -330,14 +330,84 @@ func TestAuditLifecyclePersistsExactlyOneCompletionForEveryStartedExecution(t *t
 }
 
 func TestAuditLifecyclePersistsResumedExecution(t *testing.T) {
-	testPersistedCompletion(t, &completionScenario{
-		name:             "resumed-successful-completion",
-		workflow:         terminalWorkflow("resumed-successful-completion", workflow.TerminalSuccess, 0),
-		executor:         commandExecutorFunc(successfulCommand),
-		expectedHistory:  "completed",
-		expectedAudit:    "success",
-		expectedExitCode: 0,
-	}, true, nil)
+	for _, tt := range []struct {
+		name        string
+		firstStatus workflow.ExecutionStatus
+		firstCode   int
+		retryCode   int
+	}{
+		{"success after failure", workflow.StatusFailed, 7, 0},
+		{"success after cancellation", workflow.StatusCancelled, 3, 0},
+		{"failure with a different code", workflow.StatusFailed, 7, 17},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			wf := commandWorkflow("resume", workflow.WorkflowHooks{})
+			wf.Steps["run"].OnSuccess = "done"
+			var started chan struct{}
+			if tt.firstStatus == workflow.StatusCancelled {
+				started = make(chan struct{})
+			}
+			code := tt.firstCode
+			fixture := newCompletionFixture(t, &completionScenario{
+				name: tt.name, workflow: wf,
+				executor: commandExecutorFunc(func(ctx context.Context, _ *ports.Command) (*ports.CommandResult, error) {
+					if started != nil {
+						close(started)
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}
+					return &ports.CommandResult{ExitCode: code}, nil
+				}),
+			})
+			fixture.service.SetAuditTrailWriter(fixture.auditWriter)
+			first, err := executeCompletionScenario(t, func(ctx context.Context) (*workflow.ExecutionContext, error) {
+				return fixture.service.RunWithWorkflowAndRunID(ctx, wf, nil, fixture.runID)
+			}, started, 0)
+			require.Error(t, err)
+			require.NotNil(t, first)
+			require.Equal(t, tt.firstStatus, first.GetStatus())
+			require.Equal(t, tt.firstCode, first.ExitCode)
+
+			started, code = nil, tt.retryCode
+			retry, err := fixture.service.Resume(context.Background(), fixture.runID, nil, "run")
+			wantStatus, wantAudit := "completed", "success"
+			if tt.retryCode == 0 {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "exit code 17")
+				wantStatus, wantAudit = "failed", "failure"
+			}
+			require.NotNil(t, retry)
+			result := fixture.reopen(t, retry)
+			for _, state := range []*workflow.ExecutionContext{retry, result.saved} {
+				assert.Equal(t, wantStatus, state.GetStatus().String())
+				assert.Equal(t, tt.retryCode, state.ExitCode)
+				assert.Equal(t, first.HistoryRecordID, state.PreviousHistoryRecordID)
+			}
+			require.Len(t, result.records, 2)
+			require.Len(t, result.events, 4)
+			for i, want := range []struct {
+				id, history, audit string
+				exitCode           int
+			}{
+				{first.HistoryRecordID, tt.firstStatus.String(), "failure", tt.firstCode},
+				{retry.HistoryRecordID, wantStatus, wantAudit, tt.retryCode},
+			} {
+				record := findHistoryRecord(t, result.records, want.id)
+				assert.Equal(t, i+1, record.Attempt)
+				assert.Equal(t, want.history, record.Status)
+				assert.Equal(t, want.exitCode, record.ExitCode)
+				start, end := result.events[2*i], result.events[2*i+1]
+				assert.Equal(t, workflow.EventWorkflowStarted, start.Event)
+				assert.Equal(t, workflow.EventWorkflowCompleted, end.Event)
+				assert.Equal(t, want.id, start.ExecutionID)
+				assert.Equal(t, want.id, end.ExecutionID)
+				assert.Equal(t, want.audit, end.Status)
+				require.NotNil(t, end.ExitCode)
+				assert.Equal(t, want.exitCode, *end.ExitCode)
+			}
+		})
+	}
 }
 
 func TestAuditLifecyclePersistsRecoveredPanicForFreshAndResumedExecution(t *testing.T) {
@@ -567,6 +637,7 @@ type completionFixture struct {
 type persistedCompletion struct {
 	context, saved                      *workflow.ExecutionContext
 	record                              *workflow.ExecutionRecord
+	records                             []*workflow.ExecutionRecord
 	events                              []workflow.AuditEvent
 	auditText, statePath, resumedFromID string
 	runErr                              error
@@ -657,7 +728,6 @@ func (f *completionFixture) seedResumedAttempt(t *testing.T, scenario *completio
 	require.Equal(t, 1, attempt)
 	require.True(t, recorded)
 	cancelled.CurrentStep = scenario.workflow.Initial
-	cancelled.ExitCode = 0
 	cancelled.States = make(map[string]workflow.StepState)
 	require.NoError(t, stateStore.Save(context.Background(), cancelled))
 	return resumedFromID
@@ -684,7 +754,7 @@ func (f *completionFixture) reopen(t *testing.T, execCtx *workflow.ExecutionCont
 	persistedAudit, err := os.ReadFile(f.auditPath)
 	require.NoError(t, err)
 	return &persistedCompletion{
-		context: execCtx, saved: saved, record: findHistoryRecord(t, records, attemptID),
+		context: execCtx, saved: saved, record: findHistoryRecord(t, records, attemptID), records: records,
 		events: parseAuditLines(t, f.auditPath), auditText: string(persistedAudit),
 		statePath: filepath.Join(f.dir, "states", f.runID+".json"),
 	}
