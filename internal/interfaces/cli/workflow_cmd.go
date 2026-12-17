@@ -5,15 +5,22 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/awf-project/cli/internal/application"
+	"github.com/awf-project/cli/internal/domain/ports"
 	"github.com/awf-project/cli/internal/infrastructure/agents"
+	"github.com/awf-project/cli/internal/infrastructure/pluginmgr"
 	"github.com/awf-project/cli/internal/infrastructure/workflowpkg"
 	"github.com/awf-project/cli/internal/infrastructure/xdg"
 	"github.com/awf-project/cli/internal/interfaces/cli/ui"
@@ -153,33 +160,32 @@ func readManifestData(packDir string) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(f, workflowpkg.MaxManifestSize))
 }
 
-// loadWorkflowDescription reads the description field from a workflow YAML file inside a pack.
-// Returns empty string on any error (missing file, invalid YAML, oversized file).
-//
-// P2: workflowName is validated via the shared ValidateName rule before
-// filepath.Join to prevent path traversal. The function is called from
-// runWorkflowInfo which iterates over manifest.Workflows, but a crafted
-// manifest could list names such as "../../sensitive/secret".
-func loadWorkflowDescription(packDir, workflowName string) string {
-	if pkgvalidation.ValidateName(workflowName) != nil {
-		return ""
+type packWorkflowMetadata struct {
+	Description string                       `yaml:"description"`
+	Requires    workflowpkg.ManifestRequires `yaml:"requires"`
+}
+
+// Workflow names come from untrusted pack manifests. Validate before joining paths.
+func loadPackWorkflowMetadata(packDir, name string) (packWorkflowMetadata, error) {
+	var metadata packWorkflowMetadata
+	if err := pkgvalidation.ValidateName(name); err != nil {
+		return metadata, err
 	}
-	f, err := os.Open(filepath.Join(packDir, "workflows", workflowName+".yaml"))
+	f, err := os.Open(filepath.Join(packDir, "workflows", name+".yaml"))
 	if err != nil {
-		return ""
+		return metadata, err
 	}
 	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, 1<<20))
+	const maxSize = 1 << 20
+	data, err := io.ReadAll(io.LimitReader(f, maxSize+1))
 	if err != nil {
-		return ""
+		return metadata, err
 	}
-	var wf struct {
-		Description string `yaml:"description"`
+	if len(data) > maxSize {
+		return metadata, fmt.Errorf("workflow metadata exceeds size limit")
 	}
-	if yaml.Unmarshal(data, &wf) != nil {
-		return ""
-	}
-	return wf.Description
+	err = yaml.Unmarshal(data, &metadata)
+	return metadata, err
 }
 
 // workflowPackSearchDirs returns pack directories in priority order (local first).
@@ -224,7 +230,7 @@ func findPackDir(packName string) string {
 	return ""
 }
 
-func runWorkflowInfo(cmd *cobra.Command, _ *Config, packName string) error {
+func runWorkflowInfo(cmd *cobra.Command, cfg *Config, packName string) error {
 	packDir := findPackDir(packName)
 
 	if packDir == "" {
@@ -264,10 +270,11 @@ func runWorkflowInfo(cmd *cobra.Command, _ *Config, packName string) error {
 		}
 	}
 
+	deps := collectWorkflowRequirements(packDir, manifest)
 	if len(manifest.Workflows) > 0 {
 		fmt.Fprintf(cmd.OutOrStdout(), "Workflows:\n")
 		for _, wf := range manifest.Workflows {
-			desc := loadWorkflowDescription(packDir, wf)
+			desc := deps.descriptions[wf]
 			if desc != "" {
 				fmt.Fprintf(cmd.OutOrStdout(), "  - %s: %s\n", wf, desc)
 			} else {
@@ -287,7 +294,9 @@ func runWorkflowInfo(cmd *cobra.Command, _ *Config, packName string) error {
 		}
 	}
 
-	emitPluginWarnings(cmd, packDir, nil)
+	reporter := newWorkflowDependencyReporter(cmd, cfg)
+	defer reporter.close()
+	reporter.report(deps, dependencyReportFull)
 
 	return nil
 }
@@ -385,7 +394,7 @@ func findChecksumInRelease(ctx context.Context, assets []registry.Asset, assetNa
 	return checksum, nil
 }
 
-func runWorkflowInstall(cmd *cobra.Command, _ *Config, source string, flags workflowInstallFlags) error {
+func runWorkflowInstall(cmd *cobra.Command, cfg *Config, source string, flags workflowInstallFlags) error {
 	ownerRepo, target, err := parseInstallReleaseTarget(source)
 	if err != nil {
 		return err
@@ -450,55 +459,261 @@ func runWorkflowInstall(cmd *cobra.Command, _ *Config, source string, flags work
 		return fmt.Errorf("install workflow pack: %w", err)
 	}
 
-	emitPluginWarnings(cmd, targetDir, nil)
-
 	fmt.Fprintf(cmd.OutOrStdout(), "Installed workflow pack %q v%s to %s\n", packName, resolvedVersion.String(), targetDir)
+	reporter := newWorkflowDependencyReporter(cmd, cfg)
+	defer reporter.close()
+	reporter.reportInstalledPack(targetDir, dependencyReportFull)
 	return nil
 }
 
-// emitPluginWarnings reads the installed manifest and warns about missing plugin dependencies.
-// When pluginSvc is provided, only warns about plugins not already installed.
-// Writes warnings to the command's error stream for proper capture in tests.
-func emitPluginWarnings(cmd *cobra.Command, packDir string, pluginSvc *application.PluginService) {
-	data, err := readManifestData(packDir)
-	if err != nil {
+type dependencyReportMode int
+
+const (
+	dependencyReportFull dependencyReportMode = iota
+	dependencyReportWarnings
+)
+
+type workflowDependencyReporter struct {
+	packName    string // Identifies warnings when updating multiple packs.
+	cmd         *cobra.Command
+	cfg         *Config
+	initialized bool
+	service     *application.PluginService
+	agent       ports.AgentPluginRegistry
+	cleanup     func()
+}
+
+func newWorkflowDependencyReporter(cmd *cobra.Command, cfg *Config) *workflowDependencyReporter {
+	if cfg == nil {
+		cfg = &Config{}
+	}
+	return &workflowDependencyReporter{cmd: cmd, cfg: cfg, agent: agents.NewClaudePluginRegistry()}
+}
+
+func (r *workflowDependencyReporter) context() context.Context {
+	if ctx := r.cmd.Context(); ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
+
+func (r *workflowDependencyReporter) initialize() {
+	if r.initialized {
 		return
 	}
-
-	manifest, err := workflowpkg.ParseManifest(data)
-	if err != nil {
-		return
+	r.initialized = true
+	var result *PluginSystemResult
+	var err error
+	if r.cfg.pluginSystemInitializer != nil {
+		result, err = r.cfg.pluginSystemInitializer(r.context(), r.cfg, nil)
+	} else {
+		result, err = initPluginSystemReadOnly(r.context(), r.cfg)
 	}
-
-	emitAgentPluginWarnings(cmd, manifest.Requires.AgentPlugins)
-
-	for pluginName, versionConstraint := range manifest.RequiredPlugins() {
-		if pluginSvc != nil {
-			_, exists := pluginSvc.GetPlugin(pluginName)
-			if exists {
-				continue
-			}
+	if result != nil {
+		r.cleanup = result.Cleanup
+		if err == nil {
+			r.service = result.Service
 		}
-
-		fmt.Fprintf(cmd.ErrOrStderr(), "Warning: pack requires plugin %q (%s) — install with: awf plugin install <owner>/%s\n", pluginName, versionConstraint, pluginName)
 	}
 }
 
-// emitAgentPluginWarnings warns about the agent CLI plugins that the pack requires and that are not installed.
-func emitAgentPluginWarnings(cmd *cobra.Command, required map[string][]string) {
-	claudePlugins := agents.NewClaudePluginRegistry()
-	for provider, plugins := range required {
-		for _, plugin := range plugins {
-			if !claudePlugins.Supports(provider) {
-				fmt.Fprintf(cmd.ErrOrStderr(), "Warning: pack requires the %s plugin %q, which awf cannot check\n", provider, plugin)
+func (r *workflowDependencyReporter) close() {
+	if r.cleanup != nil {
+		r.cleanup()
+		r.cleanup = nil
+	}
+}
+
+func (r *workflowDependencyReporter) reportInstalledPack(packDir string, mode dependencyReportMode) {
+	data, err := readManifestData(packDir)
+	if err != nil {
+		r.renderInspectionDiagnostic("pack manifest cannot be read")
+		return
+	}
+	manifest, err := workflowpkg.ParseManifest(data)
+	if err != nil {
+		r.renderInspectionDiagnostic("pack manifest cannot be parsed")
+		return
+	}
+	r.report(collectWorkflowRequirements(packDir, manifest), mode)
+}
+
+func (r *workflowDependencyReporter) report(deps packDependencies, mode dependencyReportMode) {
+	for _, name := range deps.unreadable {
+		r.renderInspectionDiagnostic(fmt.Sprintf("cannot read dependencies for workflow %q", name))
+	}
+	if len(deps.requirements) == 0 {
+		return
+	}
+	r.initialize()
+	assessments := application.AssessPluginRequirements(r.context(), deps.requirements, r.service, r.agent)
+	for i := range assessments {
+		a := &assessments[i]
+		if a.Kind == application.PluginRequirementKindAWF && a.State == application.PluginRequirementStateAbsent &&
+			r.hasUnresolvedManifest(a.Name) {
+			a.State = application.PluginRequirementStateUnverifiable
+			a.Action = application.PluginRequirementActionNone
+			a.Detail = "plugin directory found but discovery failed; check plugin.yaml"
+		}
+		r.renderAssessment(a, mode)
+	}
+}
+
+// Discovery skips invalid manifests. A valid manifest for another plugin
+// takes precedence over the directory name and does not imply a failed lookup.
+func (r *workflowDependencyReporter) hasUnresolvedManifest(name string) bool {
+	if !awfCommandPluginName.MatchString(name) {
+		return false
+	}
+	short := extractPluginName(name)
+	for _, root := range getPluginSearchPaths(r.cfg) {
+		for _, dir := range []string{short, "awf-plugin-" + short} {
+			if dir == "" {
 				continue
 			}
-			if installed, err := claudePlugins.Installed(cmd.Context(), provider, plugin); err == nil && installed {
+			path := filepath.Join(root, dir, pluginmgr.ManifestFileName)
+			info, err := os.Stat(path)
+			if os.IsNotExist(err) {
 				continue
 			}
-			fmt.Fprintf(cmd.ErrOrStderr(), "Warning: pack requires the %s plugin %q — install with: claude plugin install %s\n", provider, plugin, plugin)
+			if err != nil || !info.Mode().IsRegular() {
+				return true
+			}
+			manifest, err := pluginmgr.NewManifestParser().ParseFile(path)
+			if err != nil || manifest.Name == name {
+				return true
+			}
 		}
 	}
+	return false
+}
+
+type packDependencies struct {
+	descriptions map[string]string
+	requirements []application.PluginRequirement
+	unreadable   []string
+}
+
+func collectWorkflowRequirements(packDir string, manifest *workflowpkg.Manifest) packDependencies {
+	deps := packDependencies{descriptions: make(map[string]string)}
+	pack := manifest.Requires
+	pack.Plugins = manifest.RequiredPlugins()
+	deps.add("", pack)
+	for _, name := range manifest.Workflows {
+		wf, err := loadPackWorkflowMetadata(packDir, name)
+		// YAML type errors may leave a valid description alongside partial requirements.
+		deps.descriptions[name] = wf.Description
+		if err != nil {
+			deps.unreadable = append(deps.unreadable, name)
+			continue
+		}
+		deps.add(name, wf.Requires)
+	}
+	return deps
+}
+
+func (d *packDependencies) add(workflow string, req workflowpkg.ManifestRequires) {
+	for _, name := range slices.Sorted(maps.Keys(req.Plugins)) {
+		d.requirements = append(d.requirements, application.PluginRequirement{
+			Kind: application.PluginRequirementKindAWF, Name: name, RequestedConstraint: req.Plugins[name], Workflow: workflow,
+		})
+	}
+	for _, provider := range slices.Sorted(maps.Keys(req.AgentPlugins)) {
+		for _, name := range req.AgentPlugins[provider] {
+			d.requirements = append(d.requirements, application.PluginRequirement{
+				Kind: application.PluginRequirementKindAgent, Name: name, Provider: provider, Workflow: workflow,
+			})
+		}
+	}
+}
+
+func (r *workflowDependencyReporter) renderAssessment(
+	assessment *application.PluginRequirementAssessment,
+	mode dependencyReportMode,
+) {
+	warningsOnly := mode == dependencyReportWarnings || r.cfg.Quiet || r.cfg.OutputFormat != ui.FormatText
+	if warningsOnly && assessment.State == application.PluginRequirementStateSatisfied {
+		return
+	}
+	prefix := ""
+	writer := r.cmd.OutOrStdout()
+	if assessment.State != application.PluginRequirementStateSatisfied {
+		prefix = r.warningPrefix()
+		writer = r.cmd.ErrOrStderr()
+	}
+	scope := "pack"
+	if assessment.Workflow != "" {
+		scope = "workflow: " + assessment.Workflow
+	}
+	identity := assessment.Name
+	if assessment.Kind == application.PluginRequirementKindAgent && assessment.Provider != "" {
+		identity = assessment.Provider + "/" + assessment.Name
+	}
+	constraint := ""
+	if assessment.RequestedConstraint != "" {
+		constraint = " requested: " + dependencyLabel(assessment.RequestedConstraint)
+	}
+	resolved := ""
+	if assessment.ResolvedVersion != "" {
+		resolved = " installed: " + assessment.ResolvedVersion
+	}
+	detail := ""
+	if assessment.State == application.PluginRequirementStateUnverifiable {
+		detail = " — " + assessment.Detail
+	}
+	fmt.Fprintf(writer, "%sDependency %s (%s)%s%s: %s%s%s\n", prefix, dependencyLabel(identity), scope, constraint, resolved, assessment.State, detail, dependencyActionText(assessment))
+}
+
+// Keep each diagnostic on one line even when labels come from a third-party pack.
+func dependencyLabel(value string) string {
+	for _, r := range value {
+		if !unicode.IsPrint(r) {
+			return strconv.Quote(value)
+		}
+	}
+	return value
+}
+
+var (
+	awfCommandPluginName    = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]*$`)
+	claudeCommandPluginName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*(@[A-Za-z0-9][A-Za-z0-9._-]*)?$`)
+)
+
+func dependencyActionText(assessment *application.PluginRequirementAssessment) string {
+	// Only suggest commands for identifiers that can safely be used as one argument.
+	validName := awfCommandPluginName
+	if assessment.Kind == application.PluginRequirementKindAgent {
+		validName = claudeCommandPluginName
+	}
+	if !validName.MatchString(assessment.Name) {
+		return ""
+	}
+	switch assessment.Action {
+	case application.PluginRequirementActionInstall:
+		if assessment.Kind == application.PluginRequirementKindAgent {
+			return " — claude plugin install " + assessment.Name
+		}
+		return " — awf plugin install <owner>/" + assessment.Name
+	case application.PluginRequirementActionEnable:
+		return " — awf plugin enable " + assessment.Name
+	case application.PluginRequirementActionChangeAWFVersion:
+		return " — use a compatible version of AWF (built-in plugin)"
+	case application.PluginRequirementActionChangePluginVersion:
+		return " — use a compatible version of " + assessment.Name
+	default:
+		return ""
+	}
+}
+
+func (r *workflowDependencyReporter) warningPrefix() string {
+	if r.packName != "" {
+		return fmt.Sprintf("Warning: pack %q: ", r.packName)
+	}
+	return "Warning: "
+}
+
+func (r *workflowDependencyReporter) renderInspectionDiagnostic(detail string) {
+	fmt.Fprintf(r.cmd.ErrOrStderr(), "%sdependency report unverifiable — %s\n", r.warningPrefix(), detail)
 }
 
 type workflowUpdateFlags struct {
@@ -560,9 +775,11 @@ func discoverAllPacks(ctx context.Context, loader *workflowpkg.PackLoader) map[s
 	return packMap
 }
 
-func runWorkflowUpdate(cmd *cobra.Command, _ *Config, packName string, flags workflowUpdateFlags) error {
+func runWorkflowUpdate(cmd *cobra.Command, cfg *Config, packName string, flags workflowUpdateFlags) error {
 	githubClient := newWorkflowGitHubClient()
 	ctx := context.Background()
+	reporter := newWorkflowDependencyReporter(cmd, cfg)
+	defer reporter.close()
 
 	if flags.all {
 		loader := workflowpkg.NewPackLoader()
@@ -575,7 +792,8 @@ func runWorkflowUpdate(cmd *cobra.Command, _ *Config, packName string, flags wor
 
 		updatedCount := 0
 		for packName, packDir := range packMap {
-			if err := updateSinglePack(ctx, cmd, githubClient, packName, packDir); err == nil {
+			reporter.packName = packName
+			if err := updateSinglePack(ctx, cmd, githubClient, packName, packDir, reporter); err == nil {
 				updatedCount++
 			}
 		}
@@ -595,12 +813,18 @@ func runWorkflowUpdate(cmd *cobra.Command, _ *Config, packName string, flags wor
 		return fmt.Errorf("workflow pack %q not found in local or global directories", packName)
 	}
 
-	return updateSinglePack(ctx, cmd, githubClient, packName, packDir)
+	return updateSinglePack(ctx, cmd, githubClient, packName, packDir, reporter)
 }
 
 // updateSinglePack checks for a newer version and updates if available.
 // Returns nil if updated or already at latest, error otherwise.
-func updateSinglePack(ctx context.Context, cmd *cobra.Command, githubClient *registry.GitHubReleaseClient, packName, packDir string) error {
+func updateSinglePack(
+	ctx context.Context,
+	cmd *cobra.Command,
+	githubClient *registry.GitHubReleaseClient,
+	packName, packDir string,
+	reporter *workflowDependencyReporter,
+) error {
 	// Load current state
 	loader := workflowpkg.NewPackLoader()
 	state, err := loader.LoadPackState(packDir)
@@ -644,6 +868,7 @@ func updateSinglePack(ctx context.Context, cmd *cobra.Command, githubClient *reg
 	if newerRelease == nil {
 		// Already at latest version
 		fmt.Fprintf(cmd.OutOrStdout(), "%s is already at the latest version (%s)\n", packName, source.Version)
+		reporter.reportInstalledPack(packDir, dependencyReportWarnings)
 		return nil
 	}
 
@@ -673,9 +898,8 @@ func updateSinglePack(ctx context.Context, cmd *cobra.Command, githubClient *reg
 		return fmt.Errorf("update workflow pack: %w", err)
 	}
 
-	emitPluginWarnings(cmd, packDir, nil)
-
 	fmt.Fprintf(cmd.OutOrStdout(), "Updated %s from %s to %s\n", packName, source.Version, newerVersion.String())
+	reporter.reportInstalledPack(packDir, dependencyReportWarnings)
 	return nil
 }
 
