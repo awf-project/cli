@@ -37,27 +37,23 @@ cp plugin.yaml ~/.local/share/awf/plugins/awf-plugin-database/
 Once installed, you can use custom step types in workflow YAML:
 
 ```yaml
-workflows:
-  my-workflow:
-    initial: fetch-users
-    steps:
-      fetch-users:
-        type: database.query
-        config:
-          connection: postgres://localhost/mydb
-          query: "SELECT * FROM users"
-        on_success: show-result
-      show-result:
-        type: command
-        command: "echo {{states.fetch-users.Output}}"
+name: database-demo
+states:
+  initial: fetch
+  fetch:
+    type: database.query
+    config:
+      query: "SELECT 1"
+    on_success: done
+  done:
+    type: terminal
+    status: success
 ```
 
-> **Note:** The host automatically prefixes step type names with `<plugin-name>.` at registration.
-> The plugin declares `query`; the user writes `type: awf-plugin-database.query` in YAML.
-
-Results are accessible via state interpolation:
-- `{{states.fetch-users.Output}}` — text output
-- `{{states.fetch-users.Data.rows_affected}}` — structured data fields
+The manifest ID qualifies both `database.query` and `database.execute`.
+Both examples require a nonempty string at `config.query` and simulate success
+without connecting to a database. The optional connection value is private.
+See the [public authoring contract](../../../docs/plugin-authoring.md).
 
 ## Testing
 

@@ -803,7 +803,8 @@ func cloneValidationValue(value any) any {
 func cloneOperationSchema(schema *pluginmodel.OperationSchema) *pluginmodel.OperationSchema {
 	cloned := *schema
 	cloned.Inputs = make(map[string]pluginmodel.InputSchema, len(schema.Inputs))
-	for key, input := range schema.Inputs {
+	for key := range schema.Inputs {
+		input := schema.Inputs[key]
 		cloned.Inputs[key] = input
 	}
 	return &cloned
@@ -811,7 +812,8 @@ func cloneOperationSchema(schema *pluginmodel.OperationSchema) *pluginmodel.Oper
 
 func missingRequiredOperationFields(schema *pluginmodel.OperationSchema, inputs map[string]any) []string {
 	var fields []string
-	for name, input := range schema.Inputs {
+	for name := range schema.Inputs {
+		input := schema.Inputs[name]
 		value, exists := inputs[name]
 		if input.Required && (!exists || value == nil || (input.Type == pluginmodel.InputTypeString && value == "")) {
 			fields = append(fields, name)

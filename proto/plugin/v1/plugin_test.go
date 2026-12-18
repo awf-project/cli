@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 // TestPluginServiceMessages_GetInfoRequest verifies GetInfoRequest message creation.
@@ -189,6 +190,212 @@ func TestOperationSchema_Message(t *testing.T) {
 
 	assert.Equal(t, schema.Name, schema2.Name)
 	assert.Len(t, schema2.Inputs, 1)
+}
+
+func TestOperationSchemaProtobufRoundTrip(t *testing.T) {
+	roundTrip := func(t *testing.T, schema *OperationSchema) *OperationSchema {
+		t.Helper()
+
+		data, err := proto.Marshal(schema)
+		require.NoError(t, err)
+
+		decoded := &OperationSchema{}
+		require.NoError(t, proto.Unmarshal(data, decoded))
+
+		return decoded
+	}
+
+	t.Run("preserves authoring metadata", func(t *testing.T) {
+		schema := &OperationSchema{
+			Name:              "search",
+			Description:       "Search indexed documents",
+			MetadataAvailable: true,
+			ExamplesJson:      [][]byte{[]byte(`{"query":"release notes"}`)},
+			Deprecated:        true,
+			Replacement:       "documents.search",
+			ExamplesAvailable: true,
+			Inputs: []*InputSchema{
+				{
+					Name:                 "query",
+					Type:                 "string",
+					Required:             true,
+					Default:              `"all"`,
+					Description:          "Search expression",
+					Validation:           "non-empty",
+					Constraints:          []*Constraint{{Name: "min_length", CanonicalJsonValue: []byte("1")}},
+					ExamplesJson:         [][]byte{[]byte(`"release notes"`)},
+					Deprecated:           true,
+					Replacement:          "expression",
+					HasDefault:           true,
+					ConstraintsAvailable: true,
+					ExamplesAvailable:    true,
+				},
+			},
+			Outputs: []*OutputSchema{
+				{
+					Name:                 "documents",
+					Type:                 "array",
+					Description:          "Matching documents",
+					Constraints:          []*Constraint{{Name: "max_items", CanonicalJsonValue: []byte("25")}},
+					ExamplesJson:         [][]byte{[]byte(`[{"id":"doc-1"}]`)},
+					Deprecated:           true,
+					Replacement:          "matches",
+					ConstraintsAvailable: true,
+					ExamplesAvailable:    true,
+				},
+			},
+		}
+
+		decoded := roundTrip(t, schema)
+
+		assert.True(t, proto.Equal(schema, decoded))
+	})
+
+	t.Run("distinguishes absent metadata from explicitly empty metadata", func(t *testing.T) {
+		absent := roundTrip(t, &OperationSchema{
+			Name:    "legacy",
+			Inputs:  []*InputSchema{{Name: "query"}},
+			Outputs: []*OutputSchema{{Name: "result"}},
+		})
+		empty := roundTrip(t, &OperationSchema{
+			Name:              "metadata-aware",
+			MetadataAvailable: true,
+			ExamplesAvailable: true,
+			ExamplesJson:      [][]byte{},
+			Inputs: []*InputSchema{
+				{
+					Name:                 "query",
+					HasDefault:           true,
+					ConstraintsAvailable: true,
+					ExamplesAvailable:    true,
+					Constraints:          []*Constraint{},
+					ExamplesJson:         [][]byte{},
+				},
+			},
+			Outputs: []*OutputSchema{
+				{
+					Name:                 "result",
+					ConstraintsAvailable: true,
+					ExamplesAvailable:    true,
+					Constraints:          []*Constraint{},
+					ExamplesJson:         [][]byte{},
+				},
+			},
+		})
+
+		assert.False(t, absent.MetadataAvailable)
+		assert.False(t, absent.ExamplesAvailable)
+		assert.False(t, absent.Inputs[0].HasDefault)
+		assert.False(t, absent.Inputs[0].ConstraintsAvailable)
+		assert.False(t, absent.Inputs[0].ExamplesAvailable)
+		assert.False(t, absent.Outputs[0].ConstraintsAvailable)
+		assert.False(t, absent.Outputs[0].ExamplesAvailable)
+
+		assert.True(t, empty.MetadataAvailable)
+		assert.True(t, empty.ExamplesAvailable)
+		assert.True(t, empty.Inputs[0].HasDefault)
+		assert.Empty(t, empty.Inputs[0].Default)
+		assert.True(t, empty.Inputs[0].ConstraintsAvailable)
+		assert.True(t, empty.Inputs[0].ExamplesAvailable)
+		assert.True(t, empty.Outputs[0].ConstraintsAvailable)
+		assert.True(t, empty.Outputs[0].ExamplesAvailable)
+		assert.Empty(t, empty.ExamplesJson)
+		assert.Empty(t, empty.Inputs[0].Constraints)
+		assert.Empty(t, empty.Inputs[0].ExamplesJson)
+		assert.Empty(t, empty.Outputs[0].Constraints)
+		assert.Empty(t, empty.Outputs[0].ExamplesJson)
+	})
+
+	t.Run("preserves malformed authoring JSON as opaque bytes", func(t *testing.T) {
+		malformedConstraint := []byte(`{"minimum":`)
+		malformedExample := []byte(`[{"id":`)
+		schema := &OperationSchema{
+			Name:              "opaque-json",
+			MetadataAvailable: true,
+			ExamplesJson:      [][]byte{malformedExample},
+			ExamplesAvailable: true,
+			Inputs: []*InputSchema{
+				{
+					Name:                 "value",
+					Constraints:          []*Constraint{{Name: "minimum", CanonicalJsonValue: malformedConstraint}},
+					ConstraintsAvailable: true,
+				},
+			},
+		}
+
+		decoded := roundTrip(t, schema)
+
+		assert.Equal(t, malformedExample, decoded.ExamplesJson[0])
+		assert.Equal(t, malformedConstraint, decoded.Inputs[0].Constraints[0].CanonicalJsonValue)
+	})
+}
+
+func TestOperationSchemaFieldNumbersRemainStable(t *testing.T) {
+	tests := []struct {
+		name    string
+		message proto.Message
+		fields  map[protoreflect.Name]protoreflect.FieldNumber
+	}{
+		{
+			name:    "constraint",
+			message: &Constraint{},
+			fields: map[protoreflect.Name]protoreflect.FieldNumber{
+				"name": 1, "canonical_json_value": 2,
+			},
+		},
+		{
+			name:    "operation",
+			message: &OperationSchema{},
+			fields: map[protoreflect.Name]protoreflect.FieldNumber{
+				"name": 1, "description": 2, "inputs": 3, "outputs": 4,
+				"metadata_available": 5, "examples_json": 6, "deprecated": 7,
+				"replacement": 8, "examples_available": 9,
+			},
+		},
+		{
+			name:    "input",
+			message: &InputSchema{},
+			fields: map[protoreflect.Name]protoreflect.FieldNumber{
+				"name": 1, "type": 2, "required": 3, "default": 4,
+				"description": 5, "validation": 6, "constraints": 7,
+				"examples_json": 8, "deprecated": 9, "replacement": 10,
+				"has_default": 11, "constraints_available": 12, "examples_available": 13,
+			},
+		},
+		{
+			name:    "output",
+			message: &OutputSchema{},
+			fields: map[protoreflect.Name]protoreflect.FieldNumber{
+				"name": 1, "type": 2, "description": 3, "constraints": 4,
+				"examples_json": 5, "deprecated": 6, "replacement": 7,
+				"constraints_available": 8, "examples_available": 9,
+			},
+		},
+	}
+
+	for i := range tests {
+		tt := &tests[i]
+		t.Run(tt.name, func(t *testing.T) {
+			fields := tt.message.ProtoReflect().Descriptor().Fields()
+			for name, wantNumber := range tt.fields {
+				field := fields.ByName(name)
+				require.NotNil(t, field, "field %q", name)
+				assert.Equal(t, wantNumber, field.Number(), "field %q", name)
+			}
+		})
+	}
+}
+
+func TestOperationSchemaLegacyWireCompatibility(t *testing.T) {
+	legacyWire := []byte{0x0a, 0x06, 'l', 'e', 'g', 'a', 'c', 'y'}
+
+	var schema OperationSchema
+	require.NoError(t, proto.Unmarshal(legacyWire, &schema))
+
+	assert.Equal(t, "legacy", schema.Name)
+	assert.False(t, schema.MetadataAvailable)
+	assert.False(t, schema.ExamplesAvailable)
+	assert.Empty(t, schema.ExamplesJson)
 }
 
 // TestInputSchema_AllFields verifies InputSchema field population.

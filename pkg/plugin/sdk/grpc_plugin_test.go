@@ -3,11 +3,13 @@ package sdk
 import (
 	"context"
 	"errors"
+	"math"
 	"net"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/awf-project/cli/internal/domain/pluginmodel"
 	pluginv1 "github.com/awf-project/cli/proto/plugin/v1"
 	goplugin "github.com/hashicorp/go-plugin"
 	"github.com/stretchr/testify/assert"
@@ -760,4 +762,284 @@ func TestGetOperationSchema_UnknownName_ReturnsNotOK(t *testing.T) {
 	assert.Empty(t, meta.Description)
 	assert.Empty(t, meta.Inputs)
 	assert.Empty(t, meta.Outputs)
+}
+
+type authoringMetadataPlugin struct {
+	BasePlugin
+	meta         OperationMeta
+	missing      bool
+	handleCalled bool
+}
+
+func (*authoringMetadataPlugin) Operations() []string { return []string{"publish"} }
+
+func (p *authoringMetadataPlugin) HandleOperation(context.Context, string, map[string]any) (*OperationResult, error) {
+	p.handleCalled = true
+	return NewSuccessResult("unused", nil), nil
+}
+
+func (p *authoringMetadataPlugin) GetOperationSchema(name string) (OperationMeta, bool) {
+	return p.meta, name == "publish" && !p.missing
+}
+
+func TestOperationSchemaMetadataRoundTrip(t *testing.T) {
+	t.Run("preserves_every_authoring_field_and_presence", func(t *testing.T) {
+		plugin := &authoringMetadataPlugin{meta: OperationMeta{
+			Description:       "Published operation",
+			ExamplesAvailable: true,
+			Examples: []map[string]any{
+				{"result": "ok"},
+				{"result": "queued"},
+			},
+			Deprecated:  true,
+			Replacement: "publish-v2",
+			Inputs: []InputMeta{{
+				Name:                 "payload",
+				Type:                 InputTypeObject,
+				Required:             true,
+				Default:              `{"enabled":true}`,
+				HasDefault:           true,
+				Description:          "Payload",
+				Validation:           "nonblank",
+				ConstraintsAvailable: true,
+				Constraints: []ConstraintMeta{
+					{Name: "minItems", Value: 1},
+					{Name: "maxItems", Value: 3},
+				},
+				ExamplesAvailable: true,
+				Examples: []any{
+					map[string]any{"enabled": true},
+					map[string]any{"enabled": false},
+				},
+				Deprecated:  true,
+				Replacement: "request",
+			}, {
+				Name:        "mode",
+				Type:        InputTypeString,
+				Description: "Publish mode",
+			}},
+			Outputs: []OutputMeta{{
+				Name:                 "result",
+				Type:                 InputTypeString,
+				Description:          "Result",
+				ConstraintsAvailable: true,
+				Constraints: []ConstraintMeta{
+					{Name: "minLength", Value: 1},
+					{Name: "maxLength", Value: 32},
+				},
+				ExamplesAvailable: true,
+				Examples:          []any{"ok", "queued"},
+				Deprecated:        true,
+				Replacement:       "status",
+			}, {
+				Name:        "code",
+				Type:        InputTypeInteger,
+				Description: "Result code",
+			}},
+		}}
+		listener := bufconn.Listen(1024 * 1024)
+		server := grpc.NewServer()
+		require.NoError(t, NewGRPCPluginBridge(plugin).GRPCServer(nil, server))
+		serveErr := make(chan error, 1)
+		go func() { serveErr <- server.Serve(listener) }()
+		defer func() {
+			server.Stop()
+			require.NoError(t, <-serveErr)
+			require.NoError(t, listener.Close())
+		}()
+
+		conn, err := grpc.NewClient(
+			"passthrough:///operation-schema",
+			grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) {
+				return listener.Dial()
+			}),
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+		)
+		require.NoError(t, err)
+		defer func() { require.NoError(t, conn.Close()) }()
+
+		response, err := pluginv1.NewOperationServiceClient(conn).GetOperation(
+			context.Background(),
+			&pluginv1.GetOperationRequest{Name: "publish"},
+		)
+
+		require.NoError(t, err)
+		require.NotNil(t, response)
+		wire := response.Operation
+		require.NotNil(t, wire)
+		assert.True(t, wire.MetadataAvailable)
+		assert.Equal(t, "Published operation", wire.Description)
+		assert.Equal(t, [][]byte{
+			[]byte(`{"result":"ok"}`),
+			[]byte(`{"result":"queued"}`),
+		}, wire.ExamplesJson)
+		assert.True(t, wire.ExamplesAvailable)
+		assert.True(t, wire.Deprecated)
+		assert.Equal(t, "publish-v2", wire.Replacement)
+		require.Len(t, wire.Inputs, 2)
+		assert.Equal(t, "payload", wire.Inputs[0].Name)
+		assert.Equal(t, InputTypeObject, wire.Inputs[0].Type)
+		assert.True(t, wire.Inputs[0].Required)
+		assert.Equal(t, `{"enabled":true}`, wire.Inputs[0].Default)
+		assert.True(t, wire.Inputs[0].HasDefault)
+		assert.Equal(t, "Payload", wire.Inputs[0].Description)
+		assert.Equal(t, "nonblank", wire.Inputs[0].Validation)
+		assert.True(t, wire.Inputs[0].ConstraintsAvailable)
+		require.Len(t, wire.Inputs[0].Constraints, 2)
+		assert.Equal(t, "minItems", wire.Inputs[0].Constraints[0].Name)
+		assert.Equal(t, []byte("1"), wire.Inputs[0].Constraints[0].CanonicalJsonValue)
+		assert.Equal(t, "maxItems", wire.Inputs[0].Constraints[1].Name)
+		assert.Equal(t, []byte("3"), wire.Inputs[0].Constraints[1].CanonicalJsonValue)
+		assert.Equal(t, [][]byte{
+			[]byte(`{"enabled":true}`),
+			[]byte(`{"enabled":false}`),
+		}, wire.Inputs[0].ExamplesJson)
+		assert.True(t, wire.Inputs[0].ExamplesAvailable)
+		assert.True(t, wire.Inputs[0].Deprecated)
+		assert.Equal(t, "request", wire.Inputs[0].Replacement)
+		assert.Equal(t, "mode", wire.Inputs[1].Name)
+		assert.Equal(t, InputTypeString, wire.Inputs[1].Type)
+		assert.Equal(t, "Publish mode", wire.Inputs[1].Description)
+		require.Len(t, wire.Outputs, 2)
+		assert.Equal(t, "result", wire.Outputs[0].Name)
+		assert.Equal(t, InputTypeString, wire.Outputs[0].Type)
+		assert.Equal(t, "Result", wire.Outputs[0].Description)
+		assert.True(t, wire.Outputs[0].ConstraintsAvailable)
+		require.Len(t, wire.Outputs[0].Constraints, 2)
+		assert.Equal(t, "minLength", wire.Outputs[0].Constraints[0].Name)
+		assert.Equal(t, []byte("1"), wire.Outputs[0].Constraints[0].CanonicalJsonValue)
+		assert.Equal(t, "maxLength", wire.Outputs[0].Constraints[1].Name)
+		assert.Equal(t, []byte("32"), wire.Outputs[0].Constraints[1].CanonicalJsonValue)
+		assert.Equal(t, [][]byte{[]byte(`"ok"`), []byte(`"queued"`)}, wire.Outputs[0].ExamplesJson)
+		assert.True(t, wire.Outputs[0].ExamplesAvailable)
+		assert.True(t, wire.Outputs[0].Deprecated)
+		assert.Equal(t, "status", wire.Outputs[0].Replacement)
+		assert.Equal(t, "code", wire.Outputs[1].Name)
+		assert.Equal(t, InputTypeInteger, wire.Outputs[1].Type)
+		assert.Equal(t, "Result code", wire.Outputs[1].Description)
+		assert.False(t, plugin.handleCalled)
+	})
+
+	t.Run("distinguishes_legacy_from_explicitly_empty_metadata", func(t *testing.T) {
+		legacy, err := buildOperationSchema("publish", nil)
+		require.NoError(t, err)
+		assert.False(t, legacy.MetadataAvailable)
+
+		unpublished, err := buildOperationSchema("publish", &authoringMetadataPlugin{missing: true})
+		require.NoError(t, err)
+		assert.False(t, unpublished.MetadataAvailable)
+
+		explicit, err := buildOperationSchema("publish", &authoringMetadataPlugin{meta: OperationMeta{
+			Inputs:            []InputMeta{},
+			Outputs:           []OutputMeta{},
+			ExamplesAvailable: true,
+			Examples:          []map[string]any{},
+		}})
+		require.NoError(t, err)
+		assert.True(t, explicit.MetadataAvailable)
+		assert.NotNil(t, explicit.Inputs)
+		assert.NotNil(t, explicit.Outputs)
+		assert.NotNil(t, explicit.ExamplesJson)
+
+		inputs, err := metaInputsToProto("publish", []InputMeta{
+			{Name: "absent"},
+			{
+				Name:                 "empty",
+				ConstraintsAvailable: true,
+				Constraints:          []ConstraintMeta{},
+				ExamplesAvailable:    true,
+				Examples:             []any{},
+			},
+		})
+		require.NoError(t, err)
+		assert.Nil(t, inputs[0].Constraints)
+		assert.Nil(t, inputs[0].ExamplesJson)
+		assert.False(t, inputs[0].HasDefault)
+		assert.Empty(t, inputs[0].Default)
+		assert.False(t, inputs[0].ConstraintsAvailable)
+		assert.False(t, inputs[0].ExamplesAvailable)
+		assert.NotNil(t, inputs[1].Constraints)
+		assert.NotNil(t, inputs[1].ExamplesJson)
+		assert.True(t, inputs[1].ConstraintsAvailable)
+		assert.True(t, inputs[1].ExamplesAvailable)
+
+		outputs, err := metaOutputsToProto("publish", []OutputMeta{
+			{Name: "absent"},
+			{
+				Name:                 "empty",
+				ConstraintsAvailable: true,
+				Constraints:          []ConstraintMeta{},
+				ExamplesAvailable:    true,
+				Examples:             []any{},
+			},
+		})
+		require.NoError(t, err)
+		assert.Nil(t, outputs[0].Constraints)
+		assert.Nil(t, outputs[0].ExamplesJson)
+		assert.False(t, outputs[0].ConstraintsAvailable)
+		assert.False(t, outputs[0].ExamplesAvailable)
+		assert.NotNil(t, outputs[1].Constraints)
+		assert.NotNil(t, outputs[1].ExamplesJson)
+		assert.True(t, outputs[1].ConstraintsAvailable)
+		assert.True(t, outputs[1].ExamplesAvailable)
+	})
+
+	tests := []struct {
+		name     string
+		meta     OperationMeta
+		sentinel error
+		path     string
+		rejected string
+	}{
+		{
+			name: "rejects_noncanonical_constraint_value",
+			meta: OperationMeta{Inputs: []InputMeta{{Name: "payload", Constraints: []ConstraintMeta{{
+				Name: "limit", Value: map[string]any{"redaction-marker": math.Inf(1)},
+			}}}}},
+			sentinel: pluginmodel.ErrInvalidAuthoringConstraint,
+			path:     `operation "publish" input "payload" constraints`,
+			rejected: "redaction-marker",
+		},
+		{
+			name:     "rejects_noncanonical_input_example",
+			meta:     OperationMeta{Inputs: []InputMeta{{Name: "payload", Examples: []any{map[string]any{"input-secret": math.Inf(1)}}}}},
+			sentinel: pluginmodel.ErrInvalidAuthoringExample,
+			path:     `operation "publish" input "payload" examples`,
+			rejected: "input-secret",
+		},
+		{
+			name:     "rejects_noncanonical_output_example",
+			meta:     OperationMeta{Outputs: []OutputMeta{{Name: "result", Examples: []any{map[string]any{"output-secret": math.Inf(1)}}}}},
+			sentinel: pluginmodel.ErrInvalidAuthoringExample,
+			path:     `operation "publish" output "result" examples`,
+			rejected: "output-secret",
+		},
+		{
+			name:     "rejects_noncanonical_operation_example",
+			meta:     OperationMeta{Examples: []map[string]any{{"operation-secret": math.Inf(1)}}},
+			sentinel: pluginmodel.ErrInvalidAuthoringExample,
+			path:     `operation "publish" examples`,
+			rejected: "operation-secret",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			plugin := &authoringMetadataPlugin{meta: tt.meta}
+			server := &operationServiceServer{impl: plugin}
+
+			listResponse, listErr := server.ListOperations(context.Background(), &pluginv1.ListOperationsRequest{})
+			getResponse, getErr := server.GetOperation(context.Background(), &pluginv1.GetOperationRequest{Name: "publish"})
+
+			assert.Nil(t, listResponse)
+			assert.Nil(t, getResponse)
+			for _, err := range []error{listErr, getErr} {
+				require.Error(t, err)
+				assert.ErrorIs(t, err, tt.sentinel)
+				assert.Contains(t, err.Error(), tt.path)
+				assert.NotContains(t, err.Error(), tt.rejected)
+				assert.NotContains(t, err.Error(), "+Inf")
+			}
+			assert.False(t, plugin.handleCalled)
+		})
+	}
 }

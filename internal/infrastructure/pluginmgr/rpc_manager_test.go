@@ -25,9 +25,24 @@ import (
 	domainerrors "github.com/awf-project/cli/internal/domain/errors"
 	"github.com/awf-project/cli/internal/domain/pluginmodel"
 	"github.com/awf-project/cli/internal/domain/ports"
+	"github.com/awf-project/cli/internal/domain/schema"
 	"github.com/awf-project/cli/pkg/plugin/sdk"
 	pluginv1 "github.com/awf-project/cli/proto/plugin/v1"
 )
+
+var _ ports.PluginSchemaProvider = (*RPCPluginManager)(nil)
+
+func rpcOperationPluginInfo(name, version, awfVersion string) *pluginmodel.PluginInfo {
+	return &pluginmodel.PluginInfo{
+		Manifest: &pluginmodel.Manifest{
+			Name:         name,
+			Version:      version,
+			AWFVersion:   awfVersion,
+			Capabilities: []string{pluginmodel.CapabilityOperations},
+		},
+		Status: pluginmodel.StatusRunning,
+	}
+}
 
 // --- Constructor Tests ---
 
@@ -1885,9 +1900,9 @@ func TestRPCPluginManager_GetOperation_NotFound(t *testing.T) {
 	manager.plugins = make(map[string]*pluginmodel.PluginInfo)
 	manager.connections = make(map[string]*pluginConnection)
 
-	schema, found := manager.GetOperation("nonexistent-op")
+	operationSchema, found := manager.GetOperation("nonexistent-op")
 	assert.False(t, found)
-	assert.Nil(t, schema)
+	assert.Nil(t, operationSchema)
 }
 
 // TestRPCPluginManager_GetOperation_FoundInConnection tests that GetOperation finds operation in a connected plugin.
@@ -1908,19 +1923,17 @@ func TestRPCPluginManager_GetOperation_FoundInConnection(t *testing.T) {
 		},
 	}
 
-	manager.plugins["test-plugin"] = &pluginmodel.PluginInfo{
-		Status: pluginmodel.StatusRunning,
-	}
+	manager.plugins["test-plugin"] = rpcOperationPluginInfo("test-plugin", "1.0.0", "")
 
 	manager.connections["test-plugin"] = &pluginConnection{
 		operation: mockClient,
 	}
 
-	schema, found := manager.GetOperation("test-plugin.echo")
+	operationSchema, found := manager.GetOperation("test-plugin.echo")
 	assert.True(t, found)
-	assert.NotNil(t, schema)
-	assert.Equal(t, "test-plugin.echo", schema.Name)
-	assert.Equal(t, "test-plugin", schema.PluginName)
+	assert.NotNil(t, operationSchema)
+	assert.Equal(t, "test-plugin.echo", operationSchema.Name)
+	assert.Equal(t, "test-plugin", operationSchema.PluginName)
 }
 
 // TestRPCPluginManager_GetOperation_SearchesMultiplePlugins tests that GetOperation searches across multiple connected plugins.
@@ -1945,17 +1958,17 @@ func TestRPCPluginManager_GetOperation_SearchesMultiplePlugins(t *testing.T) {
 		},
 	}
 
-	manager.plugins["plugin1"] = &pluginmodel.PluginInfo{Status: pluginmodel.StatusRunning}
-	manager.plugins["plugin2"] = &pluginmodel.PluginInfo{Status: pluginmodel.StatusRunning}
+	manager.plugins["plugin1"] = rpcOperationPluginInfo("plugin1", "1.0.0", "")
+	manager.plugins["plugin2"] = rpcOperationPluginInfo("plugin2", "1.0.0", "")
 
 	manager.connections["plugin1"] = &pluginConnection{operation: mock1}
 	manager.connections["plugin2"] = &pluginConnection{operation: mock2}
 
-	schema, found := manager.GetOperation("plugin2.fetch")
+	operationSchema, found := manager.GetOperation("plugin2.fetch")
 	assert.True(t, found)
-	assert.NotNil(t, schema)
-	assert.Equal(t, "plugin2.fetch", schema.Name)
-	assert.Equal(t, "plugin2", schema.PluginName)
+	assert.NotNil(t, operationSchema)
+	assert.Equal(t, "plugin2.fetch", operationSchema.Name)
+	assert.Equal(t, "plugin2", operationSchema.PluginName)
 }
 
 // TestRPCPluginManager_ListOperations_Empty tests that ListOperations returns empty slice when no plugins are connected.
@@ -1994,8 +2007,8 @@ func TestRPCPluginManager_ListOperations_Aggregates(t *testing.T) {
 		},
 	}
 
-	manager.plugins["plugin1"] = &pluginmodel.PluginInfo{Status: pluginmodel.StatusRunning}
-	manager.plugins["plugin2"] = &pluginmodel.PluginInfo{Status: pluginmodel.StatusRunning}
+	manager.plugins["plugin1"] = rpcOperationPluginInfo("plugin1", "1.0.0", "")
+	manager.plugins["plugin2"] = rpcOperationPluginInfo("plugin2", "1.0.0", "")
 
 	manager.connections["plugin1"] = &pluginConnection{operation: mock1}
 	manager.connections["plugin2"] = &pluginConnection{operation: mock2}
@@ -2034,8 +2047,8 @@ func TestRPCPluginManager_ListOperations_SkipsErroredPlugins(t *testing.T) {
 		},
 	}
 
-	manager.plugins["plugin1"] = &pluginmodel.PluginInfo{Status: pluginmodel.StatusRunning}
-	manager.plugins["plugin2"] = &pluginmodel.PluginInfo{Status: pluginmodel.StatusRunning}
+	manager.plugins["plugin1"] = rpcOperationPluginInfo("plugin1", "1.0.0", "")
+	manager.plugins["plugin2"] = rpcOperationPluginInfo("plugin2", "1.0.0", "")
 
 	manager.connections["plugin1"] = &pluginConnection{operation: mock1}
 	manager.connections["plugin2"] = &pluginConnection{operation: mock2}
@@ -2043,6 +2056,343 @@ func TestRPCPluginManager_ListOperations_SkipsErroredPlugins(t *testing.T) {
 	ops := manager.ListOperations()
 	assert.Len(t, ops, 1)
 	assert.Equal(t, "plugin2.valid-op", ops[0].Name)
+}
+
+type listPluginSchemasRPCError struct {
+	message string
+}
+
+func (e *listPluginSchemasRPCError) Error() string {
+	return e.message
+}
+
+func TestRPCPluginManager_ListPluginSchemas(t *testing.T) {
+	t.Run("preserves_identity_metadata_context_and_deterministic_ordering", func(t *testing.T) {
+		ctx := context.WithValue(context.Background(), callerContextKey{}, "schema-discovery")
+		manager := NewRPCPluginManager(nil)
+		manager.SetHostVersion("1.5.0")
+		alphaClient := &delegationOperationServiceClient{listFunc: func(
+			gotCtx context.Context,
+			_ *pluginv1.ListOperationsRequest,
+		) (*pluginv1.ListOperationsResponse, error) {
+			assert.Equal(t, "schema-discovery", gotCtx.Value(callerContextKey{}))
+			_, bounded := gotCtx.Deadline()
+			assert.True(t, bounded)
+			lockReleased := make(chan struct{})
+			go func() {
+				manager.mu.Lock()
+				defer close(lockReleased)
+				defer manager.mu.Unlock()
+			}()
+			select {
+			case <-lockReleased:
+			case <-time.After(time.Second):
+				t.Error("ListPluginSchemas held the manager lock while invoking ListOperations")
+			}
+			return &pluginv1.ListOperationsResponse{Operations: []*pluginv1.OperationSchema{
+				{Name: "z-last", MetadataAvailable: true},
+				{Name: "a-first", MetadataAvailable: true},
+			}}, nil
+		}}
+		zetaClient := &delegationOperationServiceClient{listFunc: func(
+			gotCtx context.Context,
+			_ *pluginv1.ListOperationsRequest,
+		) (*pluginv1.ListOperationsResponse, error) {
+			assert.Equal(t, "schema-discovery", gotCtx.Value(callerContextKey{}))
+			_, bounded := gotCtx.Deadline()
+			assert.True(t, bounded)
+			return &pluginv1.ListOperationsResponse{Operations: []*pluginv1.OperationSchema{
+				{Name: "publish", MetadataAvailable: true, ExamplesAvailable: true, ExamplesJson: [][]byte{[]byte(`{"result":"ok"}`)}},
+			}}, nil
+		}}
+
+		manager.plugins["z-connection"] = rpcOperationPluginInfo("zeta", "2.0.0", ">= 1.0.0")
+		manager.plugins["a-connection"] = rpcOperationPluginInfo("alpha", "1.1.0", "")
+		manager.plugins["events-connection"] = &pluginmodel.PluginInfo{Manifest: &pluginmodel.Manifest{
+			Name: "events", Version: "1.0.0", Capabilities: []string{pluginmodel.CapabilityEvents},
+		}}
+		manager.connections["z-connection"] = &pluginConnection{operation: zetaClient}
+		manager.connections["a-connection"] = &pluginConnection{operation: alphaClient}
+		nonOperationClient := &delegationOperationServiceClient{}
+		manager.connections["events-connection"] = &pluginConnection{operation: nonOperationClient}
+
+		providers, diagnostics, err := manager.ListPluginSchemas(ctx)
+
+		require.NoError(t, err)
+		assert.Empty(t, diagnostics)
+		require.Len(t, providers, 2)
+		assert.Equal(t, []string{"alpha", "zeta"}, []string{providers[0].Provider, providers[1].Provider})
+		assert.Equal(t, []string{"1.1.0", "2.0.0"}, []string{providers[0].PluginVersion, providers[1].PluginVersion})
+		assert.True(t, providers[0].MetadataAvailable)
+		assert.True(t, providers[1].MetadataAvailable)
+		require.Len(t, providers[0].Operations, 2)
+		assert.Equal(t, []string{"alpha.a-first", "alpha.z-last"}, []string{
+			providers[0].Operations[0].Name,
+			providers[0].Operations[1].Name,
+		})
+		require.Len(t, providers[1].Operations, 1)
+		assert.Equal(t, "zeta.publish", providers[1].Operations[0].Name)
+		assert.Equal(t, []map[string]any{{"result": "ok"}}, providers[1].Operations[0].Examples)
+		alphaLists, alphaExecutes := alphaClient.counts()
+		zetaLists, zetaExecutes := zetaClient.counts()
+		assert.Equal(t, 1, alphaLists)
+		assert.Equal(t, 1, zetaLists)
+		assert.Zero(t, alphaExecutes)
+		assert.Zero(t, zetaExecutes)
+		nonOperationLists, nonOperationExecutes := nonOperationClient.counts()
+		assert.Zero(t, nonOperationLists)
+		assert.Zero(t, nonOperationExecutes)
+	})
+
+	t.Run("distinguishes_missing_legacy_metadata", func(t *testing.T) {
+		tests := []struct {
+			name           string
+			info           *pluginmodel.PluginInfo
+			client         pluginv1.OperationServiceClient
+			wantName       string
+			wantVersion    string
+			wantOperations []string
+		}{
+			{name: "nil_plugin_info", wantName: "<unknown>", wantVersion: "<unknown>"},
+			{name: "nil_manifest", info: &pluginmodel.PluginInfo{}, wantName: "<unknown>", wantVersion: "<unknown>"},
+			{
+				name: "metadata_unavailable",
+				info: rpcOperationPluginInfo("legacy", "0.8.0", ""),
+				client: &delegationOperationServiceClient{listFunc: func(
+					context.Context,
+					*pluginv1.ListOperationsRequest,
+				) (*pluginv1.ListOperationsResponse, error) {
+					return &pluginv1.ListOperationsResponse{Operations: []*pluginv1.OperationSchema{{Name: "name-only"}}}, nil
+				}},
+				wantName: "legacy", wantVersion: "0.8.0", wantOperations: []string{"legacy.name-only"},
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				manager := NewRPCPluginManager(nil)
+				manager.plugins["installed"] = tt.info
+				if tt.client != nil {
+					manager.connections["installed"] = &pluginConnection{operation: tt.client}
+				}
+
+				providers, diagnostics, err := manager.ListPluginSchemas(context.Background())
+
+				require.NoError(t, err)
+				require.Len(t, providers, 1)
+				assert.Equal(t, tt.wantName, providers[0].Provider)
+				assert.Equal(t, tt.wantVersion, providers[0].PluginVersion)
+				assert.False(t, providers[0].MetadataAvailable)
+				var operations []string
+				if len(providers[0].Operations) > 0 {
+					operations = make([]string, 0, len(providers[0].Operations))
+				}
+				for index := range providers[0].Operations {
+					operations = append(operations, providers[0].Operations[index].Name)
+				}
+				assert.Equal(t, tt.wantOperations, operations)
+				require.Len(t, diagnostics, 1)
+				assert.Equal(t, schema.DiagnosticCode("plugin_metadata_missing"), diagnostics[0].Code)
+				assert.Equal(t,
+					fmt.Sprintf("plugin %s@%s does not publish operation metadata", tt.wantName, tt.wantVersion),
+					diagnostics[0].Message,
+				)
+				if client, ok := tt.client.(*delegationOperationServiceClient); ok {
+					listCalls, executeCalls := client.counts()
+					assert.Equal(t, 1, listCalls)
+					assert.Zero(t, executeCalls)
+				}
+			})
+		}
+	})
+
+	t.Run("reports_missing_and_invalid_metadata_independently", func(t *testing.T) {
+		client := &delegationOperationServiceClient{listFunc: func(
+			context.Context,
+			*pluginv1.ListOperationsRequest,
+		) (*pluginv1.ListOperationsResponse, error) {
+			return &pluginv1.ListOperationsResponse{Operations: []*pluginv1.OperationSchema{
+				{Name: "legacy"},
+				{
+					Name:              "malformed",
+					MetadataAvailable: true,
+					ExamplesAvailable: true,
+					ExamplesJson:      [][]byte{[]byte(`{"secret":`)},
+				},
+			}}, nil
+		}}
+		manager := NewRPCPluginManager(nil)
+		manager.plugins["publisher"] = rpcOperationPluginInfo("publisher", "2.3.4", "")
+		manager.connections["publisher"] = &pluginConnection{operation: client}
+
+		providers, diagnostics, err := manager.ListPluginSchemas(context.Background())
+
+		require.NoError(t, err)
+		require.Len(t, providers, 1)
+		assert.False(t, providers[0].MetadataAvailable)
+		require.Len(t, diagnostics, 2)
+		assert.Equal(t, schema.DiagnosticCode("plugin_metadata_invalid"), diagnostics[0].Code)
+		assert.Equal(t, schema.DiagnosticCode("plugin_metadata_missing"), diagnostics[1].Code)
+		assert.Equal(t,
+			"plugin publisher@2.3.4 does not publish operation metadata",
+			diagnostics[1].Message,
+		)
+		for index := range diagnostics {
+			assert.NotContains(t, diagnostics[index].Message, "secret")
+		}
+	})
+
+	t.Run("distinguishes_malformed_metadata_and_version_constraints", func(t *testing.T) {
+		for _, tt := range []struct {
+			name string
+			wire *pluginv1.OperationSchema
+			path string
+		}{
+			{
+				name: "malformed_constraint",
+				wire: &pluginv1.OperationSchema{Name: "publish", MetadataAvailable: true, Inputs: []*pluginv1.InputSchema{{
+					Name: "payload", ConstraintsAvailable: true, Constraints: []*pluginv1.Constraint{{
+						Name: "limit", CanonicalJsonValue: []byte(`{"secret":`),
+					}},
+				}}},
+				path: `operation "publish" input: input "payload" constraints`,
+			},
+			{
+				name: "malformed_example",
+				wire: &pluginv1.OperationSchema{Name: "publish", MetadataAvailable: true, Inputs: []*pluginv1.InputSchema{{
+					Name: "payload", ExamplesAvailable: true, ExamplesJson: [][]byte{[]byte(`{"secret":`)},
+				}}},
+				path: `operation "publish" input: input "payload" examples`,
+			},
+			{
+				name: "invalid_default_presence",
+				wire: &pluginv1.OperationSchema{Name: "publish", MetadataAvailable: true, Inputs: []*pluginv1.InputSchema{{
+					Name: "payload", HasDefault: true, Default: `{"secret":`,
+				}}},
+				path: `operation "publish" input: input "payload" default`,
+			},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				client := &delegationOperationServiceClient{listFunc: func(
+					context.Context,
+					*pluginv1.ListOperationsRequest,
+				) (*pluginv1.ListOperationsResponse, error) {
+					return &pluginv1.ListOperationsResponse{Operations: []*pluginv1.OperationSchema{tt.wire}}, nil
+				}}
+				manager := NewRPCPluginManager(nil)
+				manager.plugins["publisher"] = rpcOperationPluginInfo("publisher", "2.3.4", "")
+				manager.connections["publisher"] = &pluginConnection{operation: client}
+
+				providers, diagnostics, err := manager.ListPluginSchemas(context.Background())
+
+				require.NoError(t, err)
+				require.Len(t, providers, 1)
+				assert.Equal(t, "publisher", providers[0].Provider)
+				require.Len(t, diagnostics, 1)
+				assert.Equal(t, schema.DiagnosticCode("plugin_metadata_invalid"), diagnostics[0].Code)
+				assert.Equal(t, tt.path, diagnostics[0].Path)
+				assert.Equal(t, "plugin publisher@2.3.4 publishes invalid metadata at "+tt.path, diagnostics[0].Message)
+				assert.NotContains(t, diagnostics[0].Message, "secret")
+				listCalls, executeCalls := client.counts()
+				assert.Equal(t, 1, listCalls)
+				assert.Zero(t, executeCalls)
+			})
+		}
+
+		t.Run("malformed_awf_version_constraint", func(t *testing.T) {
+			manager := NewRPCPluginManager(nil)
+			manager.SetHostVersion("1.5.0")
+			manager.plugins["publisher"] = rpcOperationPluginInfo("publisher", "2.3.4", "not a range")
+
+			providers, diagnostics, err := manager.ListPluginSchemas(context.Background())
+
+			require.NoError(t, err)
+			require.Len(t, providers, 1)
+			require.Len(t, diagnostics, 1)
+			assert.Equal(t, schema.DiagnosticCode("plugin_metadata_invalid"), diagnostics[0].Code)
+			assert.Equal(t, "manifest.awf_version", diagnostics[0].Path)
+			assert.Equal(t, "plugin publisher@2.3.4 publishes invalid metadata at manifest.awf_version", diagnostics[0].Message)
+			assert.NotContains(t, diagnostics[0].Message, "not a range")
+		})
+	})
+
+	t.Run("reports_incompatible_metadata_without_rpc", func(t *testing.T) {
+		manager := NewRPCPluginManager(nil)
+		manager.SetHostVersion("1.5.0")
+		manager.plugins["future"] = rpcOperationPluginInfo("future", "9.0.0", ">= 9.0.0")
+
+		providers, diagnostics, err := manager.ListPluginSchemas(context.Background())
+
+		require.NoError(t, err)
+		require.Len(t, providers, 1)
+		assert.Equal(t, "future", providers[0].Provider)
+		assert.Equal(t, "9.0.0", providers[0].PluginVersion)
+		require.Len(t, diagnostics, 1)
+		assert.Equal(t, schema.DiagnosticCode("plugin_metadata_incompatible"), diagnostics[0].Code)
+		assert.Equal(t, "plugin future@9.0.0 metadata is incompatible with AWF 1.5.0", diagnostics[0].Message)
+	})
+
+	t.Run("normalizes_unknown_identity_in_version_diagnostics", func(t *testing.T) {
+		for _, tt := range []struct {
+			name        string
+			constraint  string
+			wantCode    schema.DiagnosticCode
+			wantMessage string
+		}{
+			{
+				name:        "malformed_constraint",
+				constraint:  "not a range",
+				wantCode:    schema.DiagnosticCode("plugin_metadata_invalid"),
+				wantMessage: "plugin <unknown>@<unknown> publishes invalid metadata at manifest.awf_version",
+			},
+			{
+				name:        "incompatible_constraint",
+				constraint:  ">= 9.0.0",
+				wantCode:    schema.DiagnosticCode("plugin_metadata_incompatible"),
+				wantMessage: "plugin <unknown>@<unknown> metadata is incompatible with AWF 1.5.0",
+			},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				manager := NewRPCPluginManager(nil)
+				manager.SetHostVersion("1.5.0")
+				manager.plugins["installed"] = rpcOperationPluginInfo("", "", tt.constraint)
+
+				providers, diagnostics, err := manager.ListPluginSchemas(context.Background())
+
+				require.NoError(t, err)
+				require.Len(t, providers, 1)
+				assert.Equal(t, "<unknown>", providers[0].Provider)
+				assert.Equal(t, "<unknown>", providers[0].PluginVersion)
+				require.Len(t, diagnostics, 1)
+				assert.Equal(t, tt.wantCode, diagnostics[0].Code)
+				assert.Equal(t, tt.wantMessage, diagnostics[0].Message)
+			})
+		}
+	})
+
+	t.Run("isolates_operation_list_rpc_failure", func(t *testing.T) {
+		cause := &listPluginSchemasRPCError{message: "transport unavailable"}
+		client := &delegationOperationServiceClient{listFunc: func(
+			context.Context,
+			*pluginv1.ListOperationsRequest,
+		) (*pluginv1.ListOperationsResponse, error) {
+			return nil, cause
+		}}
+		manager := NewRPCPluginManager(nil)
+		manager.plugins["publisher"] = rpcOperationPluginInfo("publisher", "2.3.4", "")
+		manager.connections["publisher"] = &pluginConnection{operation: client}
+
+		providers, diagnostics, err := manager.ListPluginSchemas(context.Background())
+
+		require.NoError(t, err)
+		require.Len(t, providers, 1)
+		assert.False(t, providers[0].MetadataAvailable)
+		require.Len(t, diagnostics, 1)
+		assert.Equal(t, "plugin_metadata_unavailable", string(diagnostics[0].Code))
+		assert.NotContains(t, diagnostics[0].Message, cause.message)
+		_, executeCalls := client.counts()
+		assert.Zero(t, executeCalls)
+	})
 }
 
 // TestRPCPluginManager_Execute_DelegatesToPlugin tests that Execute delegates to the correct plugin.

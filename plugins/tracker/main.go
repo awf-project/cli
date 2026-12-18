@@ -122,7 +122,7 @@ func (*trackerPlugin) GetOperationSchema(name string) (sdk.OperationMeta, bool) 
 	return schema, true
 }
 
-func validateTrackerInputs(name string, schema sdk.OperationMeta, inputs map[string]any) string {
+func validateTrackerInputs(name string, schema *sdk.OperationMeta, inputs map[string]any) string {
 	known := make(map[string]bool, len(schema.Inputs))
 	for i := range schema.Inputs {
 		field := &schema.Inputs[i]
@@ -184,7 +184,7 @@ func (p *trackerPlugin) HandleOperation(ctx context.Context, name string, inputs
 	if !ok {
 		return sdk.NewErrorResult("unknown tracker operation"), nil
 	}
-	if message := validateTrackerInputs(name, schema, inputs); message != "" {
+	if message := validateTrackerInputs(name, &schema, inputs); message != "" {
 		return sdk.NewErrorResult(message), nil
 	}
 	if p.host == nil {
@@ -238,7 +238,7 @@ func (p *trackerPlugin) HandleOperation(ctx context.Context, name string, inputs
 		return sdk.NewErrorResult("tracker adapter reported failure"), nil
 	}
 
-	outputs, badField := canonicalTrackerOutputs(schema, result.Data)
+	outputs, badField := canonicalTrackerOutputs(&schema, result.Data)
 	if badField != "" {
 		return sdk.NewErrorResult("malformed tracker adapter result: " + badField), nil
 	}
@@ -256,9 +256,10 @@ func isTrackerInteger(value any) bool {
 	}
 }
 
-func canonicalTrackerOutputs(schema sdk.OperationMeta, data map[string]any) (outputs map[string]any, badField string) {
+func canonicalTrackerOutputs(schema *sdk.OperationMeta, data map[string]any) (outputs map[string]any, badField string) {
 	outputs = make(map[string]any, len(schema.Outputs))
-	for _, field := range schema.Outputs {
+	for index := range schema.Outputs {
+		field := &schema.Outputs[index]
 		value := data[field.Name]
 		switch field.Name {
 		case "total":

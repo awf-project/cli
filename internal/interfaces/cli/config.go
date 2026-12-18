@@ -5,13 +5,16 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"github.com/awf-project/cli/internal/application"
 	"github.com/awf-project/cli/internal/domain/ports"
+	"github.com/awf-project/cli/internal/domain/schema"
 	"github.com/awf-project/cli/internal/infrastructure/agents"
 	"github.com/awf-project/cli/internal/infrastructure/analyzer"
 	"github.com/awf-project/cli/internal/infrastructure/expression"
+	infrastructurePlugin "github.com/awf-project/cli/internal/infrastructure/pluginmgr"
 	"github.com/awf-project/cli/internal/infrastructure/repository"
 	"github.com/awf-project/cli/internal/infrastructure/skills"
 	"github.com/awf-project/cli/internal/infrastructure/store"
@@ -76,6 +79,8 @@ type Config struct {
 	OtelExporter            string
 	OtelServiceName         string
 	Facade                  ports.WorkflowFacade // nil until wired via NewRootCommandWithFacade or main.go
+	SchemaFacade            ports.SchemaFacade
+	commandCleanup          func()
 }
 
 type facadeBuilder func(*Config) (ports.WorkflowFacade, func())
@@ -87,6 +92,12 @@ type validationFacadeBuilder func(*Config) (ports.WorkflowFacade, func(), error)
 type validationFacadeDependencies struct {
 	initPlugins func(context.Context, *Config, ports.Logger) (*PluginSystemResult, error)
 	openHistory func(string) (ports.HistoryStore, error)
+}
+
+type emptyPluginSchemaProvider struct{}
+
+func (emptyPluginSchemaProvider) ListPluginSchemas(context.Context) ([]schema.PluginSchema, []schema.Diagnostic, error) {
+	return []schema.PluginSchema{}, []schema.Diagnostic{}, nil
 }
 
 // DefaultConfig returns default configuration.
@@ -152,20 +163,53 @@ func newWorkflowRepositoryForIdentifier(identifier string) (repo *repository.Com
 	}), filepath.Base(cleaned)
 }
 
+// The resolver and service must use the same search paths. Only schema commands
+// supply a service logger; read commands still log through their dependencies.
+func newFacadeWorkflowService(
+	serviceLogger, logger ports.Logger,
+	operations ports.OperationProvider,
+	plugins *PluginSystemResult,
+) (*application.WorkflowService, *application.Resolver) {
+	repo := NewWorkflowRepository()
+	discoverer := workflowpkg.NewPackDiscovererAdapter(workflowPackSearchDirs())
+	service := application.NewWorkflowService(repo, nil, nil, serviceLogger, expression.NewExprValidator())
+	service.SetPackDiscoverer(discoverer)
+	service.SetTemplateAnalyzer(analyzer.NewInterpolationAnalyzer())
+	service.SetPluginOperationProvider(operations)
+	if plugins != nil && plugins.RPCManager != nil {
+		service.SetValidatorProvider(plugins.RPCManager.ValidatorProvider(0))
+		service.SetStepTypeProvider(plugins.RPCManager.StepTypeProvider(logger))
+	}
+	service.SetSkillRepository(skills.NewFilesystemSkillRepository(logger))
+	service.SetAgentPluginRegistry(agents.NewClaudePluginRegistry())
+	if plugins != nil && plugins.Service != nil {
+		service.SetPluginVersionLookup(plugins.Service)
+	}
+	return service, application.NewResolver(discoverer, repo)
+}
+
+func newReadAdapter(
+	history ports.HistoryStore,
+	logger ports.Logger,
+	operations ports.OperationProvider,
+	plugins *PluginSystemResult,
+) *application.Adapter {
+	service, resolver := newFacadeWorkflowService(nil, logger, operations, plugins)
+	return application.NewAdapter(
+		service,
+		&application.ExecutionService{},
+		application.NewHistoryService(history, logger),
+		resolver,
+		infraTranscript.NewNopRecorder(),
+		application.NewSessionRegistry(),
+	)
+}
+
 // buildFacade constructs the plugin-free facade used by ordinary read commands and
 // validate --skip-plugins. Execution paths build their own run-capable facade.
 func buildFacade(cfg *Config) (facade ports.WorkflowFacade, cleanup func()) {
 	noop := func() {}
 
-	repo := NewWorkflowRepository()
-	discoverer := workflowpkg.NewPackDiscovererAdapter(workflowPackSearchDirs())
-
-	workflowSvc := application.NewWorkflowService(repo, nil, nil, nil, expression.NewExprValidator())
-	workflowSvc.SetPackDiscoverer(discoverer)
-	workflowSvc.SetTemplateAnalyzer(analyzer.NewInterpolationAnalyzer())
-	// Wire the template-reference validation phase ({{error.*}} outside error hooks,
-	// forward references, unknown namespaces) so facade-routed `awf validate` keeps the
-	// full validation pipeline the legacy runValidate ran.
 	// Validate builtins against the same schemas and notification defaults used by execution.
 	logger := ports.NopLogger{}
 	projectCfg, configErr := loadProjectConfig(logger)
@@ -175,27 +219,11 @@ func buildFacade(cfg *Config) (facade ports.WorkflowFacade, cleanup func()) {
 	builtins := application.NewBuiltinOperationProvider(
 		logger, application.NotifyConfig{DefaultBackend: projectCfg.Notify.DefaultBackend},
 	)
-	workflowSvc.SetPluginOperationProvider(builtins)
-	workflowSvc.SetSkillRepository(skills.NewFilesystemSkillRepository(&cliLogger{silent: cfg.Quiet}))
-	workflowSvc.SetAgentPluginRegistry(agents.NewClaudePluginRegistry())
-
 	historyStore, err := store.NewSQLiteHistoryStore(filepath.Join(cfg.StoragePath, "history.db"))
 	if err != nil {
 		return nil, noop
 	}
-	historySvc := application.NewHistoryService(historyStore, &cliLogger{silent: cfg.Quiet})
-
-	resolver := application.NewResolver(discoverer, repo)
-
-	adapter := application.NewAdapter(
-		workflowSvc,
-		&application.ExecutionService{},
-		historySvc,
-		resolver,
-		infraTranscript.NewNopRecorder(),
-		application.NewSessionRegistry(),
-	)
-
+	adapter := newReadAdapter(historyStore, &cliLogger{silent: cfg.Quiet}, builtins, nil)
 	return adapter, func() { _ = historyStore.Close() }
 }
 
@@ -238,40 +266,96 @@ func buildValidationFacadeWithDependencies(cfg *Config, deps validationFacadeDep
 		return nil, noop, err
 	}
 
-	repo := NewWorkflowRepository()
-	discoverer := workflowpkg.NewPackDiscovererAdapter(workflowPackSearchDirs())
-	workflowSvc := application.NewWorkflowService(repo, nil, nil, nil, expression.NewExprValidator())
-	workflowSvc.SetPackDiscoverer(discoverer)
-	workflowSvc.SetTemplateAnalyzer(analyzer.NewInterpolationAnalyzer())
-	workflowSvc.SetPluginOperationProvider(buildValidationOperationProvider(
-		plugins.Service,
-		plugins.Manager,
-		logger,
-	))
-	if plugins.RPCManager != nil {
-		workflowSvc.SetValidatorProvider(plugins.RPCManager.ValidatorProvider(0))
-		workflowSvc.SetStepTypeProvider(plugins.RPCManager.StepTypeProvider(logger))
-	}
-	workflowSvc.SetSkillRepository(skills.NewFilesystemSkillRepository(logger))
-	workflowSvc.SetAgentPluginRegistry(agents.NewClaudePluginRegistry())
-	if plugins.Service != nil {
-		workflowSvc.SetPluginVersionLookup(plugins.Service)
-	}
-
-	adapter := application.NewAdapter(
-		workflowSvc,
-		&application.ExecutionService{},
-		application.NewHistoryService(historyStore, logger),
-		application.NewResolver(discoverer, repo),
-		infraTranscript.NewNopRecorder(),
-		application.NewSessionRegistry(),
-	)
-
+	operations := buildValidationOperationProvider(plugins.Service, plugins.Manager, logger)
+	adapter := newReadAdapter(historyStore, logger, operations, plugins)
 	cleanup := sync.OnceFunc(func() {
 		pluginCleanup()
 		_ = historyStore.Close()
 	})
 	return adapter, cleanup, nil
+}
+
+func buildSchemaFacade(
+	ctx context.Context,
+	cfg *Config,
+	logger ports.Logger,
+) (ports.SchemaFacade, func(), error) {
+	noop := func() {}
+	plugins, err := initSchemaPluginSystem(ctx, cfg, logger)
+	cleanup := noop
+	if plugins != nil && plugins.Cleanup != nil {
+		cleanup = sync.OnceFunc(plugins.Cleanup)
+	}
+	if err != nil {
+		cleanup()
+		return nil, cleanup, err
+	}
+
+	service, err := newCLISchemaService(cfg, logger, plugins)
+	if err != nil {
+		cleanup()
+		return nil, noop, err
+	}
+	return service, cleanup, nil
+}
+
+func newCLISchemaService(cfg *Config, logger ports.Logger, plugins *PluginSystemResult) (*application.SchemaService, error) {
+	catalog, err := repository.NewEmbeddedSchemaCatalogue(schemaHostVersion())
+	if err != nil {
+		return nil, err
+	}
+	operations := buildValidationOperationProvider(plugins.Service, discoveredOperationProvider(cfg, plugins), logger)
+	workflowService, _ := newFacadeWorkflowService(logger, logger, operations, plugins)
+	var pluginSchemas ports.PluginSchemaProvider = emptyPluginSchemaProvider{}
+	if plugins.RPCManager != nil {
+		pluginSchemas = plugins.RPCManager
+	}
+	return application.NewSchemaService(
+		catalog,
+		repository.NewYAMLWorkflowSchemaInterpreter(),
+		pluginSchemas,
+		repository.NewRawYAMLWorkflowRepository(),
+		workflowService,
+	)
+}
+
+func initSchemaPluginSystem(
+	ctx context.Context,
+	cfg *Config,
+	logger ports.Logger,
+) (*PluginSystemResult, error) {
+	if cfg.pluginSystemInitializer != nil {
+		return cfg.pluginSystemInitializer(ctx, cfg, logger)
+	}
+	result, err := infrastructurePlugin.InitSystem(
+		ctx,
+		getPluginSearchPaths(cfg),
+		infrastructurePlugin.PluginStateDirectory(cfg.StoragePath),
+		schemaHostVersion(),
+		logger,
+	)
+	if err != nil {
+		return nil, err
+	}
+	registerBuiltins(result.Service, Version)
+	plugins := &PluginSystemResult{
+		Service: result.Service, Manager: result.Manager, RPCManager: result.RPCManager,
+		StateStore: result.StateStore, Cleanup: result.Cleanup,
+	}
+	if result.EventBus != nil {
+		plugins.EventPublisher = result.EventBus
+	}
+	return plugins, nil
+}
+
+func schemaHostVersion() string {
+	if strings.HasPrefix(Version, "dev") || strings.Contains(Version, "dirty") {
+		return "0.14.0"
+	}
+	if strings.HasPrefix(effectiveCLIVersion(), "999.") {
+		return "0.14.0"
+	}
+	return Version
 }
 
 // BuildPromptPaths returns the prompt paths in priority order:

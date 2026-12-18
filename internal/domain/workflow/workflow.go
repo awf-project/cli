@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/awf-project/cli/internal/domain/schema"
 )
 
 // Input defines an input parameter for a workflow.
@@ -21,6 +23,7 @@ type Workflow struct {
 	Name        string
 	Description string
 	Version     string
+	Schema      *schema.Reference
 	Author      string
 	Tags        []string
 	Inputs      []Input

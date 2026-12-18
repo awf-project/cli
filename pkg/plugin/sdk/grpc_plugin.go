@@ -10,6 +10,7 @@ import (
 	goplugin "github.com/hashicorp/go-plugin"
 	"google.golang.org/grpc"
 
+	"github.com/awf-project/cli/internal/domain/pluginmodel"
 	pluginv1 "github.com/awf-project/cli/proto/plugin/v1"
 )
 
@@ -101,7 +102,11 @@ func (s *operationServiceServer) ListOperations(ctx context.Context, req *plugin
 	opNames := provider.Operations()
 	ops := make([]*pluginv1.OperationSchema, len(opNames))
 	for i, name := range opNames {
-		ops[i] = buildOperationSchema(name, schemaProvider)
+		schema, err := buildOperationSchema(name, schemaProvider)
+		if err != nil {
+			return nil, err
+		}
+		ops[i] = schema
 	}
 	return &pluginv1.ListOperationsResponse{
 		Operations: ops,
@@ -125,59 +130,149 @@ func (s *operationServiceServer) GetOperation(ctx context.Context, req *pluginv1
 	// Type assertion second value is bool, not error; errcheck false-positive.
 	schemaProvider, _ := s.impl.(OperationSchemaProvider) //nolint:errcheck // type assertion ok-form, not an error return
 	if slices.Contains(provider.Operations(), req.Name) {
+		schema, err := buildOperationSchema(req.Name, schemaProvider)
+		if err != nil {
+			return nil, err
+		}
 		return &pluginv1.GetOperationResponse{
-			Operation: buildOperationSchema(req.Name, schemaProvider),
+			Operation: schema,
 		}, nil
 	}
 
 	return nil, fmt.Errorf("operation %q not found", req.Name)
 }
 
-// buildOperationSchema constructs a proto OperationSchema for the given name.
-// If schemaProvider is non-nil and returns metadata for the name, the schema is
-// enriched with Description, Inputs, and Outputs; otherwise only Name is set.
-func buildOperationSchema(name string, sp OperationSchemaProvider) *pluginv1.OperationSchema {
+func buildOperationSchema(name string, sp OperationSchemaProvider) (*pluginv1.OperationSchema, error) {
 	schema := &pluginv1.OperationSchema{Name: name}
 	if sp == nil {
-		return schema
+		return schema, nil
 	}
 	meta, ok := sp.GetOperationSchema(name)
 	if !ok {
-		return schema
+		return schema, nil
 	}
+	inputs, err := metaInputsToProto(name, meta.Inputs)
+	if err != nil {
+		return nil, err
+	}
+	outputs, err := metaOutputsToProto(name, meta.Outputs)
+	if err != nil {
+		return nil, err
+	}
+	examples, err := marshalExamples(fmt.Sprintf("operation %q examples", name), meta.Examples)
+	if err != nil {
+		return nil, err
+	}
+
+	schema.MetadataAvailable = true
 	schema.Description = meta.Description
-	schema.Inputs = metaInputsToProto(meta.Inputs)
-	schema.Outputs = metaOutputsToProto(meta.Outputs)
-	return schema
+	schema.Inputs = inputs
+	schema.Outputs = outputs
+	schema.ExamplesAvailable = meta.ExamplesAvailable
+	schema.ExamplesJson = examples
+	schema.Deprecated = meta.Deprecated
+	schema.Replacement = meta.Replacement
+	return schema, nil
 }
 
-// metaInputsToProto converts []InputMeta to the repeated InputSchema proto type.
-func metaInputsToProto(inputs []InputMeta) []*pluginv1.InputSchema {
+func metaInputsToProto(operation string, inputs []InputMeta) ([]*pluginv1.InputSchema, error) {
+	if inputs == nil {
+		var result []*pluginv1.InputSchema
+		return result, nil
+	}
 	result := make([]*pluginv1.InputSchema, len(inputs))
-	for i, m := range inputs {
+	for i := range inputs {
+		m := &inputs[i]
+		path := fmt.Sprintf("operation %q input %q", operation, m.Name)
+		constraints, err := marshalConstraints(path+" constraints", m.Constraints)
+		if err != nil {
+			return nil, err
+		}
+		examples, err := marshalExamples(path+" examples", m.Examples)
+		if err != nil {
+			return nil, err
+		}
 		result[i] = &pluginv1.InputSchema{
-			Name:        m.Name,
-			Type:        m.Type,
-			Required:    m.Required,
-			Default:     m.Default,
-			Description: m.Description,
-			Validation:  m.Validation,
+			Name:                 m.Name,
+			Type:                 m.Type,
+			Required:             m.Required,
+			Default:              m.Default,
+			Description:          m.Description,
+			Validation:           m.Validation,
+			Constraints:          constraints,
+			ExamplesJson:         examples,
+			Deprecated:           m.Deprecated,
+			Replacement:          m.Replacement,
+			HasDefault:           m.HasDefault,
+			ConstraintsAvailable: m.ConstraintsAvailable,
+			ExamplesAvailable:    m.ExamplesAvailable,
 		}
 	}
-	return result
+	return result, nil
 }
 
-// metaOutputsToProto converts []OutputMeta to the repeated OutputSchema proto type.
-func metaOutputsToProto(outputs []OutputMeta) []*pluginv1.OutputSchema {
+func metaOutputsToProto(operation string, outputs []OutputMeta) ([]*pluginv1.OutputSchema, error) {
+	if outputs == nil {
+		var result []*pluginv1.OutputSchema
+		return result, nil
+	}
 	result := make([]*pluginv1.OutputSchema, len(outputs))
-	for i, m := range outputs {
+	for i := range outputs {
+		m := &outputs[i]
+		path := fmt.Sprintf("operation %q output %q", operation, m.Name)
+		constraints, err := marshalConstraints(path+" constraints", m.Constraints)
+		if err != nil {
+			return nil, err
+		}
+		examples, err := marshalExamples(path+" examples", m.Examples)
+		if err != nil {
+			return nil, err
+		}
 		result[i] = &pluginv1.OutputSchema{
-			Name:        m.Name,
-			Type:        m.Type,
-			Description: m.Description,
+			Name:                 m.Name,
+			Type:                 m.Type,
+			Description:          m.Description,
+			Constraints:          constraints,
+			ExamplesJson:         examples,
+			Deprecated:           m.Deprecated,
+			Replacement:          m.Replacement,
+			ConstraintsAvailable: m.ConstraintsAvailable,
+			ExamplesAvailable:    m.ExamplesAvailable,
 		}
 	}
-	return result
+	return result, nil
+}
+
+func marshalConstraints(path string, constraints []ConstraintMeta) ([]*pluginv1.Constraint, error) {
+	if constraints == nil {
+		var result []*pluginv1.Constraint
+		return result, nil
+	}
+	result := make([]*pluginv1.Constraint, len(constraints))
+	for i := range constraints {
+		encoded, err := json.Marshal(constraints[i].Value)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", path, pluginmodel.ErrInvalidAuthoringConstraint)
+		}
+		result[i] = &pluginv1.Constraint{Name: constraints[i].Name, CanonicalJsonValue: encoded}
+	}
+	return result, nil
+}
+
+func marshalExamples[T any](path string, examples []T) ([][]byte, error) {
+	if examples == nil {
+		var result [][]byte
+		return result, nil
+	}
+	result := make([][]byte, len(examples))
+	for i := range examples {
+		encoded, err := json.Marshal(examples[i])
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", path, pluginmodel.ErrInvalidAuthoringExample)
+		}
+		result[i] = encoded
+	}
+	return result, nil
 }
 
 // Execute executes an operation on the plugin.

@@ -56,7 +56,7 @@ type OperationProvider interface {
 // OperationSchemaProvider is an OPTIONAL interface a plugin may implement in
 // addition to OperationProvider. When implemented, the gRPC server bridge uses
 // GetOperationSchema(name) to populate the wire-level OperationSchema's
-// Description, Inputs, and Outputs fields. Plugins that do NOT implement it
+// authoring metadata fields. Plugins that do NOT implement it
 // continue to expose name-only schemas (unchanged behavior — full backwards
 // compatibility is preserved).
 //
@@ -72,34 +72,60 @@ type OperationSchemaProvider interface {
 
 // OperationMeta is the SDK-side representation of the optional fields in an
 // operation schema. It is the counterpart of pluginv1.OperationSchema's
-// Description, Inputs, and Outputs fields.
+// authoring metadata fields.
 //
-// Hosts must treat an empty Description, empty Inputs slice, and empty Outputs
-// slice as "not declared" rather than "explicitly empty", because a plugin that
-// does not implement OperationSchemaProvider will always produce zero values.
+// MetadataAvailable distinguishes a published (possibly empty) schema from a
+// legacy name-only operation. The bridge also treats a successful
+// GetOperationSchema lookup as published metadata so existing schema providers
+// remain source-compatible.
 type OperationMeta struct {
-	Description string
-	Inputs      []InputMeta
-	Outputs     []OutputMeta
+	MetadataAvailable bool
+	Description       string
+	Inputs            []InputMeta
+	Outputs           []OutputMeta
+	ExamplesAvailable bool
+	Examples          []map[string]any
+	Deprecated        bool
+	Replacement       string
+}
+
+// ConstraintMeta describes a named authoring constraint. Value must be
+// representable as canonical JSON.
+type ConstraintMeta struct {
+	Name  string
+	Value any
 }
 
 // InputMeta describes a single input parameter for an operation.
 // Type must be one of the InputType* constants (string, integer, boolean,
 // array, object). Default is serialized as a string per the proto contract.
 type InputMeta struct {
-	Name        string
-	Type        string // InputTypeString | InputTypeInteger | InputTypeBoolean | InputTypeArray | InputTypeObject
-	Required    bool
-	Default     string // serialized as string per proto contract
-	Description string
-	Validation  string // "url" | "email" | ""
+	Name                 string
+	Type                 string // InputTypeString | InputTypeInteger | InputTypeBoolean | InputTypeArray | InputTypeObject
+	Required             bool
+	Default              string // serialized as canonical JSON per proto contract
+	Description          string
+	Validation           string // "url" | "email" | ""
+	HasDefault           bool
+	ConstraintsAvailable bool
+	Constraints          []ConstraintMeta
+	ExamplesAvailable    bool
+	Examples             []any
+	Deprecated           bool
+	Replacement          string
 }
 
 // OutputMeta describes a single output field produced by an operation.
 type OutputMeta struct {
-	Name        string
-	Type        string // optional — same values as InputMeta.Type, or ""
-	Description string
+	Name                 string
+	Type                 string // optional — same values as InputMeta.Type, or ""
+	Description          string
+	ConstraintsAvailable bool
+	Constraints          []ConstraintMeta
+	ExamplesAvailable    bool
+	Examples             []any
+	Deprecated           bool
+	Replacement          string
 }
 
 // BasePlugin provides a minimal implementation for embedding in plugins.
@@ -129,7 +155,8 @@ func (p *BasePlugin) Patterns() []string {
 }
 
 func (p *BasePlugin) HandleEvent(_ context.Context, _ Event) ([]Event, error) { //nolint:gocritic // hugeParam: interface constraint, Event cannot be a pointer here
-	return nil, nil
+	var emitted []Event
+	return emitted, nil
 }
 
 type OperationResult struct {

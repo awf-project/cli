@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 
 	"github.com/awf-project/cli/pkg/plugin/sdk"
 )
@@ -26,6 +27,9 @@ func (p *DatabasePlugin) StepTypes() []sdk.StepTypeInfo {
 }
 
 func (p *DatabasePlugin) ExecuteStep(ctx context.Context, req sdk.StepExecuteRequest) (sdk.StepExecuteResult, error) {
+	if query, ok := sdk.GetString(req.Config, "query"); !ok || query == "" {
+		return sdk.StepExecuteResult{}, errors.New("query is required")
+	}
 	// Simulate successful database operation
 	output := "Query executed successfully"
 

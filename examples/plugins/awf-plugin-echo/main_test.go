@@ -276,3 +276,35 @@ func readEchoDemoWorkflow(t *testing.T) echoDemoWorkflow {
 	require.NoError(t, yaml.Unmarshal(source, &demo))
 	return demo
 }
+
+func TestAuthoringMatchesRuntime(t *testing.T) {
+	data, err := os.ReadFile("plugin.yaml")
+	require.NoError(t, err)
+	var manifest struct {
+		Authoring string `yaml:"authoring"`
+	}
+	require.NoError(t, yaml.Unmarshal(data, &manifest))
+	meta, err := sdk.ParseAuthoringMetadata([]byte(manifest.Authoring))
+	require.NoError(t, err)
+	forms, err := meta.Forms("operations")
+	require.NoError(t, err)
+	plugin := newTestEchoPlugin()
+	require.Len(t, forms, len(plugin.Operations()))
+	for i := range forms {
+		form := &forms[i]
+		live, ok := plugin.GetOperationSchema(form.Name)
+		require.True(t, ok)
+		require.Equal(t, live.Description, form.Description)
+		require.Len(t, form.Inputs, len(live.Inputs))
+		for j := range live.Inputs {
+			input := &live.Inputs[j]
+			require.Equal(t, input.Type, form.Inputs[input.Name].Type)
+			require.Equal(t, input.Required, form.Inputs[input.Name].Required)
+		}
+		require.Len(t, form.Outputs, len(live.Outputs))
+		for j := range live.Outputs {
+			output := &live.Outputs[j]
+			require.Equal(t, output.Type, form.Outputs[output.Name].Type)
+		}
+	}
+}

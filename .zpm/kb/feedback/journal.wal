@@ -102,3 +102,15 @@
 {"ts":1797261933,"op":"assert","clause":"trigger('reuse_plugin_aware_interactive_workflow_service','',project)"}
 {"ts":1797261934,"op":"assert","clause":"rule('test_public_cli_prerequisite_enforcement',test,'Always test public CLI prerequisite enforcement with isolated marker-file workflows and a real locally installed plugin fixture.',high,'implement')"}
 {"ts":1797261934,"op":"assert","clause":"trigger('test_public_cli_prerequisite_enforcement','',project)"}
+{"ts":1797467145,"op":"assert","clause":"rule('preserve_workflow_schema_version_independence',architecture,'Always keep workflow version identity independent from schema-version references during YAML mapping, validation, and migration.',high,'implement')"}
+{"ts":1797467145,"op":"assert","clause":"trigger('preserve_workflow_schema_version_independence','',project)"}
+{"ts":1797467145,"op":"assert","clause":"rule('use_explicit_schema_compatibility_mappings',architecture,'Always represent schema compatibility with explicit version mappings, including pre-schema releases and adjacent workflow versions.',high,'implement')"}
+{"ts":1797467146,"op":"assert","clause":"trigger('use_explicit_schema_compatibility_mappings','',project)"}
+{"ts":1797467146,"op":"assert","clause":"rule('preserve_raw_workflow_revision_identity',pitfall,'Always preserve raw workflow document revision identity and presentation when loading, saving, or migrating workflows.',high,'implement')"}
+{"ts":1797467146,"op":"assert","clause":"trigger('preserve_raw_workflow_revision_identity','',project)"}
+{"ts":1797467147,"op":"assert","clause":"rule('keep_historical_schema_artifacts_immutable',architecture,'Always keep historical schema artifacts immutable and embedded, while generating current schema metadata deterministically from domain definitions.',high,'implement')"}
+{"ts":1797467147,"op":"assert","clause":"trigger('keep_historical_schema_artifacts_immutable','',project)"}
+{"ts":1797467147,"op":"assert","clause":"rule('preserve_legacy_plugin_schema_compatibility',pitfall,'Always preserve compatibility with legacy name-only plugin manifests and schema transport when enriching plugin operation metadata.',high,'implement')"}
+{"ts":1797467147,"op":"assert","clause":"trigger('preserve_legacy_plugin_schema_compatibility','',project)"}
+{"ts":1797467148,"op":"assert","clause":"rule('register_new_packages_in_architecture_lint',architecture,'Always register new domain and infrastructure packages in architecture lint with explicit inward dependency rules.',high,'implement')"}
+{"ts":1797467149,"op":"assert","clause":"trigger('register_new_packages_in_architecture_lint','',project)"}

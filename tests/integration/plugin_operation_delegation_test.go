@@ -41,6 +41,7 @@ const (
 	delegationFixtureRoleAdapterB delegationFixtureRole = "adapter-b"
 	delegationFixtureRoleObserver delegationFixtureRole = "observer"
 	delegationFixtureRoleLegacy   delegationFixtureRole = "legacy"
+	delegationFixtureRoleSchema   delegationFixtureRole = "schema-metadata"
 )
 
 const (
@@ -314,7 +315,8 @@ func TestMain(m *testing.M) {
 			delegationFixtureRoleTarget,
 			delegationFixtureRoleAdapterA,
 			delegationFixtureRoleAdapterB,
-			delegationFixtureRoleObserver:
+			delegationFixtureRoleObserver,
+			delegationFixtureRoleSchema:
 			plugin = newDelegationFixturePlugin(role)
 		case delegationFixtureRoleTrackerFake:
 			plugin = newDelegationFixturePlugin(role)
@@ -735,9 +737,43 @@ func (p *delegationFixturePlugin) Operations() []string {
 		return []string{"echo", "reenter"}
 	case delegationFixtureRoleAdapterB:
 		return []string{"echo"}
+	case delegationFixtureRoleSchema:
+		return []string{"publish"}
 	default:
 		return nil
 	}
+}
+
+func (p *delegationFixturePlugin) GetOperationSchema(name string) (sdk.OperationMeta, bool) {
+	if p.role != delegationFixtureRoleSchema || name != "publish" {
+		return sdk.OperationMeta{}, false
+	}
+	return sdk.OperationMeta{
+		MetadataAvailable: true,
+		Description:       "Publish a document",
+		Inputs: []sdk.InputMeta{
+			{
+				Name:        "title",
+				Type:        sdk.InputTypeString,
+				Required:    true,
+				Description: "Document title",
+			},
+			{
+				Name:              "channel",
+				Type:              sdk.InputTypeString,
+				Description:       "Optional destination",
+				HasDefault:        true,
+				Default:           `"general"`,
+				ExamplesAvailable: true,
+				Examples:          []any{"general", "releases"},
+			},
+		},
+		Outputs: []sdk.OutputMeta{{
+			Name:        "document_id",
+			Type:        sdk.InputTypeString,
+			Description: "Published document identity",
+		}},
+	}, true
 }
 
 func (p *delegationFixturePlugin) HandleOperation(

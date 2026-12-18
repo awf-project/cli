@@ -6,3 +6,70 @@ author: AWF Project
 license: MIT
 capabilities:
   - step_types
+authoring: |
+  {
+    "protocol": 1,
+    "workflow_versions": [
+      "1.2.0"
+    ],
+    "capabilities": {
+      "step_types": [
+        {
+          "name": "query",
+          "description": "Simulate a database query.",
+          "inputs": {
+            "query": {
+              "type": "string",
+              "required": true,
+              "description": "SQL statement for the simulation."
+            },
+            "connection": {
+              "type": "string",
+              "secret": true
+            }
+          },
+          "outputs": {
+            "rows_affected": {
+              "type": "integer"
+            },
+            "timestamp": {
+              "type": "string"
+            }
+          },
+          "examples": [
+            {
+              "query": "SELECT 1"
+            }
+          ]
+        },
+        {
+          "name": "execute",
+          "description": "Simulate a database execute.",
+          "inputs": {
+            "query": {
+              "type": "string",
+              "required": true,
+              "description": "SQL statement for the simulation."
+            },
+            "connection": {
+              "type": "string",
+              "secret": true
+            }
+          },
+          "outputs": {
+            "rows_affected": {
+              "type": "integer"
+            },
+            "timestamp": {
+              "type": "string"
+            }
+          },
+          "examples": [
+            {
+              "query": "SELECT 1"
+            }
+          ]
+        }
+      ]
+    }
+  }

@@ -91,7 +91,6 @@ func newRootCommandWithBuilders(
 	buildValidation validationFacadeBuilder,
 ) (cmd *cobra.Command, cleanup func()) {
 	var facadeCleanup func()
-	var cleanupOnce sync.Once
 	releaseFacade := func() {
 		if facadeCleanup == nil {
 			return
@@ -100,6 +99,8 @@ func newRootCommandWithBuilders(
 		facadeCleanup = nil
 		release()
 	}
+	commandCleanup := sync.OnceFunc(releaseFacade)
+	cfg.commandCleanup = commandCleanup
 
 	cmd = &cobra.Command{
 		Use:   "awf",
@@ -152,6 +153,8 @@ Examples:
 	cmd.AddCommand(newResumeListCommand(cfg))
 	cmd.AddCommand(newStatusCommand(cfg))
 	cmd.AddCommand(newValidateCommand(cfg))
+	cmd.AddCommand(newSchemaCommand(cfg))
+	cmd.AddCommand(newMigrateCommand(cfg))
 	cmd.AddCommand(newHistoryCommand(cfg))
 	cmd.AddCommand(newPluginCommand(cfg))
 	cmd.AddCommand(newWorkflowCommand(cfg))
@@ -164,7 +167,7 @@ Examples:
 	cmd.AddCommand(newMCPServeCommand(Deps{}))
 	cmd.AddCommand(newACPServeCommand(Deps{}))
 
-	return cmd, func() { cleanupOnce.Do(releaseFacade) }
+	return cmd, commandCleanup
 }
 
 func newRootCommandWithConfig(cfg *Config, autoFacade bool) (cmd *cobra.Command, cleanup func()) {
@@ -207,6 +210,34 @@ func initializeCommandFacade(
 	buildValidation validationFacadeBuilder,
 	setCleanup func(func()),
 ) error {
+	// Catalog discovery initializes plugins only when explicitly requested.
+	if cmd.Annotations[annotationStepCatalog] == "true" {
+		return nil
+	}
+	if cmd.Annotations[annotationSchemaDiscovery] == "true" {
+		if cfg.SchemaFacade != nil {
+			return nil
+		}
+		logger := &cliLogger{
+			formatter: ui.NewFormatter(cmd.ErrOrStderr(), ui.FormatOptions{
+				Verbose: cfg.Verbose,
+				Quiet:   cfg.Quiet,
+				NoColor: cfg.NoColor,
+			}),
+			verbose: cfg.Verbose,
+			silent:  true,
+		}
+		facade, cleanup, err := buildSchemaFacade(cmd.Context(), cfg, logger)
+		if err != nil {
+			if cleanup != nil {
+				cleanup()
+			}
+			return fmt.Errorf("initialize schema facade: %w", err)
+		}
+		cfg.SchemaFacade = facade
+		setCleanup(cleanup)
+		return nil
+	}
 	if !autoFacade || cfg.Facade != nil {
 		return nil
 	}

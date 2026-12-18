@@ -1,11 +1,129 @@
 package errors_test
 
 import (
+	"context"
+	stderrors "errors"
+	"os"
+	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/awf-project/cli/internal/domain/errors"
+	"github.com/awf-project/cli/internal/domain/ports"
+	"github.com/awf-project/cli/internal/domain/schema"
+	"github.com/awf-project/cli/internal/domain/workflow"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+type schemaPortFake struct{}
+
+func (*schemaPortFake) ListSchemas(context.Context) ([]schema.Artifact, error) {
+	return nil, nil
+}
+
+func (*schemaPortFake) GetSchema(context.Context, schema.Reference) (schema.Artifact, error) {
+	return schema.Artifact{}, nil
+}
+
+func (*schemaPortFake) ListPluginSchemas(context.Context) ([]schema.PluginSchema, []schema.Diagnostic, error) {
+	return nil, nil, nil
+}
+
+func (*schemaPortFake) OpenRawWorkflow(context.Context, string) (schema.RawWorkflow, error) {
+	return schema.RawWorkflow{}, nil
+}
+
+func (*schemaPortFake) RenderMigration(
+	context.Context,
+	schema.RawWorkflow,
+	[]schema.Edit,
+) (schema.MigrationPreview, error) {
+	return schema.MigrationPreview{}, nil
+}
+
+func (*schemaPortFake) CompareAndSave(
+	context.Context,
+	string,
+	schema.Revision,
+	[]byte,
+) (schema.Revision, error) {
+	return "", nil
+}
+
+func (*schemaPortFake) OpenWorkflow(
+	context.Context,
+	ports.SchemaOpenRequest,
+) (ports.SchemaOpenResult, error) {
+	return ports.SchemaOpenResult{}, nil
+}
+
+func (*schemaPortFake) PreviewMigration(
+	context.Context,
+	ports.MigrationPreviewRequest,
+) (schema.MigrationPreview, error) {
+	return schema.MigrationPreview{}, nil
+}
+
+func (*schemaPortFake) SaveMigration(
+	context.Context,
+	ports.MigrationSaveRequest,
+) (ports.MigrationSaveResult, error) {
+	return ports.MigrationSaveResult{}, nil
+}
+
+type workflowSchemaInterpreterFake func(
+	context.Context,
+	schema.Artifact,
+	string,
+	[]byte,
+) (*workflow.Workflow, []schema.Diagnostic, error)
+
+func (fake workflowSchemaInterpreterFake) ValidateAndDecodeWorkflow(
+	ctx context.Context,
+	artifact schema.Artifact,
+	path string,
+	source []byte,
+) (*workflow.Workflow, []schema.Diagnostic, error) {
+	return fake(ctx, artifact, path, source)
+}
+
+func interpretBeforeSemanticValidation(
+	ctx context.Context,
+	interpreter ports.WorkflowSchemaInterpreter,
+	artifact schema.Artifact,
+	path string,
+	source []byte,
+	validateSemantic func(*workflow.Workflow),
+) (*workflow.Workflow, []schema.Diagnostic, error) {
+	decoded, diagnostics, err := interpreter.ValidateAndDecodeWorkflow(ctx, artifact, path, source)
+	if err != nil {
+		return decoded, diagnostics, err
+	}
+	for _, diagnostic := range diagnostics {
+		if diagnostic.Severity == schema.SeverityError {
+			return decoded, diagnostics, nil
+		}
+	}
+	validateSemantic(decoded)
+	return decoded, diagnostics, nil
+}
+
+var (
+	_ ports.SchemaCatalogue           = (*schemaPortFake)(nil)
+	_ ports.PluginSchemaProvider      = (*schemaPortFake)(nil)
+	_ ports.RawWorkflowRepository     = (*schemaPortFake)(nil)
+	_ ports.SchemaFacade              = (*schemaPortFake)(nil)
+	_ ports.WorkflowSchemaInterpreter = workflowSchemaInterpreterFake(nil)
+)
+
+type schemaTaxonomyCause struct {
+	kind string
+}
+
+func (cause *schemaTaxonomyCause) Error() string {
+	return cause.kind
+}
 
 func TestErrorCodeConstants_USER_Category(t *testing.T) {
 	tests := []struct {
@@ -1152,4 +1270,223 @@ func TestDelegationErrorCodesAreStable(t *testing.T) {
 	}
 
 	assert.Equal(t, "EXECUTION.PLUGIN.DISABLED", string(errors.ErrorCodeExecutionPluginDisabled))
+}
+
+func TestSchemaErrorCodesPreserveExitTaxonomy(t *testing.T) {
+	current := mustSchemaReference(t, "1.0.0")
+	target := mustSchemaReference(t, "2.0.0")
+	revision := schema.NewRevision([]byte("workflow source"))
+	cleanedPath := filepath.Clean("/workspace/./workflow.yaml")
+
+	t.Run("interpreter boundary preserves exact inputs and diagnostics", func(t *testing.T) {
+		artifact, artifactErr := schema.NewArtifact(current, "0.13.1", []byte(`{"type":"object"}`))
+		require.NoError(t, artifactErr)
+
+		path := filepath.Clean("/workspace/workflow.yaml")
+		source := []byte("schema:\n  version: 1.0.0\n")
+		decodedWorkflow := &workflow.Workflow{Name: "decoded"}
+		diagnostics := []schema.Diagnostic{
+			{
+				Path: "schema.version", Severity: schema.SeverityWarning,
+				Code: schema.DiagnosticCode("schema_deprecated"), Message: "schema is deprecated",
+				ManualAction: "migrate to 2.0.0",
+			},
+			{
+				Path: "states.deploy.operation", Severity: schema.SeverityError,
+				Code: schema.DiagnosticCode("schema_operation_invalid"), Message: "operation is not available",
+				ManualAction: "select an available operation",
+			},
+		}
+
+		interpreterCalls := 0
+		interpreter := workflowSchemaInterpreterFake(func(
+			_ context.Context,
+			gotArtifact schema.Artifact,
+			gotPath string,
+			gotSource []byte,
+		) (*workflow.Workflow, []schema.Diagnostic, error) {
+			interpreterCalls++
+			assert.Equal(t, artifact, gotArtifact)
+			assert.Equal(t, path, gotPath)
+			assert.Equal(t, source, gotSource)
+			return decodedWorkflow, diagnostics, nil
+		})
+
+		semanticCalls := 0
+		decoded, gotDiagnostics, err := interpretBeforeSemanticValidation(
+			context.Background(), interpreter, artifact, path, source,
+			func(*workflow.Workflow) { semanticCalls++ },
+		)
+
+		require.NoError(t, err)
+		assert.Same(t, decodedWorkflow, decoded)
+		assert.Equal(t, diagnostics, gotDiagnostics)
+		assert.Equal(t, 1, interpreterCalls)
+		assert.Zero(t, semanticCalls, "artifact-invalid workflows must not reach semantic validation")
+	})
+
+	for _, failure := range []struct {
+		name string
+		err  error
+	}{
+		{name: "parser failure", err: stderrors.New("parse artifact")},
+		{name: "adapter failure", err: stderrors.New("decode workflow")},
+	} {
+		t.Run(failure.name+" remains an error", func(t *testing.T) {
+			interpreter := workflowSchemaInterpreterFake(func(
+				context.Context,
+				schema.Artifact,
+				string,
+				[]byte,
+			) (*workflow.Workflow, []schema.Diagnostic, error) {
+				return nil, nil, failure.err
+			})
+
+			semanticCalls := 0
+			_, _, err := interpretBeforeSemanticValidation(
+				context.Background(), interpreter, schema.Artifact{}, "workflow.yaml", nil,
+				func(*workflow.Workflow) { semanticCalls++ },
+			)
+
+			require.ErrorIs(t, err, failure.err)
+			assert.Zero(t, semanticCalls)
+		})
+	}
+
+	invalidReference := &schema.InvalidReferenceError{ID: schema.WorkflowSchemaID, Version: "latest", Reason: "version must be exact"}
+	unsupportedVersion := &schema.UnsupportedVersionError{Reference: target, Supported: []schema.Reference{current}}
+	ambiguousVersion := &schema.AmbiguousVersionError{Candidates: []schema.Reference{current, target}}
+	migrationUnavailable := &schema.MigrationUnavailableError{Source: current, Target: target}
+	manualResolution := &schema.ManualResolutionError{Diagnostic: schema.Diagnostic{
+		Path: "states.deploy.operation", Severity: schema.SeverityError,
+		Code: schema.DiagnosticCode("schema_manual_resolution_required"),
+	}}
+	pluginMetadataMissing := &schemaTaxonomyCause{kind: "plugin metadata missing"}
+	pluginMetadataInvalid := &schemaTaxonomyCause{kind: "plugin metadata invalid"}
+	pluginMetadataIncompatible := &schemaTaxonomyCause{kind: "plugin metadata incompatible"}
+	staleRevision := &schema.StaleRevisionError{Expected: revision, Actual: schema.NewRevision([]byte("changed source"))}
+	invalidTargetSchema := &workflow.ValidationError{
+		Level: workflow.ValidationLevelError, Code: workflow.ErrSchemaUnsupportedVersion,
+		Path: "schema.version", Message: "migrated draft does not match the target schema",
+	}
+	readFailure := &os.PathError{Op: "open", Path: cleanedPath, Err: os.ErrNotExist}
+	writeFailure := &os.PathError{Op: "write", Path: cleanedPath, Err: os.ErrInvalid}
+	permissionFailure := &os.PathError{Op: "open", Path: cleanedPath, Err: os.ErrPermission}
+
+	tests := []struct {
+		name     string
+		code     errors.ErrorCode
+		wantCode string
+		exitCode int
+		details  map[string]any
+		cause    error
+		asTarget func() any
+	}{
+		{
+			name: "invalid_reference", code: errors.ErrorCodeUserSchemaInvalidReference,
+			wantCode: "USER.SCHEMA.INVALID_REFERENCE", exitCode: 1,
+			details: map[string]any{"schema_id": schema.WorkflowSchemaID, "schema_version": "latest"},
+			cause:   invalidReference, asTarget: func() any { return new(*schema.InvalidReferenceError) },
+		},
+		{
+			name: "unsupported_version", code: errors.ErrorCodeUserSchemaUnsupportedVersion,
+			wantCode: "USER.SCHEMA.UNSUPPORTED_VERSION", exitCode: 1,
+			details: map[string]any{"schema_id": schema.WorkflowSchemaID, "schema_version": target.Version.String()},
+			cause:   unsupportedVersion, asTarget: func() any { return new(*schema.UnsupportedVersionError) },
+		},
+		{
+			name: "ambiguous_version", code: errors.ErrorCodeUserSchemaAmbiguousVersion,
+			wantCode: "USER.SCHEMA.AMBIGUOUS_VERSION", exitCode: 1,
+			details: map[string]any{"schema_id": schema.WorkflowSchemaID},
+			cause:   ambiguousVersion, asTarget: func() any { return new(*schema.AmbiguousVersionError) },
+		},
+		{
+			name: "migration_unavailable", code: errors.ErrorCodeUserSchemaMigrationUnavailable,
+			wantCode: "USER.SCHEMA.MIGRATION_UNAVAILABLE", exitCode: 1,
+			details: map[string]any{"schema_id": schema.WorkflowSchemaID, "schema_version": target.Version.String()},
+			cause:   migrationUnavailable, asTarget: func() any { return new(*schema.MigrationUnavailableError) },
+		},
+		{
+			name: "manual_resolution", code: errors.ErrorCodeUserSchemaManualResolutionRequired,
+			wantCode: "USER.SCHEMA.MANUAL_RESOLUTION_REQUIRED", exitCode: 1,
+			details: map[string]any{"diagnostic_code": "schema_manual_resolution_required", "diagnostic_path": "states.deploy.operation"},
+			cause:   manualResolution, asTarget: func() any { return new(*schema.ManualResolutionError) },
+		},
+		{
+			name: "plugin_metadata_missing", code: errors.ErrorCodeUserSchemaPluginMetadataMissing,
+			wantCode: "USER.SCHEMA.PLUGIN_METADATA_MISSING", exitCode: 1,
+			details: map[string]any{"plugin": "release"},
+			cause:   pluginMetadataMissing, asTarget: func() any { return new(*schemaTaxonomyCause) },
+		},
+		{
+			name: "plugin_metadata_invalid", code: errors.ErrorCodeUserSchemaPluginMetadataInvalid,
+			wantCode: "USER.SCHEMA.PLUGIN_METADATA_INVALID", exitCode: 1,
+			details: map[string]any{"plugin": "release"},
+			cause:   pluginMetadataInvalid, asTarget: func() any { return new(*schemaTaxonomyCause) },
+		},
+		{
+			name: "plugin_metadata_incompatible", code: errors.ErrorCodeUserSchemaPluginMetadataIncompatible,
+			wantCode: "USER.SCHEMA.PLUGIN_METADATA_INCOMPATIBLE", exitCode: 1,
+			details: map[string]any{"plugin": "release", "schema_version": target.Version.String()},
+			cause:   pluginMetadataIncompatible, asTarget: func() any { return new(*schemaTaxonomyCause) },
+		},
+		{
+			name: "stale_revision", code: errors.ErrorCodeUserSchemaStaleRevision,
+			wantCode: "USER.SCHEMA.STALE_REVISION", exitCode: 1,
+			details: map[string]any{"path": cleanedPath, "revision": string(revision), "operation": "compare_and_save"},
+			cause:   staleRevision, asTarget: func() any { return new(*schema.StaleRevisionError) },
+		},
+		{
+			name: "invalid_target_schema", code: errors.ErrorCodeWorkflowValidationInvalidSchema,
+			wantCode: "WORKFLOW.VALIDATION.INVALID_SCHEMA", exitCode: 2,
+			details: map[string]any{"diagnostic_code": string(workflow.ErrSchemaUnsupportedVersion), "diagnostic_path": "schema.version"},
+			cause:   invalidTargetSchema, asTarget: func() any { return new(*workflow.ValidationError) },
+		},
+		{
+			name: "io_read", code: errors.ErrorCodeSystemIOReadFailed,
+			wantCode: "SYSTEM.IO.READ_FAILED", exitCode: 4,
+			details: map[string]any{"path": cleanedPath, "operation": "open"},
+			cause:   readFailure, asTarget: func() any { return new(*os.PathError) },
+		},
+		{
+			name: "io_write", code: errors.ErrorCodeSystemIOWriteFailed,
+			wantCode: "SYSTEM.IO.WRITE_FAILED", exitCode: 4,
+			details: map[string]any{"path": cleanedPath, "operation": "write"},
+			cause:   writeFailure, asTarget: func() any { return new(*os.PathError) },
+		},
+		{
+			name: "io_permission", code: errors.ErrorCodeSystemIOPermissionDenied,
+			wantCode: "SYSTEM.IO.PERMISSION_DENIED", exitCode: 4,
+			details: map[string]any{"path": cleanedPath, "operation": "open"},
+			cause:   permissionFailure, asTarget: func() any { return new(*os.PathError) },
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			structured := errors.NewStructuredError(tt.code, tt.name, tt.details, tt.cause)
+
+			assert.Equal(t, tt.code, structured.Code)
+			assert.Equal(t, tt.wantCode, string(structured.Code))
+			assert.Equal(t, tt.exitCode, structured.ExitCode())
+			assert.Equal(t, tt.details, structured.Details)
+			for _, forbidden := range []string{"raw", "source", "bytes", "draft", "diff", "defaults", "examples", "plugin_configuration"} {
+				assert.NotContains(t, structured.Details, forbidden)
+			}
+			assert.True(t, stderrors.Is(structured, tt.cause))
+
+			target := tt.asTarget()
+			require.True(t, stderrors.As(structured, target))
+			actual := reflect.ValueOf(target).Elem().Interface().(error)
+			assert.Same(t, tt.cause, actual)
+		})
+	}
+}
+
+func mustSchemaReference(t *testing.T, version string) schema.Reference {
+	t.Helper()
+
+	reference, err := schema.ParseReference(schema.WorkflowSchemaID, version)
+	require.NoError(t, err)
+	return reference
 }

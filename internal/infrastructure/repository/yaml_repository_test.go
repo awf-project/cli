@@ -6,13 +6,225 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	domerrors "github.com/awf-project/cli/internal/domain/errors"
+	"github.com/awf-project/cli/internal/domain/schema"
 	"github.com/awf-project/cli/internal/domain/workflow"
 )
 
 const fixturesPath = "../../../tests/fixtures/workflows"
+
+type malformedSchemaReferenceCase struct {
+	name        string
+	schemaYAML  string
+	wantPaths   []string
+	wantCodes   []schema.DiagnosticCode
+	wantReasons []string
+}
+
+func TestYAMLRepositoryReportsMalformedSchemaReference(t *testing.T) {
+	tests := []malformedSchemaReferenceCase{
+		{
+			name:        "present empty",
+			schemaYAML:  "schema: {}\n",
+			wantPaths:   []string{"schema.id", "schema.version"},
+			wantCodes:   []schema.DiagnosticCode{"schema_reference_empty", "schema_reference_empty"},
+			wantReasons: []string{"schema ID is empty", "schema version is empty"},
+		},
+		{
+			name:        "empty ID",
+			schemaYAML:  "schema:\n  id: ''\n  version: 1.2.3\n",
+			wantPaths:   []string{"schema.id"},
+			wantCodes:   []schema.DiagnosticCode{"schema_reference_empty"},
+			wantReasons: []string{"schema ID is empty"},
+		},
+		{
+			name:        "empty version",
+			schemaYAML:  "schema:\n  id: awf.workflow\n  version: ''\n",
+			wantPaths:   []string{"schema.version"},
+			wantCodes:   []schema.DiagnosticCode{"schema_reference_empty"},
+			wantReasons: []string{"schema version is empty"},
+		},
+		{
+			name:        "malformed version",
+			schemaYAML:  "schema:\n  id: awf.workflow\n  version: not-semver-canary\n",
+			wantPaths:   []string{"schema.version"},
+			wantCodes:   []schema.DiagnosticCode{"schema_reference_malformed"},
+			wantReasons: []string{"schema version is not valid semantic version syntax"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assertMalformedSchemaReference(t, tt)
+		})
+	}
+
+	t.Run("valid schema keeps existing parse errors", func(t *testing.T) {
+		dir := t.TempDir()
+		source := []byte(`name: existing-parse-error
+schema:
+  id: awf.workflow
+  version: 1.2.3
+states:
+  initial: broken
+  broken:
+    type: impossible
+`)
+		path := filepath.Join(dir, "existing-parse-error.yaml")
+		if err := os.WriteFile(path, source, 0o600); err != nil {
+			t.Fatalf("WriteFile() error = %v", err)
+		}
+
+		_, err := NewYAMLRepository(dir).Load(context.Background(), "existing-parse-error")
+		if err == nil {
+			t.Fatal("Load() error = nil, want existing step parse error")
+		}
+		if !strings.Contains(err.Error(), "unknown step type: impossible") {
+			t.Errorf("Load() error = %q, want existing unknown-step diagnostic", err.Error())
+		}
+	})
+}
+
+func assertMalformedSchemaReference(t *testing.T, tt malformedSchemaReferenceCase) {
+	t.Helper()
+
+	dir := t.TempDir()
+	source := []byte(`name: schema-diagnostic
+description: private-description-canary
+version: private-workflow-version-canary
+plugins:
+  private-alias-canary: private-plugin-canary
+inputs:
+  - name: private-input-canary
+    type: string
+    default: private-default-canary
+env: [PRIVATE_ENV_CANARY]
+` + tt.schemaYAML + `states:
+  initial: done
+  done:
+    type: terminal
+`)
+	path := filepath.Join(dir, "schema-diagnostic.yaml")
+	if err := os.WriteFile(path, source, 0o600); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+
+	repository := NewYAMLRepository(dir)
+	rawFromBoundary, boundaryErr := repository.OpenRawWorkflow(context.Background(), "schema-diagnostic")
+	if boundaryErr == nil {
+		t.Fatal("OpenRawWorkflow() error = nil, want malformed schema reference error")
+	}
+	if !bytes.Equal(rawFromBoundary.Bytes, source) {
+		t.Errorf("OpenRawWorkflow().Bytes differ from source\ngot:  %q\nwant: %q", rawFromBoundary.Bytes, source)
+	}
+	if rawFromBoundary.Revision != schema.NewRevision(source) {
+		t.Errorf("OpenRawWorkflow().Revision = %q, want %q", rawFromBoundary.Revision, schema.NewRevision(source))
+	}
+
+	wf, err := repository.Load(context.Background(), "schema-diagnostic")
+	if err == nil {
+		t.Fatal("Load() error = nil, want malformed schema reference error")
+	}
+	if wf != nil {
+		t.Errorf("Load() workflow = %v, want nil", wf)
+	}
+	if boundaryErr.Error() != err.Error() {
+		t.Errorf("OpenRawWorkflow() error = %q, want Load() diagnostic %q", boundaryErr, err)
+	}
+	var boundaryInvalid *schema.InvalidReferenceError
+	if !errors.As(boundaryErr, &boundaryInvalid) {
+		t.Fatalf("OpenRawWorkflow() error chain = %T (%v), want *schema.InvalidReferenceError", boundaryErr, boundaryErr)
+	}
+	assertSchemaReferenceErrorIsRedacted(t, boundaryErr)
+
+	referenceErrors := collectSchemaReferenceMappingErrors(err)
+	if len(referenceErrors) != len(tt.wantPaths) {
+		t.Fatalf("Load() schema errors = %d, want %d: %v", len(referenceErrors), len(tt.wantPaths), err)
+	}
+	for i, referenceErr := range referenceErrors {
+		wantMessage := "invalid schema reference at " + tt.wantPaths[i] + ": " + tt.wantReasons[i]
+		if referenceErr.Error() != wantMessage {
+			t.Errorf("Load() schema error %d = %q, want %q", i, referenceErr.Error(), wantMessage)
+		}
+		diagnostic, ok := schema.DiagnosticForError(referenceErr)
+		if !ok {
+			t.Fatalf("DiagnosticForError() did not recognize schema error %d", i)
+		}
+		if diagnostic.Path != tt.wantPaths[i] || diagnostic.Code != tt.wantCodes[i] {
+			t.Errorf("diagnostic %d = (%q, %q), want (%q, %q)", i, diagnostic.Path, diagnostic.Code, tt.wantPaths[i], tt.wantCodes[i])
+		}
+	}
+	var invalid *schema.InvalidReferenceError
+	if !errors.As(err, &invalid) {
+		t.Fatalf("Load() error chain = %T (%v), want *schema.InvalidReferenceError", err, err)
+	}
+
+	var rawCarrier interface{ RawWorkflow() schema.RawWorkflow }
+	if !errors.As(err, &rawCarrier) {
+		t.Fatalf("Load() error chain = %T (%v), want raw workflow snapshot", err, err)
+	}
+	raw := rawCarrier.RawWorkflow()
+	if !bytes.Equal(raw.Bytes, source) {
+		t.Errorf("RawWorkflow().Bytes differ from source\ngot:  %q\nwant: %q", raw.Bytes, source)
+	}
+	if raw.Revision != schema.NewRevision(source) {
+		t.Errorf("RawWorkflow().Revision = %q, want %q", raw.Revision, schema.NewRevision(source))
+	}
+	raw.Bytes[0] ^= 0xff
+	if bytes.Equal(rawCarrier.RawWorkflow().Bytes, raw.Bytes) {
+		t.Error("RawWorkflow() retained caller mutation")
+	}
+
+	assertSchemaReferenceErrorIsRedacted(t, err)
+
+	after, readErr := os.ReadFile(path)
+	if readErr != nil {
+		t.Fatalf("ReadFile() error = %v", readErr)
+	}
+	if !bytes.Equal(after, source) {
+		t.Errorf("Load() changed source bytes\ngot:  %q\nwant: %q", after, source)
+	}
+}
+
+func collectSchemaReferenceMappingErrors(err error) []*schemaReferenceMappingError {
+	if err == nil {
+		return nil
+	}
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		var collected []*schemaReferenceMappingError
+		for _, child := range joined.Unwrap() {
+			collected = append(collected, collectSchemaReferenceMappingErrors(child)...)
+		}
+		return collected
+	}
+	if mappingErr, ok := err.(*schemaReferenceMappingError); ok {
+		return []*schemaReferenceMappingError{mappingErr}
+	}
+	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
+		return collectSchemaReferenceMappingErrors(wrapped.Unwrap())
+	}
+	return nil
+}
+
+func assertSchemaReferenceErrorIsRedacted(t *testing.T, err error) {
+	t.Helper()
+
+	for _, secret := range []string{
+		"private-description-canary",
+		"private-workflow-version-canary",
+		"private-plugin-canary",
+		"private-default-canary",
+		"PRIVATE_ENV_CANARY",
+		"not-semver-canary",
+	} {
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("Load() error exposed private YAML value %q", secret)
+		}
+	}
+}
 
 func TestYAMLRepository_Load_ValidSimple(t *testing.T) {
 	repo := NewYAMLRepository(fixturesPath)

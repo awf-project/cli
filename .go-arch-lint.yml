@@ -195,6 +195,9 @@ components:
   domain-operation:
     in: internal/domain/operation
 
+  domain_schema:
+    in: internal/domain/schema
+
   # PUBLIC PACKAGES
   pkg-display:
     in: pkg/display
@@ -366,6 +369,7 @@ deps:
   domain-workflow:
     mayDependOn:
       - domain-errors
+      - domain_schema
     canUse:
       - go-stdlib
       - go-sync
@@ -376,6 +380,7 @@ deps:
       - domain-plugin
       - domain-operation
       - domain-transcript
+      - domain_schema
     canUse:
       - go-stdlib
   domain-errors:
@@ -388,6 +393,12 @@ deps:
     mayDependOn:
       - domain-plugin
       - domain-ports
+    canUse:
+      - go-stdlib
+  domain_schema:
+    mayDependOn:
+      - domain-plugin
+      - pkg-registry
     canUse:
       - go-stdlib
 
@@ -406,6 +417,7 @@ deps:
       - domain-plugin
       - domain-operation
       - domain-transcript
+      - domain_schema
       - application-tools
       - infra-agents
       - infra-analyzer
@@ -578,6 +590,7 @@ deps:
       - domain-operation
       - domain-ports
       - domain-errors
+      - domain_schema
       - proto-plugin
       - pkg-httpx
       - pkg-registry
@@ -596,7 +609,12 @@ deps:
       - domain-workflow
       - domain-ports
       - domain-errors
+      - domain-plugin
+      - domain_schema
       - infra-expression
+      - plugin-github
+      - plugin-http
+      - plugin-notify
     canUse:
       - go-stdlib
       - yaml
@@ -727,6 +745,7 @@ deps:
       - domain-plugin
       - domain-operation
       - domain-transcript
+      - domain_schema
       - infra-acp
       - infra-agents
       - infra-audit

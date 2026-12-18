@@ -1062,7 +1062,7 @@ func TestManifestParser_ParseFile_ValidFull_NoGoroutineLeaks(t *testing.T) {
 }
 
 // pluginNames are the fixture directory names that need real plugin binaries for Init() tests.
-var pluginNames = []string{"valid-simple", "valid-full"}
+var pluginNames = []string{"valid-simple", "valid-full", "schema-metadata"}
 
 // TestMain enables the test binary to act as a plugin subprocess when invoked by go-plugin,
 // and installs test plugin binaries at fixture paths before running tests.

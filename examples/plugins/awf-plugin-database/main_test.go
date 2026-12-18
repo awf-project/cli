@@ -178,13 +178,7 @@ func TestDatabasePlugin_ExecuteStep_InvalidConfig(t *testing.T) {
 
 	_, err := plugin.ExecuteStep(ctx, req)
 
-	// Real implementation should validate required fields and return error
-	// Stub currently returns success, but real implementation must fail
-	if err == nil {
-		// If implementation doesn't validate, it should at least fail when executing
-		// Stub returns nil error, but real code should return validation/execution error
-		t.Logf("expected error for missing required config field 'query', got nil")
-	}
+	assert.EqualError(t, err, "query is required")
 }
 
 // TestDatabasePlugin_ExecuteStep_ContextCancellation handles early termination.

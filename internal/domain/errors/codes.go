@@ -41,6 +41,16 @@ const (
 
 	// ErrorCodeUserInputMissingRole indicates a required agent role was not found.
 	ErrorCodeUserInputMissingRole ErrorCode = "USER.INPUT.MISSING_ROLE"
+
+	ErrorCodeUserSchemaInvalidReference           ErrorCode = "USER.SCHEMA.INVALID_REFERENCE"
+	ErrorCodeUserSchemaUnsupportedVersion         ErrorCode = "USER.SCHEMA.UNSUPPORTED_VERSION"
+	ErrorCodeUserSchemaAmbiguousVersion           ErrorCode = "USER.SCHEMA.AMBIGUOUS_VERSION"
+	ErrorCodeUserSchemaMigrationUnavailable       ErrorCode = "USER.SCHEMA.MIGRATION_UNAVAILABLE"
+	ErrorCodeUserSchemaManualResolutionRequired   ErrorCode = "USER.SCHEMA.MANUAL_RESOLUTION_REQUIRED"
+	ErrorCodeUserSchemaPluginMetadataMissing      ErrorCode = "USER.SCHEMA.PLUGIN_METADATA_MISSING"
+	ErrorCodeUserSchemaPluginMetadataInvalid      ErrorCode = "USER.SCHEMA.PLUGIN_METADATA_INVALID"
+	ErrorCodeUserSchemaPluginMetadataIncompatible ErrorCode = "USER.SCHEMA.PLUGIN_METADATA_INCOMPATIBLE"
+	ErrorCodeUserSchemaStaleRevision              ErrorCode = "USER.SCHEMA.STALE_REVISION"
 )
 
 // Error code constants for WORKFLOW category (exit code 2).
@@ -60,6 +70,8 @@ const (
 
 	// ErrorCodeWorkflowValidationInvalidTransition indicates a malformed transition rule.
 	ErrorCodeWorkflowValidationInvalidTransition ErrorCode = "WORKFLOW.VALIDATION.INVALID_TRANSITION"
+
+	ErrorCodeWorkflowValidationInvalidSchema ErrorCode = "WORKFLOW.VALIDATION.INVALID_SCHEMA"
 )
 
 // Error code constants for EXECUTION category (exit code 3).

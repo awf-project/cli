@@ -364,9 +364,9 @@ func TestAllOperations_ValidInputCombinations(t *testing.T) {
 // findOperation finds an operation by name in the slice
 func findOperation(t *testing.T, ops []pluginmodel.OperationSchema, name string) pluginmodel.OperationSchema {
 	t.Helper()
-	for _, op := range ops {
-		if op.Name == name {
-			return op
+	for i := range ops {
+		if ops[i].Name == name {
+			return ops[i]
 		}
 	}
 	require.Fail(t, "operation not found", "operation %q not found in slice", name)
