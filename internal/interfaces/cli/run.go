@@ -106,8 +106,8 @@ Examples:
 	cmd.Flags().StringArrayVarP(&breakpointFlags, "breakpoint", "b", nil,
 		"Pause only at specified steps in interactive mode (comma-separated)")
 	cmd.Flags().BoolVar(&skipPlugins, "skip-plugins", false, "Skip plugin validators")
-	cmd.Flags().StringVar(&cfg.OtelExporter, "otel-exporter", "", "OpenTelemetry OTLP exporter endpoint (e.g. localhost:4317)")
-	cmd.Flags().StringVar(&cfg.OtelServiceName, "otel-service-name", "awf", "OpenTelemetry service name")
+	cmd.Flags().StringVar(&cfg.OtelExporter, "otel-exporter", "", "OpenTelemetry OTLP gRPC exporter endpoint (e.g. localhost:4317); defaults to telemetry.exporter, then OTEL_EXPORTER_OTLP_TRACES_ENDPOINT or OTEL_EXPORTER_OTLP_ENDPOINT")
+	cmd.Flags().StringVar(&cfg.OtelServiceName, "otel-service-name", "awf", "OpenTelemetry service name; defaults to telemetry.service_name, then OTEL_SERVICE_NAME, then awf")
 	cmd.Flags().StringVar(&debugTranscriptMirror, "debug-transcript-mirror", "",
 		"[DEBUG] Write received transcript events to this path (subscription mirror)")
 
@@ -260,13 +260,15 @@ func runWorkflow(cmd *cobra.Command, cfg *Config, workflowName string, inputFlag
 	if !cmd.Flags().Changed("otel-exporter") && projectCfg.Telemetry.Exporter != "" {
 		cfg.OtelExporter = projectCfg.Telemetry.Exporter
 	}
-	if !cmd.Flags().Changed("otel-service-name") && projectCfg.Telemetry.ServiceName != "" {
-		cfg.OtelServiceName = projectCfg.Telemetry.ServiceName
+	// An unset service name stays empty so the tracer can fall back to OTEL_SERVICE_NAME.
+	otelServiceName := projectCfg.Telemetry.ServiceName
+	if cmd.Flags().Changed("otel-service-name") {
+		otelServiceName = cfg.OtelServiceName
 	}
 
 	tracer, tracerShutdown, tracerInitErr := infraotel.NewTracerFromConfig(ctx, infraotel.TracerConfig{
 		Endpoint:    cfg.OtelExporter,
-		ServiceName: cfg.OtelServiceName,
+		ServiceName: otelServiceName,
 	})
 	if tracerInitErr != nil {
 		logger.Warn("failed to initialize tracer, tracing disabled", "error", tracerInitErr)

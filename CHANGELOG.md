@@ -17,6 +17,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rejects an unknown mode, the option combined with
   `dangerously_skip_permissions`, and any mode other than `read-only` with
   `mcp_proxy.intercept_builtins`, which already forces `read-only`.
+- Tracing reads the standard OpenTelemetry environment variables when neither a
+  flag nor `.awf/config.yaml` sets a value: the endpoint comes from
+  `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, then `OTEL_EXPORTER_OTLP_ENDPOINT`, and
+  the service name from `OTEL_SERVICE_NAME`. Exporting
+  `OTEL_EXPORTER_OTLP_ENDPOINT` once in the shell now enables tracing for every
+  project, without a flag or a config file in each one. The order is the flag,
+  then `telemetry:` in `.awf/config.yaml`, then the environment; the service
+  name still defaults to `awf`. Applies to `awf run`, `awf serve` and `awf tui`.
 - The state of an agent step records `Model`, the model the provider ran the
   step with, next to its tokens and `CostUSD`. The `claude` provider reads it
   from the `system/init` event of its stream. A tool that prices a run from the
