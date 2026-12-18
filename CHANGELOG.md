@@ -87,6 +87,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Conversation steps interpolate their agent options like single-turn steps.
 - A CLI provider started with environment overrides in a step's `dir` gets that
   directory as `PWD`, not awf's own.
+- An `operation` step in the body of a `for_each` or `while` loop runs its
+  plugin operation. The loop body had its own copy of the step dispatch, which
+  lacked operations, so the step failed with "step type provider not
+  configured". Loop bodies now use the same dispatch as top-level steps.
 
 ### Removed
 
