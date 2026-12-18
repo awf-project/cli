@@ -1525,23 +1525,8 @@ func (s *ExecutionService) executeLoopStep(
 		if !ok {
 			return "", fmt.Errorf("body step not found: %s", stepName)
 		}
-		// Handle nested loops and special step types in body
-		var nextStep string
-		var err error
-		switch bodyStep.Type {
-		case workflow.StepTypeCommand:
-			nextStep, err = s.executeStep(ctx, wf, bodyStep, execCtx)
-		case workflow.StepTypeForEach, workflow.StepTypeWhile:
-			nextStep, err = s.executeLoopStep(ctx, wf, bodyStep, execCtx)
-		case workflow.StepTypeParallel:
-			nextStep, err = s.executeParallelStep(ctx, wf, bodyStep, execCtx)
-		case workflow.StepTypeCallWorkflow:
-			nextStep, err = s.executeCallWorkflowStep(ctx, wf, bodyStep, execCtx)
-		case workflow.StepTypeAgent:
-			nextStep, err = s.executeAgentStep(ctx, wf, bodyStep, execCtx)
-		default:
-			nextStep, err = s.executeCustomStepType(ctx, wf, bodyStep, execCtx)
-		}
+		// Body steps go through the same dispatch as top-level steps, nested loops included (F043).
+		nextStep, err := s.dispatchStep(ctx, wf, bodyStep, execCtx)
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return "", err
 		}

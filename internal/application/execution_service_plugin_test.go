@@ -1089,3 +1089,49 @@ func TestExecutePluginOperation_NoDotInOperation_SkipsCheck(t *testing.T) {
 	assert.Contains(t, err.Error(), "not found")
 	assert.NotContains(t, err.Error(), "disabled")
 }
+
+// TestExecutePluginOperation_InForEachBody verifies that an operation step in a loop body runs
+// through the plugin provider, once per item, with the loop item interpolated in its inputs.
+func TestExecutePluginOperation_InForEachBody(t *testing.T) {
+	provider := newMockOperationProviderWithCapture()
+	provider.addOperation("test.operation", "Test operation", "test-plugin")
+
+	operation := builders.NewStepBuilder("operation").
+		WithType(workflow.StepTypeOperation).
+		WithOperation("test.operation", map[string]any{"message": "item {{.loop.Item}}"}).
+		Build()
+
+	wf := &workflow.Workflow{
+		Name:    "loop-operation-test",
+		Initial: "each",
+		Steps: map[string]*workflow.Step{
+			"each": {
+				Name: "each",
+				Type: workflow.StepTypeForEach,
+				Loop: &workflow.LoopConfig{
+					Type:          workflow.LoopTypeForEach,
+					Items:         `["a", "b"]`,
+					Body:          []string{"operation"},
+					MaxIterations: 10,
+					OnComplete:    "done",
+				},
+			},
+			"operation": operation,
+			"done":      {Name: "done", Type: workflow.StepTypeTerminal},
+		},
+	}
+
+	execSvc, _ := NewTestHarness(t).
+		WithWorkflow("loop-operation-test", wf).
+		Build()
+	execSvc.SetOperationProvider(provider)
+
+	ctx, err := execSvc.RunWithWorkflowAndRunID(context.Background(), wf, map[string]any{}, "loop-operation-run")
+
+	require.NoError(t, err)
+	assert.Equal(t, workflow.StatusCompleted, ctx.Status)
+	state, ok := ctx.GetStepState("operation")
+	require.True(t, ok, "the operation step should have run")
+	assert.Equal(t, workflow.StatusCompleted, state.Status)
+	assert.Equal(t, "item b", provider.capturedInputs["test.operation"]["message"])
+}
