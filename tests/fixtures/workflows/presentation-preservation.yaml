@@ -1,0 +1,12 @@
+# unique inference and presentation sentinel
+name: 'presentation-preservation'
+states:
+  initial: draft
+  draft:
+    type: agent
+    provider: codex
+    initial_prompt: 'infer historical schema'
+    on_success: done
+  done:
+    type: terminal
+    status: success

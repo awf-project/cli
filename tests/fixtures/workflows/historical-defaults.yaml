@@ -1,0 +1,19 @@
+# presentation sentinel
+schema:
+  id: awf.workflow
+  version: 1.0.0
+name: historical-defaults
+plugins:
+  tools: example-plugin
+states:
+  initial: draft
+  draft:
+    type: agent
+    provider: codex
+    initial_prompt: 'historical prompt sentinel'
+    options:
+      custom_option: keep-this-node
+    on_success: done
+  done:
+    type: terminal
+    status: success

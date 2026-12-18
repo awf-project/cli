@@ -6,3 +6,23 @@ author: AWF Project
 license: MIT
 capabilities:
   - validators
+authoring: |
+  {
+    "protocol": 1,
+    "workflow_versions": [
+      "1.2.0"
+    ],
+    "capabilities": {
+      "validators": [
+        {
+          "name": "security",
+          "scope": [
+            "workflow",
+            "step"
+          ],
+          "description": "Check commands for secrets and dangerous patterns.",
+          "inputs": {}
+        }
+      ]
+    }
+  }

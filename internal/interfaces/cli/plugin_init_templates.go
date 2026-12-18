@@ -275,6 +275,50 @@ author: AWF Plugin Author
 license: MIT
 capabilities:
   - operations
+authoring: |
+  {
+    "protocol": 1,
+    "workflow_versions": [
+      "1.2.0"
+    ],
+    "capabilities": {
+      "operations": [
+        {
+          "name": "echo",
+          "description": "Echo text, optionally prepending a prefix.",
+          "inputs": {
+            "text": {
+              "type": "string",
+              "required": true,
+              "description": "Text to echo.",
+              "allow_expression": true
+            },
+            "prefix": {
+              "type": "string",
+              "description": "Optional prefix prepended to the text.",
+              "allow_expression": true
+            }
+          },
+          "outputs": {
+            "output": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "prefix": {
+              "type": "string"
+            }
+          },
+          "examples": [
+            {
+              "text": "Hello"
+            }
+          ]
+        }
+      ]
+    }
+  }
 `
 
 const makefileTemplate = `.PHONY: build test lint install-local uninstall-local package checksums
@@ -369,6 +413,8 @@ Required fields:
 - ` + "`capabilities`" + `: supported capabilities advertised to AWF.
 
 Optional fields include ` + "`author`" + `, ` + "`license`" + `, and config schema declarations. Config schema conventions should describe stable keys, types, defaults, and whether values are required so validation and MCP exposure can present useful metadata.
+
+Keep the public authoring JSON in plugin.yaml aligned with GetOperationSchema. Never include private defaults or credentials. Verify with awf schema catalog 1.2.0 --installed -f json.
 
 Supported capability for this scaffold is ` + "`operations`" + `. Common validation failures include missing required fields, non-semantic version values, incompatible AWF version compatibility constraints, unsupported capabilities, malformed config schema entries, and release artifacts without a checksum. Published releases should include the binary, ` + "`plugin.yaml`" + `, and SHA-256 checksum data.
 

@@ -10,17 +10,23 @@ import (
 
 // yamlWorkflow is the YAML representation of a workflow.
 type yamlWorkflow struct {
-	Name        string             `yaml:"name"`
-	Description string             `yaml:"description"`
-	Version     string             `yaml:"version"`
-	Author      string             `yaml:"author"`
-	Tags        []string           `yaml:"tags"`
-	Inputs      []yamlInput        `yaml:"inputs"`
-	Env         []string           `yaml:"env"`
-	States      yamlStates         `yaml:"states"`
-	Hooks       *yamlWorkflowHooks `yaml:"hooks"`
-	Plugins     map[string]string  `yaml:"plugins"` // alias → manifest name (e.g. pg: database)
-	Requires    *yamlRequirements  `yaml:"requires"`
+	Name        string               `yaml:"name"`
+	Description string               `yaml:"description"`
+	Version     string               `yaml:"version"`
+	Schema      *yamlSchemaReference `yaml:"schema"`
+	Author      string               `yaml:"author"`
+	Tags        []string             `yaml:"tags"`
+	Inputs      []yamlInput          `yaml:"inputs"`
+	Env         []string             `yaml:"env"`
+	States      yamlStates           `yaml:"states"`
+	Hooks       *yamlWorkflowHooks   `yaml:"hooks"`
+	Plugins     map[string]string    `yaml:"plugins"` // alias → manifest name (e.g. pg: database)
+	Requires    *yamlRequirements    `yaml:"requires"`
+}
+
+type yamlSchemaReference struct {
+	ID      string `yaml:"id"`
+	Version string `yaml:"version"`
 }
 
 // yamlRequirements is the `requires:` block of a workflow.

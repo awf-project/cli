@@ -1,0 +1,12 @@
+schema:
+  id: awf.workflow
+  version: 1.2.0
+name: historical-missing-plugin
+requires:
+  plugins:
+    missing-publisher: '>=1.0.0'
+states:
+  initial: done
+  done:
+    type: terminal
+    status: success

@@ -1,0 +1,6 @@
+name: schema-metadata
+version: 1.0.0
+awf_version: ">=0.1.0"
+description: Local schema discovery fixture
+capabilities:
+  - operations

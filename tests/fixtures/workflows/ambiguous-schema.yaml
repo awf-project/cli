@@ -1,0 +1,6 @@
+name: ambiguous-schema
+states:
+  initial: done
+  done:
+    type: terminal
+    status: success

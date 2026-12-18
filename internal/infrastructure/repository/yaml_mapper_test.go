@@ -5,10 +5,73 @@ import (
 	"testing"
 	"time"
 
+	"github.com/awf-project/cli/internal/domain/schema"
 	"github.com/awf-project/cli/internal/domain/workflow"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 )
+
+func TestYAMLMapperPreservesSchemaReferenceIndependence(t *testing.T) {
+	tests := []struct {
+		name             string
+		schemaYAML       string
+		wantRawPresent   bool
+		wantSchema       bool
+		wantMappingError bool
+	}{
+		{name: "absent", wantRawPresent: false},
+		{name: "present empty", schemaYAML: "schema: {}\n", wantRawPresent: true, wantMappingError: true},
+		{
+			name:           "valid",
+			schemaYAML:     "schema:\n  id: awf.workflow\n  version: 2.3.4\n",
+			wantRawPresent: true,
+			wantSchema:     true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			source := []byte("name: schema-mapping\nversion: workflow-v9\n" + tt.schemaYAML + `states:
+  initial: done
+  done:
+    type: terminal
+`)
+			var raw yamlWorkflow
+			require.NoError(t, yaml.Unmarshal(source, &raw))
+			assert.Equal(t, tt.wantRawPresent, raw.Schema != nil)
+			if raw.Schema != nil {
+				if tt.wantSchema {
+					assert.Equal(t, schema.WorkflowSchemaID, raw.Schema.ID)
+					assert.Equal(t, "2.3.4", raw.Schema.Version)
+				} else {
+					assert.Empty(t, raw.Schema.ID)
+					assert.Empty(t, raw.Schema.Version)
+				}
+			}
+
+			mapped, err := mapToDomain("schema-mapping.yaml", &raw)
+			if tt.wantMappingError {
+				require.Error(t, err)
+				assert.Nil(t, mapped)
+				var invalid *schema.InvalidReferenceError
+				require.ErrorAs(t, err, &invalid)
+				return
+			}
+
+			require.NoError(t, err)
+			require.NotNil(t, mapped)
+			assert.Equal(t, "workflow-v9", mapped.Version)
+			if !tt.wantSchema {
+				assert.Nil(t, mapped.Schema)
+				return
+			}
+			require.NotNil(t, mapped.Schema)
+			assert.Equal(t, schema.WorkflowSchemaID, mapped.Schema.ID)
+			assert.Equal(t, "2.3.4", mapped.Schema.Version.String())
+		})
+	}
+}
 
 func TestMapStep_TimeoutPresence(t *testing.T) {
 	tests := []struct {

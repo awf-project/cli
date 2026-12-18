@@ -6,3 +6,47 @@ author: AWF Project
 license: MIT
 capabilities:
   - operations
+authoring: |
+  {
+    "protocol": 1,
+    "workflow_versions": [
+      "1.2.0"
+    ],
+    "capabilities": {
+      "operations": [
+        {
+          "name": "echo",
+          "description": "Echo text, optionally prepending a prefix.",
+          "inputs": {
+            "text": {
+              "type": "string",
+              "required": true,
+              "description": "Text to echo.",
+              "allow_expression": true
+            },
+            "prefix": {
+              "type": "string",
+              "description": "Optional prefix prepended to the text.",
+              "allow_expression": true
+            }
+          },
+          "outputs": {
+            "output": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "prefix": {
+              "type": "string"
+            }
+          },
+          "examples": [
+            {
+              "text": "Hello"
+            }
+          ]
+        }
+      ]
+    }
+  }

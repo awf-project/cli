@@ -2,6 +2,7 @@ package repository
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/awf-project/cli/internal/domain/schema"
 	"github.com/awf-project/cli/internal/domain/workflow"
 )
 
@@ -35,6 +37,12 @@ func mapToDomain(filePath string, y *yamlWorkflow) (*workflow.Workflow, error) {
 		Requires:    mapRequirements(y.Requires),
 		SourceDir:   filepath.Dir(absPath),
 	}
+
+	schemaReference, err := mapSchemaReference(y.Schema)
+	if err != nil {
+		return nil, err
+	}
+	wf.Schema = schemaReference
 
 	// Map steps and collect synthesized inline error terminals
 	for name := range y.States.Steps {
@@ -69,6 +77,59 @@ func mapToDomain(filePath string, y *yamlWorkflow) (*workflow.Workflow, error) {
 	}
 
 	return wf, nil
+}
+
+func mapSchemaReference(y *yamlSchemaReference) (*schema.Reference, error) {
+	if y == nil {
+		var absent *schema.Reference
+		return absent, nil
+	}
+	if strings.TrimSpace(y.ID) == "" && strings.TrimSpace(y.Version) == "" {
+		return nil, errors.Join(
+			newSchemaReferenceMappingError(y.ID, y.Version, "schema ID is empty"),
+			newSchemaReferenceMappingError(schema.WorkflowSchemaID, y.Version, "schema version is empty"),
+		)
+	}
+
+	reference, err := schema.ParseReference(y.ID, y.Version)
+	if err != nil {
+		var invalid *schema.InvalidReferenceError
+		if !errors.As(err, &invalid) {
+			return nil, err
+		}
+
+		diagnostic, ok := schema.DiagnosticForError(invalid)
+		if !ok {
+			return nil, err
+		}
+		return nil, &schemaReferenceMappingError{
+			path:   diagnostic.Path,
+			reason: invalid.Reason,
+			cause:  invalid,
+		}
+	}
+
+	return &reference, nil
+}
+
+func newSchemaReferenceMappingError(id, version, reason string) *schemaReferenceMappingError {
+	invalid := &schema.InvalidReferenceError{ID: id, Version: version, Reason: reason}
+	diagnostic, _ := schema.DiagnosticForError(invalid)
+	return &schemaReferenceMappingError{path: diagnostic.Path, reason: reason, cause: invalid}
+}
+
+type schemaReferenceMappingError struct {
+	path   string
+	reason string
+	cause  *schema.InvalidReferenceError
+}
+
+func (e *schemaReferenceMappingError) Error() string {
+	return "invalid schema reference at " + e.path + ": " + e.reason
+}
+
+func (e *schemaReferenceMappingError) Unwrap() error {
+	return e.cause
 }
 
 // mapInputs converts yamlInput slice to domain Input slice.
@@ -193,31 +254,28 @@ func mapStep(filePath, name string, y *yamlStep) (*workflow.Step, error) {
 	return step, nil
 }
 
-// parseStepType converts string to StepType.
+// BuiltinStepTypes maps accepted YAML discriminators to their canonical types.
+// Return a copy so discovery cannot mutate the loader's vocabulary.
+func BuiltinStepTypes() map[string]workflow.StepType {
+	return maps.Clone(builtinStepTypes)
+}
+
+var builtinStepTypes = map[string]workflow.StepType{
+	"step": workflow.StepTypeCommand, "command": workflow.StepTypeCommand,
+	"parallel": workflow.StepTypeParallel, "terminal": workflow.StepTypeTerminal,
+	"for_each": workflow.StepTypeForEach, "while": workflow.StepTypeWhile,
+	"operation": workflow.StepTypeOperation, "call_workflow": workflow.StepTypeCallWorkflow,
+	"agent": workflow.StepTypeAgent,
+}
+
 func parseStepType(s string) (workflow.StepType, error) {
-	switch strings.ToLower(s) {
-	case "step", "command":
-		return workflow.StepTypeCommand, nil
-	case "parallel":
-		return workflow.StepTypeParallel, nil
-	case "terminal":
-		return workflow.StepTypeTerminal, nil
-	case "for_each":
-		return workflow.StepTypeForEach, nil
-	case "while":
-		return workflow.StepTypeWhile, nil
-	case "operation":
-		return workflow.StepTypeOperation, nil
-	case "call_workflow":
-		return workflow.StepTypeCallWorkflow, nil
-	case "agent":
-		return workflow.StepTypeAgent, nil
-	default:
-		if workflow.IsQualifiedStepType(s) {
-			return workflow.StepType(s), nil
-		}
-		return "", NewParseError("", "", "unknown step type: "+s)
+	if t, ok := builtinStepTypes[strings.ToLower(s)]; ok {
+		return t, nil
 	}
+	if workflow.IsQualifiedStepType(s) {
+		return workflow.StepType(s), nil
+	}
+	return "", NewParseError("", "", "unknown step type: "+s)
 }
 
 // mapRetry converts yamlRetry to domain RetryConfig.

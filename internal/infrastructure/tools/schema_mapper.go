@@ -30,7 +30,8 @@ func MapOperationSchema(s *pluginmodel.OperationSchema) (map[string]any, error) 
 	properties := make(map[string]any, len(s.Inputs))
 	required := make([]string, 0, len(s.Inputs))
 
-	for name, input := range s.Inputs {
+	for name := range s.Inputs {
+		input := s.Inputs[name]
 		if input.Type == pluginmodel.InputTypeArray || input.Type == pluginmodel.InputTypeObject {
 			return nil, fmt.Errorf("%s: %w", name, ErrUnsupportedSchema)
 		}

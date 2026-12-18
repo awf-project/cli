@@ -66,17 +66,30 @@ const (
 	ErrRoleNotFound        ValidationCode = "role_not_found"
 	ErrRoleMissingAgentsMD ValidationCode = "role_missing_agents_md"
 	ErrRoleEmptyContent    ValidationCode = "role_empty_content"
+
+	ErrSchemaReferenceEmpty           ValidationCode = "schema_reference_empty"
+	ErrSchemaReferenceMalformed       ValidationCode = "schema_reference_malformed"
+	ErrSchemaUnsupportedVersion       ValidationCode = "schema_unsupported_version"
+	ErrSchemaAmbiguousVersion         ValidationCode = "schema_ambiguous_version"
+	ErrSchemaMigrationUnavailable     ValidationCode = "schema_migration_unavailable"
+	ErrSchemaManualResolutionRequired ValidationCode = "schema_manual_resolution_required"
+	ErrPluginMetadataMissing          ValidationCode = "plugin_metadata_missing"
+	ErrPluginMetadataInvalid          ValidationCode = "plugin_metadata_invalid"
+	ErrPluginMetadataIncompatible     ValidationCode = "plugin_metadata_incompatible"
 )
 
 // ValidationError represents a single validation issue.
 type ValidationError struct {
-	Level   ValidationLevel
-	Code    ValidationCode
-	Message string
-	Path    string // e.g., "states.validate.on_success"
+	Level        ValidationLevel
+	Code         ValidationCode
+	Message      string
+	Path         string // e.g., "states.validate.on_success"
+	ManualAction string
 }
 
 // Error implements the error interface.
+//
+//nolint:gocritic // ValidationError intentionally remains a value error for existing errors.As callers.
 func (e ValidationError) Error() string {
 	if e.Path != "" {
 		return fmt.Sprintf("[%s] %s: %s", e.Level, e.Path, e.Message)
@@ -85,6 +98,8 @@ func (e ValidationError) Error() string {
 }
 
 // IsError returns true if this is an error-level issue (not a warning).
+//
+//nolint:gocritic // ValidationError intentionally remains a value type throughout validation results.
 func (e ValidationError) IsError() bool {
 	return e.Level == ValidationLevelError
 }
@@ -130,6 +145,26 @@ func (r *ValidationResult) AddWarning(code ValidationCode, path, message string)
 		Code:    code,
 		Message: message,
 		Path:    path,
+	})
+}
+
+func (r *ValidationResult) AddErrorWithAction(code ValidationCode, path, message, manualAction string) {
+	r.Errors = append(r.Errors, ValidationError{
+		Level:        ValidationLevelError,
+		Code:         code,
+		Message:      message,
+		Path:         path,
+		ManualAction: manualAction,
+	})
+}
+
+func (r *ValidationResult) AddWarningWithAction(code ValidationCode, path, message, manualAction string) {
+	r.Warnings = append(r.Warnings, ValidationError{
+		Level:        ValidationLevelWarning,
+		Code:         code,
+		Message:      message,
+		Path:         path,
+		ManualAction: manualAction,
 	})
 }
 

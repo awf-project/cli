@@ -1,12 +1,20 @@
 package pluginmodel_test
 
 import (
+	"errors"
+	"math"
 	"slices"
 	"testing"
 
 	"github.com/awf-project/cli/internal/domain/pluginmodel"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+)
+
+var (
+	_ func(*pluginmodel.OperationSchema) error    = (*pluginmodel.OperationSchema).Validate
+	_ func(*pluginmodel.InputSchema) error        = (*pluginmodel.InputSchema).Validate
+	_ func(*pluginmodel.OperationSchema) []string = (*pluginmodel.OperationSchema).GetRequiredInputs
 )
 
 // Input Type Constants Tests
@@ -119,17 +127,17 @@ func TestValidValidationRules_TableDriven_Membership(t *testing.T) {
 			contains: false,
 		},
 		{
-			name:     "regex is not valid (not implemented)",
+			name:     "regex is not valid (unsupported)",
 			rule:     "regex",
 			contains: false,
 		},
 		{
-			name:     "phone is not valid (not implemented)",
+			name:     "phone is not valid (unsupported)",
 			rule:     "phone",
 			contains: false,
 		},
 		{
-			name:     "ipv4 is not valid (not implemented)",
+			name:     "ipv4 is not valid (unsupported)",
 			rule:     "ipv4",
 			contains: false,
 		},
@@ -150,6 +158,241 @@ func TestValidValidationRules_TableDriven_Membership(t *testing.T) {
 }
 
 // OperationSchema Tests
+
+func TestOperationSchemaAuthoringMetadata(t *testing.T) {
+	t.Run("canonical_metadata_survives_validation", func(t *testing.T) {
+		schema := &pluginmodel.OperationSchema{
+			Name:        "legacy.operation",
+			Description: "Legacy operation",
+			Inputs: map[string]pluginmodel.InputSchema{
+				"zeta": {
+					Type:        pluginmodel.InputTypeString,
+					Required:    true,
+					Default:     "z",
+					Description: "Zeta input",
+					Constraints: []pluginmodel.Constraint{{Name: "pattern", Value: "z+"}, {Name: "maxLength", Value: 8}},
+					Examples:    []any{"zulu", "alpha"},
+					Deprecated:  true,
+					Replacement: "alpha",
+				},
+				"alpha": {Type: pluginmodel.InputTypeString, Required: true},
+			},
+			Outputs: []string{"zeta", "alpha"},
+			OutputSchemas: []pluginmodel.OutputSchema{
+				{
+					Name:        "zeta",
+					Type:        pluginmodel.InputTypeString,
+					Description: "Zeta output",
+					Constraints: []pluginmodel.Constraint{{Name: "pattern", Value: "z+"}, {Name: "maxLength", Value: 8}},
+					Examples:    []any{"zulu", "alpha"},
+					Deprecated:  true,
+					Replacement: "alpha",
+				},
+				{Name: "alpha", Type: pluginmodel.InputTypeString},
+			},
+			Examples:    []map[string]any{{"result": "zulu"}, {"result": "alpha"}},
+			Deprecated:  true,
+			Replacement: "current.operation",
+			PluginName:  "legacy-plugin",
+		}
+
+		require.NoError(t, schema.Validate())
+		assert.Equal(t, []string{"alpha", "zeta"}, schema.GetRequiredInputs())
+		assert.Equal(t, []string{"alpha", "zeta"}, schema.Outputs)
+		assert.Equal(t, []string{"alpha", "zeta"}, []string{schema.OutputSchemas[0].Name, schema.OutputSchemas[1].Name})
+		assert.Equal(t, []string{"maxLength", "pattern"}, []string{
+			schema.Inputs["zeta"].Constraints[0].Name,
+			schema.Inputs["zeta"].Constraints[1].Name,
+		})
+		assert.Equal(t, []pluginmodel.Constraint{{Name: "maxLength", Value: 8}, {Name: "pattern", Value: "z+"}}, schema.Inputs["zeta"].Constraints)
+		assert.Equal(t, []any{"alpha", "zulu"}, schema.Inputs["zeta"].Examples)
+		assert.Equal(t, pluginmodel.InputTypeString, schema.Inputs["zeta"].Type)
+		assert.Equal(t, "Zeta input", schema.Inputs["zeta"].Description)
+		assert.True(t, schema.Inputs["zeta"].Deprecated)
+		assert.Equal(t, "alpha", schema.Inputs["zeta"].Replacement)
+		var zetaOutput pluginmodel.OutputSchema
+		for i := range schema.OutputSchemas {
+			if schema.OutputSchemas[i].Name == "zeta" {
+				zetaOutput = schema.OutputSchemas[i]
+			}
+		}
+		assert.Equal(t, []string{"maxLength", "pattern"}, []string{
+			zetaOutput.Constraints[0].Name,
+			zetaOutput.Constraints[1].Name,
+		})
+		assert.Equal(t, []pluginmodel.Constraint{{Name: "maxLength", Value: 8}, {Name: "pattern", Value: "z+"}}, zetaOutput.Constraints)
+		assert.Equal(t, []any{"alpha", "zulu"}, zetaOutput.Examples)
+		assert.Equal(t, pluginmodel.InputTypeString, zetaOutput.Type)
+		assert.Equal(t, "Zeta output", zetaOutput.Description)
+		assert.True(t, zetaOutput.Deprecated)
+		assert.Equal(t, "alpha", zetaOutput.Replacement)
+		assert.Equal(t, []map[string]any{{"result": "alpha"}, {"result": "zulu"}}, schema.Examples)
+		assert.True(t, schema.Deprecated)
+		assert.Equal(t, "current.operation", schema.Replacement)
+	})
+
+	t.Run("legacy_name_only_schema", func(t *testing.T) {
+		schema := &pluginmodel.OperationSchema{
+			Name:       "legacy.operation",
+			Outputs:    []string{"result"},
+			PluginName: "legacy-plugin",
+		}
+
+		require.NoError(t, schema.Validate())
+		assert.Equal(t, []string{"result"}, schema.Outputs)
+		assert.Nil(t, schema.OutputSchemas)
+	})
+
+	t.Run("absent_versus_explicitly_empty_metadata", func(t *testing.T) {
+		absent := &pluginmodel.OperationSchema{
+			Name:       "absent.operation",
+			Inputs:     map[string]pluginmodel.InputSchema{"value": {Type: pluginmodel.InputTypeString}},
+			PluginName: "test-plugin",
+		}
+		explicit := &pluginmodel.OperationSchema{
+			Name:          "explicit.operation",
+			Inputs:        map[string]pluginmodel.InputSchema{"value": {Type: pluginmodel.InputTypeString, Constraints: []pluginmodel.Constraint{}, Examples: []any{}}},
+			Outputs:       []string{},
+			OutputSchemas: []pluginmodel.OutputSchema{},
+			Examples:      []map[string]any{},
+			PluginName:    "test-plugin",
+		}
+
+		require.NoError(t, absent.Validate())
+		require.NoError(t, explicit.Validate())
+		assert.Nil(t, absent.Outputs)
+		assert.Nil(t, absent.OutputSchemas)
+		assert.Nil(t, absent.Examples)
+		assert.Nil(t, absent.Inputs["value"].Constraints)
+		assert.Nil(t, absent.Inputs["value"].Examples)
+		assert.NotNil(t, explicit.Outputs)
+		assert.NotNil(t, explicit.OutputSchemas)
+		assert.NotNil(t, explicit.Examples)
+		assert.NotNil(t, explicit.Inputs["value"].Constraints)
+		assert.NotNil(t, explicit.Inputs["value"].Examples)
+	})
+
+	tests := []struct {
+		name     string
+		schema   *pluginmodel.OperationSchema
+		sentinel error
+		path     string
+		secrets  []string
+	}{
+		{
+			name: "rejects_duplicate_constraint",
+			schema: authoringOperation(map[string]pluginmodel.InputSchema{
+				"url": {Type: pluginmodel.InputTypeString, Constraints: []pluginmodel.Constraint{{Name: "pattern", Value: "first"}, {Name: "pattern", Value: "second"}}},
+			}),
+			sentinel: pluginmodel.ErrInvalidAuthoringConstraint,
+			path:     `input "url" constraints`,
+			secrets:  []string{"first", "second"},
+		},
+		{
+			name: "rejects_noncanonical_constraint_value",
+			schema: authoringOperation(map[string]pluginmodel.InputSchema{
+				"url": {Type: pluginmodel.InputTypeString, Constraints: []pluginmodel.Constraint{{Name: "limit", Value: map[string]any{"constraint-secret": math.Inf(1)}}}},
+			}),
+			sentinel: pluginmodel.ErrInvalidAuthoringConstraint,
+			path:     `input "url" constraints`,
+			secrets:  []string{"constraint-secret"},
+		},
+		{
+			name: "rejects_noncanonical_default",
+			schema: authoringOperation(map[string]pluginmodel.InputSchema{
+				"url": {Type: pluginmodel.InputTypeObject, Default: map[string]any{"default-secret": math.Inf(1)}},
+			}),
+			sentinel: pluginmodel.ErrInvalidAuthoringExample,
+			path:     `input "url" default`,
+			secrets:  []string{"default-secret"},
+		},
+		{
+			name: "rejects_noncanonical_input_example",
+			schema: authoringOperation(map[string]pluginmodel.InputSchema{
+				"url": {Type: pluginmodel.InputTypeString, Examples: []any{map[string]any{"input-example-secret": math.Inf(1)}}},
+			}),
+			sentinel: pluginmodel.ErrInvalidAuthoringExample,
+			path:     `input "url" examples`,
+			secrets:  []string{"input-example-secret"},
+		},
+		{
+			name: "rejects_noncanonical_output_example",
+			schema: &pluginmodel.OperationSchema{
+				Name:          "test.operation",
+				Outputs:       []string{"status"},
+				OutputSchemas: []pluginmodel.OutputSchema{{Name: "status", Type: pluginmodel.InputTypeString, Examples: []any{map[string]any{"output-example-secret": math.Inf(1)}}}},
+				PluginName:    "test-plugin",
+			},
+			sentinel: pluginmodel.ErrInvalidAuthoringExample,
+			path:     `output "status" examples`,
+			secrets:  []string{"output-example-secret"},
+		},
+		{
+			name: "rejects_noncanonical_operation_example",
+			schema: &pluginmodel.OperationSchema{
+				Name:       "test.operation",
+				Examples:   []map[string]any{{"operation-example-secret": math.Inf(1)}},
+				PluginName: "test-plugin",
+			},
+			sentinel: pluginmodel.ErrInvalidAuthoringExample,
+			path:     "operation examples",
+			secrets:  []string{"operation-example-secret"},
+		},
+		{
+			name: "rejects_replacement_without_deprecation",
+			schema: &pluginmodel.OperationSchema{
+				Name:        "test.operation",
+				Replacement: "next.operation",
+				PluginName:  "test-plugin",
+			},
+			sentinel: pluginmodel.ErrInvalidDeprecationReplacement,
+			path:     "operation replacement",
+			secrets:  []string{"next.operation"},
+		},
+		{
+			name: "rejects_self_replacement",
+			schema: authoringOperation(map[string]pluginmodel.InputSchema{
+				"url": {Type: pluginmodel.InputTypeString, Deprecated: true, Replacement: "url"},
+			}),
+			sentinel: pluginmodel.ErrInvalidDeprecationReplacement,
+			path:     `input "url" replacement`,
+		},
+		{
+			name: "rejects_output_name_mismatch",
+			schema: &pluginmodel.OperationSchema{
+				Name:          "test.operation",
+				Outputs:       []string{"first"},
+				OutputSchemas: []pluginmodel.OutputSchema{{Name: "second", Type: pluginmodel.InputTypeString}},
+				PluginName:    "test-plugin",
+			},
+			sentinel: pluginmodel.ErrInvalidAuthoringConstraint,
+			path:     "outputs",
+			secrets:  []string{"first", "second"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := tt.schema.Validate()
+
+			require.Error(t, err)
+			assert.True(t, errors.Is(err, tt.sentinel), "expected %v to wrap %v", err, tt.sentinel)
+			assert.Contains(t, err.Error(), tt.path)
+			assert.NotContains(t, err.Error(), "+Inf")
+			for _, secret := range tt.secrets {
+				assert.NotContains(t, err.Error(), secret)
+			}
+		})
+	}
+}
+
+func authoringOperation(inputs map[string]pluginmodel.InputSchema) *pluginmodel.OperationSchema {
+	return &pluginmodel.OperationSchema{
+		Name:       "test.operation",
+		Inputs:     inputs,
+		PluginName: "test-plugin",
+	}
+}
 
 func TestOperationSchema_Creation(t *testing.T) {
 	schema := pluginmodel.OperationSchema{

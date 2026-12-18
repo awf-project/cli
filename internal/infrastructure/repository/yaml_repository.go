@@ -12,6 +12,7 @@ import (
 
 	domerrors "github.com/awf-project/cli/internal/domain/errors"
 	"github.com/awf-project/cli/internal/domain/ports"
+	"github.com/awf-project/cli/internal/domain/schema"
 	"github.com/awf-project/cli/internal/domain/workflow"
 	"github.com/awf-project/cli/internal/infrastructure/expression"
 )
@@ -38,63 +39,28 @@ func (r *YAMLRepository) WithSource(s Source) *YAMLRepository {
 
 // Load reads and parses a workflow from a YAML file.
 func (r *YAMLRepository) Load(ctx context.Context, name string) (*workflow.Workflow, error) {
-	filePath, ok := r.resolvePath(name)
-	if !ok {
-		return nil, domerrors.NewUserError(
-			domerrors.ErrorCodeUserInputMissingFile,
-			fmt.Sprintf("workflow not found: %s", name),
-			map[string]any{"name": name},
-			nil,
-		)
-	}
-
-	data, err := os.ReadFile(filePath)
+	raw, yamlWf, err := r.openRawWorkflow(ctx, name)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, domerrors.NewUserError(
-				domerrors.ErrorCodeUserInputMissingFile,
-				fmt.Sprintf("workflow file not found: %s", name),
-				map[string]any{"path": filePath},
-				err,
-			)
-		}
-		// File read error (not a YAML syntax error, but use SYSTEM.IO.READ_FAILED instead)
-		return nil, domerrors.NewSystemError(
-			domerrors.ErrorCodeSystemIOReadFailed,
-			fmt.Sprintf("failed to read workflow file: %s", filePath),
-			map[string]any{"path": filePath},
-			err,
-		)
-	}
-
-	// Parse YAML
-	var yamlWf yamlWorkflow
-	if unmarshalErr := yaml.Unmarshal(data, &yamlWf); unmarshalErr != nil {
-		return nil, WrapParseError(filePath, unmarshalErr).ToStructuredError()
-	}
-
-	// Parse states (custom handling for inline steps)
-	if parseErr := r.parseStates(data, &yamlWf); parseErr != nil {
-		return nil, WrapParseError(filePath, parseErr).ToStructuredError()
+		return nil, err
 	}
 
 	// Validate required fields
 	if yamlWf.Name == "" {
-		return nil, NewParseError(filePath, "name", "required field missing").ToStructuredError()
+		return nil, NewParseError(raw.Path, "name", "required field missing").ToStructuredError()
 	}
 	if yamlWf.States.Initial == "" {
-		return nil, NewParseError(filePath, "states.initial", "required field missing").ToStructuredError()
+		return nil, NewParseError(raw.Path, "states.initial", "required field missing").ToStructuredError()
 	}
 
 	// Map to domain
-	wf, err := mapToDomain(filePath, &yamlWf)
+	wf, err := mapToDomain(raw.Path, &yamlWf)
 	if err != nil {
 		// Check if it's a ParseError and convert to StructuredError
 		var pe *ParseError
 		if errors.As(err, &pe) {
 			return nil, pe.ToStructuredError()
 		}
-		return nil, err
+		return nil, newRawWorkflowMappingError(raw.Path, raw.Bytes, err)
 	}
 
 	// Domain validation
@@ -130,10 +96,102 @@ func (r *YAMLRepository) Load(ctx context.Context, name string) (*workflow.Workf
 			return nil, err
 		}
 
-		return nil, NewParseError(filePath, "", err.Error()).ToStructuredError()
+		return nil, NewParseError(raw.Path, "", err.Error()).ToStructuredError()
 	}
 
 	return wf, nil
+}
+
+// OpenRawWorkflow opens the lossless source document used by schema-aware
+// callers. It returns the raw snapshot even when schema-reference mapping fails.
+func (r *YAMLRepository) OpenRawWorkflow(ctx context.Context, name string) (schema.RawWorkflow, error) {
+	raw, _, err := r.openRawWorkflow(ctx, name)
+	return raw, err
+}
+
+func (r *YAMLRepository) openRawWorkflow(
+	_ context.Context,
+	name string,
+) (schema.RawWorkflow, yamlWorkflow, error) {
+	filePath, ok := r.resolvePath(name)
+	if !ok {
+		return schema.RawWorkflow{}, yamlWorkflow{}, domerrors.NewUserError(
+			domerrors.ErrorCodeUserInputMissingFile,
+			fmt.Sprintf("workflow not found: %s", name),
+			map[string]any{"name": name},
+			nil,
+		)
+	}
+
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return schema.RawWorkflow{}, yamlWorkflow{}, domerrors.NewUserError(
+				domerrors.ErrorCodeUserInputMissingFile,
+				fmt.Sprintf("workflow file not found: %s", name),
+				map[string]any{"path": filePath},
+				err,
+			)
+		}
+		// File read error (not a YAML syntax error, but use SYSTEM.IO.READ_FAILED instead)
+		return schema.RawWorkflow{}, yamlWorkflow{}, domerrors.NewSystemError(
+			domerrors.ErrorCodeSystemIOReadFailed,
+			fmt.Sprintf("failed to read workflow file: %s", filePath),
+			map[string]any{"path": filePath},
+			err,
+		)
+	}
+	raw := schema.NewRawWorkflow(filePath, data, schema.NewRevision(data), nil, nil)
+
+	// Parse YAML
+	var yamlWf yamlWorkflow
+	if unmarshalErr := yaml.Unmarshal(data, &yamlWf); unmarshalErr != nil {
+		return raw, yamlWorkflow{}, WrapParseError(filePath, unmarshalErr).ToStructuredError()
+	}
+
+	// Parse states (custom handling for inline steps)
+	if parseErr := r.parseStates(data, &yamlWf); parseErr != nil {
+		return raw, yamlWf, WrapParseError(filePath, parseErr).ToStructuredError()
+	}
+
+	reference, err := mapSchemaReference(yamlWf.Schema)
+	if err != nil {
+		return raw, yamlWf, newRawWorkflowMappingError(filePath, data, err)
+	}
+	raw.Reference = reference
+	return raw, yamlWf, nil
+}
+
+type rawWorkflowMappingError struct {
+	cause error
+	raw   schema.RawWorkflow
+}
+
+func newRawWorkflowMappingError(path string, source []byte, cause error) *rawWorkflowMappingError {
+	return &rawWorkflowMappingError{
+		cause: cause,
+		raw:   schema.NewRawWorkflow(path, source, schema.NewRevision(source), nil, nil),
+	}
+}
+
+func (e *rawWorkflowMappingError) Error() string {
+	return e.cause.Error()
+}
+
+func (e *rawWorkflowMappingError) Unwrap() error {
+	return e.cause
+}
+
+// RawWorkflow returns a defensive raw-document snapshot for callers that need
+// to diagnose or migrate source that could not be mapped to a typed workflow.
+func (e *rawWorkflowMappingError) RawWorkflow() schema.RawWorkflow {
+	return schema.NewRawWorkflow(
+		e.raw.Path,
+		e.raw.Bytes,
+		e.raw.Revision,
+		e.raw.Reference,
+		e.raw.View,
+	)
 }
 
 // List returns all workflow names in the repository.

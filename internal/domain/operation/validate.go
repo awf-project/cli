@@ -59,7 +59,7 @@ func validateInputs(schema *pluginmodel.OperationSchema, inputs map[string]any, 
 		inputSchema := schema.Inputs[inputName]
 		value, exists := inputs[inputName]
 
-		if issues := validateInput(inputName, inputSchema, value, exists, inputs, schema.PluginName); issues != nil {
+		if issues := validateInput(inputName, &inputSchema, value, exists, inputs, schema.PluginName); issues != nil {
 			for _, issue := range issues {
 				message := issue.message
 				if redact {
@@ -116,7 +116,7 @@ func getSortedInputNames(inputs map[string]pluginmodel.InputSchema) []string {
 }
 
 // validateInput validates a single input field and returns any errors
-func validateInput(name string, schema pluginmodel.InputSchema, value any, exists bool, inputs map[string]any, pluginName string) []inputValidationIssue {
+func validateInput(name string, schema *pluginmodel.InputSchema, value any, exists bool, inputs map[string]any, pluginName string) []inputValidationIssue {
 	var issues []inputValidationIssue
 
 	// Check required fields

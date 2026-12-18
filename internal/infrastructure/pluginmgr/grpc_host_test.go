@@ -1,6 +1,7 @@
 package pluginmgr
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/awf-project/cli/internal/domain/pluginmodel"
@@ -8,6 +9,15 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+var (
+	_ func(*pluginmodel.PluginInfo, *pluginv1.OperationSchema) (*pluginmodel.OperationSchema, error) = convertOperationSchema
+	_ func(*pluginv1.InputSchema) (string, pluginmodel.InputSchema, error)                           = convertInputSchema
+)
+
+func operationSchemaPluginInfo(name, version string) *pluginmodel.PluginInfo {
+	return &pluginmodel.PluginInfo{Manifest: &pluginmodel.Manifest{Name: name, Version: version}}
+}
 
 // TestConvertExecuteResponse_HappyPath tests successful conversion of ExecuteResponse.
 // Output field is mapped to Outputs["output"], Data entries are JSON-decoded and merged.
@@ -233,8 +243,9 @@ func TestConvertOperationSchema_HappyPath(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := convertOperationSchema(tt.pluginID, tt.schema)
+			got, err := convertOperationSchema(operationSchemaPluginInfo(tt.pluginID, "1.0.0"), tt.schema)
 
+			require.NoError(t, err)
 			require.NotNil(t, got)
 			assert.Equal(t, tt.want.Name, got.Name)
 			assert.Equal(t, tt.want.Description, got.Description)
@@ -252,8 +263,9 @@ func TestConvertOperationSchema_PluginNameInjection(t *testing.T) {
 		Name: "create-issue",
 	}
 
-	result := convertOperationSchema(pluginID, schema)
+	result, err := convertOperationSchema(operationSchemaPluginInfo(pluginID, "1.0.0"), schema)
 
+	require.NoError(t, err)
 	require.NotNil(t, result)
 	assert.Equal(t, pluginID, result.PluginName, "PluginName must be set to pluginID from context")
 }
@@ -319,8 +331,9 @@ func TestConvertInputSchema_HappyPath(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			id, got := convertInputSchema(tt.input)
+			id, got, err := convertInputSchema(tt.input)
 
+			require.NoError(t, err)
 			assert.Equal(t, tt.wantID, id, "returned ID should match InputSchema.Name")
 			assert.Equal(t, tt.want, got)
 		})
@@ -329,8 +342,9 @@ func TestConvertInputSchema_HappyPath(t *testing.T) {
 
 // TestConvertInputSchema_NilInput tests handling of nil InputSchema.
 func TestConvertInputSchema_NilInput(t *testing.T) {
-	id, schema := convertInputSchema(nil)
+	id, schema, err := convertInputSchema(nil)
 
+	require.ErrorIs(t, err, ErrNilInputSchema)
 	assert.Equal(t, "", id)
 	assert.Equal(t, pluginmodel.InputSchema{}, schema)
 }
@@ -415,8 +429,9 @@ func TestConvertInputSchema_AllTypes(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			id, got := convertInputSchema(tt.input)
+			id, got, err := convertInputSchema(tt.input)
 
+			require.NoError(t, err)
 			assert.Equal(t, tt.wantID, id)
 			assert.Equal(t, tt.want.Type, got.Type)
 			assert.Equal(t, tt.want.Required, got.Required)
@@ -481,8 +496,9 @@ func TestConvertOperationSchema_MultipleInputsOutputs(t *testing.T) {
 		},
 	}
 
-	result := convertOperationSchema(pluginID, schema)
+	result, err := convertOperationSchema(operationSchemaPluginInfo(pluginID, "1.0.0"), schema)
 
+	require.NoError(t, err)
 	require.NotNil(t, result)
 	assert.Equal(t, "github-plugin.create-issue", result.Name)
 	assert.Equal(t, "Create a GitHub issue", result.Description)
@@ -499,4 +515,244 @@ func TestConvertOperationSchema_MultipleInputsOutputs(t *testing.T) {
 	assert.Contains(t, result.Outputs, "issue_id")
 	assert.Contains(t, result.Outputs, "issue_url")
 	assert.Contains(t, result.Outputs, "created_at")
+}
+
+func TestConvertOperationSchemaAuthoringMetadata(t *testing.T) {
+	t.Run("preserves_every_authoring_field_and_presence", func(t *testing.T) {
+		wire := &pluginv1.OperationSchema{
+			Name:              "publish",
+			Description:       "Published operation",
+			MetadataAvailable: true,
+			ExamplesAvailable: true,
+			ExamplesJson: [][]byte{
+				[]byte(`{"result":"zulu"}`),
+				[]byte(`{"result":"alpha"}`),
+			},
+			Deprecated:  true,
+			Replacement: "publish-v2",
+			Inputs: []*pluginv1.InputSchema{{
+				Name:                 "payload",
+				Type:                 pluginmodel.InputTypeObject,
+				Required:             true,
+				Default:              `{"enabled":true}`,
+				HasDefault:           true,
+				Description:          "Payload",
+				Validation:           "nonblank",
+				ConstraintsAvailable: true,
+				Constraints: []*pluginv1.Constraint{
+					{Name: "pattern", CanonicalJsonValue: []byte(`"enabled"`)},
+					{Name: "maxItems", CanonicalJsonValue: []byte("3")},
+				},
+				ExamplesAvailable: true,
+				ExamplesJson: [][]byte{
+					[]byte(`{"enabled":true}`),
+					[]byte(`{"enabled":false}`),
+				},
+				Deprecated:  true,
+				Replacement: "request",
+			}},
+			Outputs: []*pluginv1.OutputSchema{
+				{
+					Name:                 "zeta",
+					Type:                 pluginmodel.InputTypeString,
+					Description:          "Result",
+					ConstraintsAvailable: true,
+					Constraints: []*pluginv1.Constraint{
+						{Name: "pattern", CanonicalJsonValue: []byte(`"z+"`)},
+						{Name: "minLength", CanonicalJsonValue: []byte("1")},
+					},
+					ExamplesAvailable: true,
+					ExamplesJson:      [][]byte{[]byte(`"zulu"`), []byte(`"alpha"`)},
+					Deprecated:        true,
+					Replacement:       "alpha",
+				},
+				{Name: "alpha", Type: pluginmodel.InputTypeString},
+			},
+		}
+
+		got, err := convertOperationSchema(operationSchemaPluginInfo("publisher", "2.3.4"), wire)
+
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		assert.Equal(t, "publisher.publish", got.Name)
+		assert.Equal(t, "publisher", got.PluginName)
+		assert.Equal(t, []map[string]any{{"result": "alpha"}, {"result": "zulu"}}, got.Examples)
+		assert.True(t, got.Deprecated)
+		assert.Equal(t, "publish-v2", got.Replacement)
+		input := got.Inputs["payload"]
+		assert.Equal(t, map[string]any{"enabled": true}, input.Default)
+		assert.Equal(t, []pluginmodel.Constraint{
+			{Name: "maxItems", Value: float64(3)},
+			{Name: "pattern", Value: "enabled"},
+		}, input.Constraints)
+		assert.Equal(t, []any{map[string]any{"enabled": false}, map[string]any{"enabled": true}}, input.Examples)
+		assert.True(t, input.Deprecated)
+		assert.Equal(t, "request", input.Replacement)
+		assert.Equal(t, []string{"alpha", "zeta"}, got.Outputs)
+		require.Len(t, got.OutputSchemas, 2)
+		assert.Equal(t, []pluginmodel.OutputSchema{
+			{Name: "alpha", Type: pluginmodel.InputTypeString},
+			{
+				Name:        "zeta",
+				Type:        pluginmodel.InputTypeString,
+				Description: "Result",
+				Constraints: []pluginmodel.Constraint{
+					{Name: "minLength", Value: float64(1)},
+					{Name: "pattern", Value: "z+"},
+				},
+				Examples:    []any{"alpha", "zulu"},
+				Deprecated:  true,
+				Replacement: "alpha",
+			},
+		}, got.OutputSchemas)
+	})
+
+	t.Run("nil_plugin_info", func(t *testing.T) {
+		got, err := convertOperationSchema(nil, &pluginv1.OperationSchema{Name: "publish"})
+
+		assert.Nil(t, got)
+		require.ErrorIs(t, err, ErrNilPluginInfo)
+	})
+
+	t.Run("nil_manifest", func(t *testing.T) {
+		got, err := convertOperationSchema(&pluginmodel.PluginInfo{}, &pluginv1.OperationSchema{Name: "publish"})
+
+		assert.Nil(t, got)
+		require.ErrorIs(t, err, ErrNilPluginManifest)
+	})
+
+	t.Run("nil_operation_schema", func(t *testing.T) {
+		got, err := convertOperationSchema(operationSchemaPluginInfo("publisher", "2.3.4"), nil)
+
+		assert.Nil(t, got)
+		require.ErrorIs(t, err, ErrNilOperationSchema)
+	})
+
+	t.Run("nil_input_schema", func(t *testing.T) {
+		got, err := convertOperationSchema(
+			operationSchemaPluginInfo("publisher", "2.3.4"),
+			&pluginv1.OperationSchema{Name: "publish", Inputs: []*pluginv1.InputSchema{nil}},
+		)
+
+		assert.Nil(t, got)
+		require.ErrorIs(t, err, ErrNilInputSchema)
+		assert.Contains(t, err.Error(), `operation "publish" input`)
+	})
+
+	t.Run("preserves_absent_and_explicit_empty_collections", func(t *testing.T) {
+		absent, err := convertOperationSchema(operationSchemaPluginInfo("legacy", "0.9.0"), &pluginv1.OperationSchema{
+			Name: "name-only",
+			Inputs: []*pluginv1.InputSchema{{
+				Name: "value", Type: pluginmodel.InputTypeString,
+			}},
+		})
+		require.NoError(t, err)
+		assert.Nil(t, absent.OutputSchemas)
+		assert.Nil(t, absent.Examples)
+		assert.Nil(t, absent.Inputs["value"].Constraints)
+		assert.Nil(t, absent.Inputs["value"].Examples)
+
+		explicit, err := convertOperationSchema(operationSchemaPluginInfo("publisher", "2.3.4"), &pluginv1.OperationSchema{
+			Name:              "empty",
+			MetadataAvailable: true,
+			ExamplesAvailable: true,
+			Inputs: []*pluginv1.InputSchema{{
+				Name: "value", Type: pluginmodel.InputTypeString,
+				ConstraintsAvailable: true, ExamplesAvailable: true,
+			}},
+			Outputs: []*pluginv1.OutputSchema{},
+		})
+		require.NoError(t, err)
+		assert.NotNil(t, explicit.OutputSchemas)
+		assert.NotNil(t, explicit.Examples)
+		assert.NotNil(t, explicit.Inputs["value"].Constraints)
+		assert.NotNil(t, explicit.Inputs["value"].Examples)
+	})
+
+	tests := []struct {
+		name     string
+		wire     *pluginv1.OperationSchema
+		sentinel error
+		path     string
+		rejected string
+	}{
+		{
+			name: "rejects_malformed_constraint",
+			wire: &pluginv1.OperationSchema{Name: "publish", Inputs: []*pluginv1.InputSchema{{
+				Name: "payload", ConstraintsAvailable: true, Constraints: []*pluginv1.Constraint{{
+					Name: "limit", CanonicalJsonValue: []byte(`{"redaction-marker":`),
+				}},
+			}}},
+			sentinel: pluginmodel.ErrInvalidAuthoringConstraint,
+			path:     `operation "publish" input: input "payload" constraints`,
+			rejected: "redaction-marker",
+		},
+		{
+			name: "rejects_noncanonical_constraint",
+			wire: &pluginv1.OperationSchema{Name: "publish", Inputs: []*pluginv1.InputSchema{{
+				Name: "payload", ConstraintsAvailable: true, Constraints: []*pluginv1.Constraint{{
+					Name: "limit", CanonicalJsonValue: []byte(`{ "redaction-marker": 1 }`),
+				}},
+			}}},
+			sentinel: pluginmodel.ErrInvalidAuthoringConstraint,
+			path:     `operation "publish" input: input "payload" constraints`,
+			rejected: "redaction-marker",
+		},
+		{
+			name: "rejects_malformed_input_example",
+			wire: &pluginv1.OperationSchema{Name: "publish", Inputs: []*pluginv1.InputSchema{{
+				Name: "payload", ExamplesAvailable: true, ExamplesJson: [][]byte{[]byte(`{"input-secret":`)},
+			}}},
+			sentinel: pluginmodel.ErrInvalidAuthoringExample,
+			path:     `operation "publish" input: input "payload" examples`,
+			rejected: "input-secret",
+		},
+		{
+			name: "rejects_malformed_output_example",
+			wire: &pluginv1.OperationSchema{Name: "publish", MetadataAvailable: true, Outputs: []*pluginv1.OutputSchema{{
+				Name: "result", ExamplesAvailable: true, ExamplesJson: [][]byte{[]byte(`{"output-secret":`)},
+			}}},
+			sentinel: pluginmodel.ErrInvalidAuthoringExample,
+			path:     `operation "publish": output "result" examples`,
+			rejected: "output-secret",
+		},
+		{
+			name: "rejects_malformed_operation_example",
+			wire: &pluginv1.OperationSchema{
+				Name: "publish", ExamplesAvailable: true,
+				ExamplesJson: [][]byte{[]byte(`{"operation-secret":`)},
+			},
+			sentinel: pluginmodel.ErrInvalidAuthoringExample,
+			path:     `operation "publish" examples`,
+			rejected: "operation-secret",
+		},
+		{
+			name: "rejects_invalid_default_presence",
+			wire: &pluginv1.OperationSchema{Name: "publish", Inputs: []*pluginv1.InputSchema{{
+				Name: "payload", HasDefault: true, Default: `{"default-secret":`,
+			}}},
+			sentinel: pluginmodel.ErrInvalidAuthoringExample,
+			path:     `operation "publish" input: input "payload" default`,
+			rejected: "default-secret",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := convertOperationSchema(operationSchemaPluginInfo("publisher", "2.3.4"), tt.wire)
+
+			assert.Nil(t, got)
+			require.Error(t, err)
+			assert.True(t, errors.Is(err, tt.sentinel))
+			assert.Contains(t, err.Error(), tt.path)
+			assert.NotContains(t, err.Error(), tt.rejected)
+			assert.NotContains(t, err.Error(), "{")
+		})
+	}
+}
+
+func TestConvertInputSchemaNullDefault(t *testing.T) {
+	_, input, err := convertInputSchema(&pluginv1.InputSchema{Name: "optional", Type: "string", HasDefault: true, Default: "null"})
+	require.NoError(t, err)
+	require.Nil(t, input.Default)
+	require.True(t, input.ExplicitNullDefault)
 }

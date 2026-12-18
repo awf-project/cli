@@ -24,6 +24,7 @@ import (
 	domainerrors "github.com/awf-project/cli/internal/domain/errors"
 	"github.com/awf-project/cli/internal/domain/pluginmodel"
 	"github.com/awf-project/cli/internal/domain/ports"
+	"github.com/awf-project/cli/internal/domain/schema"
 	infralogger "github.com/awf-project/cli/internal/infrastructure/logger"
 	"github.com/awf-project/cli/pkg/plugin/sdk"
 	"github.com/awf-project/cli/pkg/registry"
@@ -32,6 +33,8 @@ import (
 
 // ErrNoPluginsConfigured indicates no plugin loader or directory is configured.
 var ErrNoPluginsConfigured = errors.New("rpc_manager: no plugins configured")
+
+var _ ports.PluginSchemaProvider = (*RPCPluginManager)(nil)
 
 // operationsNotImplementedMarker is the exact error string returned by
 // pkg/plugin/sdk/grpc_plugin.go operationServiceServer.Execute when the plugin
@@ -808,12 +811,25 @@ func (m *RPCPluginManager) connectionsSnapshot() map[string]*pluginConnection {
 	return conns
 }
 
+func (m *RPCPluginManager) pluginConnectionsSnapshot() (
+	infos map[string]*pluginmodel.PluginInfo,
+	connections map[string]*pluginConnection,
+) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	infos = make(map[string]*pluginmodel.PluginInfo, len(m.plugins))
+	maps.Copy(infos, m.plugins)
+	connections = make(map[string]*pluginConnection, len(m.connections))
+	maps.Copy(connections, m.connections)
+	return infos, connections
+}
+
 // GetOperation returns an operation schema by name, searching all connected plugins.
 // Name format is "pluginName.operationName" (consistent with built-in providers).
 // Uses an internal 5s timeout per call because the port interface does not accept ctx.
 func (m *RPCPluginManager) GetOperation(name string) (*pluginmodel.OperationSchema, bool) {
 	pluginID, opName := splitOperationName(name)
-	conns := m.connectionsSnapshot()
+	infos, conns := m.pluginConnectionsSnapshot()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -828,7 +844,11 @@ func (m *RPCPluginManager) GetOperation(name string) (*pluginmodel.OperationSche
 		if err != nil || resp == nil || resp.Operation == nil {
 			return nil, false
 		}
-		return convertOperationSchema(pluginID, resp.Operation), true
+		domainSchema, conversionErr := convertOperationSchema(infos[pluginID], resp.Operation)
+		if conversionErr != nil {
+			return nil, false
+		}
+		return domainSchema, true
 	}
 
 	// Unprefixed: search all plugins (fallback).
@@ -840,7 +860,11 @@ func (m *RPCPluginManager) GetOperation(name string) (*pluginmodel.OperationSche
 		if err != nil || resp == nil || resp.Operation == nil {
 			continue
 		}
-		return convertOperationSchema(pid, resp.Operation), true
+		domainSchema, conversionErr := convertOperationSchema(infos[pid], resp.Operation)
+		if conversionErr != nil {
+			continue
+		}
+		return domainSchema, true
 	}
 	return nil, false
 }
@@ -849,7 +873,7 @@ func (m *RPCPluginManager) GetOperation(name string) (*pluginmodel.OperationSche
 // Calls gRPC ListOperations on each connection; skips plugins that fail.
 // Uses an internal 5s timeout per call because the port interface does not accept ctx.
 func (m *RPCPluginManager) ListOperations() []*pluginmodel.OperationSchema {
-	conns := m.connectionsSnapshot()
+	infos, conns := m.pluginConnectionsSnapshot()
 
 	result := make([]*pluginmodel.OperationSchema, 0)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -864,11 +888,223 @@ func (m *RPCPluginManager) ListOperations() []*pluginmodel.OperationSchema {
 		}
 		for _, schema := range resp.Operations {
 			if schema != nil {
-				result = append(result, convertOperationSchema(pluginID, schema))
+				domainSchema, conversionErr := convertOperationSchema(infos[pluginID], schema)
+				if conversionErr == nil {
+					result = append(result, domainSchema)
+				}
 			}
 		}
 	}
 	return result
+}
+
+func (m *RPCPluginManager) ListPluginSchemas(
+	ctx context.Context,
+) ([]schema.PluginSchema, []schema.Diagnostic, error) {
+	infos, connections := m.pluginConnectionsSnapshot()
+	m.mu.RLock()
+	hostVersion := m.hostVersion
+	m.mu.RUnlock()
+
+	pluginIDs := make([]string, 0, len(infos))
+	for pluginID := range infos {
+		pluginIDs = append(pluginIDs, pluginID)
+	}
+	slices.Sort(pluginIDs)
+
+	providers := make([]schema.PluginSchema, 0, len(pluginIDs))
+	var diagnostics []schema.Diagnostic
+	for _, pluginID := range pluginIDs {
+		inspection, err := inspectPluginSchema(ctx, hostVersion, infos[pluginID], connections[pluginID])
+		if err != nil {
+			var noProviders []schema.PluginSchema
+			var noDiagnostics []schema.Diagnostic
+			return noProviders, noDiagnostics, err
+		}
+		if !inspection.include {
+			continue
+		}
+		providers = append(providers, inspection.provider)
+		diagnostics = append(diagnostics, inspection.diagnostics...)
+	}
+
+	slices.SortFunc(providers, func(left, right schema.PluginSchema) int {
+		if byName := strings.Compare(left.Provider, right.Provider); byName != 0 {
+			return byName
+		}
+		return strings.Compare(left.PluginVersion, right.PluginVersion)
+	})
+	return providers, diagnostics, nil
+}
+
+type pluginSchemaInspection struct {
+	provider    schema.PluginSchema
+	diagnostics []schema.Diagnostic
+	include     bool
+}
+
+func inspectPluginSchema(
+	ctx context.Context,
+	hostVersion string,
+	info *pluginmodel.PluginInfo,
+	connection *pluginConnection,
+) (pluginSchemaInspection, error) {
+	providerName, pluginVersion := pluginSchemaIdentity(info)
+	inspection := pluginSchemaInspection{
+		provider: schema.PluginSchema{Provider: providerName, PluginVersion: pluginVersion},
+		include:  true,
+	}
+	if info == nil || info.Manifest == nil {
+		diagnostic := missingPluginMetadataDiagnostic(providerName, pluginVersion)
+		inspection.addDiagnostic(&diagnostic)
+		return inspection, nil
+	}
+	if !info.Manifest.HasCapability(pluginmodel.CapabilityOperations) {
+		inspection.include = false
+		return inspection, nil
+	}
+	if diagnostic := pluginVersionDiagnostic(info.Manifest, hostVersion, providerName, pluginVersion); diagnostic != nil {
+		inspection.addDiagnostic(diagnostic)
+		return inspection, nil
+	}
+	if connection == nil || connection.operation == nil {
+		diagnostic := missingPluginMetadataDiagnostic(providerName, pluginVersion)
+		inspection.addDiagnostic(&diagnostic)
+		return inspection, nil
+	}
+
+	probe, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	response, err := connection.operation.ListOperations(probe, &pluginv1.ListOperationsRequest{}, grpc.MaxCallRecvMsgSize(1<<20))
+	if err != nil {
+		if ctx.Err() != nil {
+			return pluginSchemaInspection{}, fmt.Errorf("list operation schemas: %w", ctx.Err())
+		}
+		inspection.addDiagnostic(&schema.Diagnostic{Severity: schema.SeverityError, Code: "plugin_metadata_unavailable", Path: "plugins." + providerName + ".operations", Message: "Operation metadata request failed", ManualAction: "Check plugin health and retry discovery."})
+		return inspection, nil
+	}
+	inspection.provider.MetadataAvailable = response != nil
+	if response == nil {
+		diagnostic := invalidPluginMetadataDiagnostic(providerName, pluginVersion, "operations")
+		inspection.addDiagnostic(&diagnostic)
+		return inspection, nil
+	}
+
+	missingMetadata := false
+	for operationIndex, wire := range response.Operations {
+		if wire == nil {
+			path := fmt.Sprintf("operations[%d]", operationIndex)
+			diagnostic := invalidPluginMetadataDiagnostic(providerName, pluginVersion, path)
+			inspection.addDiagnostic(&diagnostic)
+			continue
+		}
+		if !wire.MetadataAvailable {
+			missingMetadata = true
+			inspection.provider.MetadataAvailable = false
+		}
+		operation, conversionErr := convertOperationSchema(info, wire)
+		if conversionErr != nil {
+			path := pluginMetadataErrorPath(conversionErr)
+			diagnostic := invalidPluginMetadataDiagnostic(providerName, pluginVersion, path)
+			inspection.addDiagnostic(&diagnostic)
+			continue
+		}
+		inspection.provider.Operations = append(inspection.provider.Operations, *operation)
+	}
+	if missingMetadata {
+		diagnostic := missingPluginMetadataDiagnostic(providerName, pluginVersion)
+		inspection.addDiagnostic(&diagnostic)
+	}
+	slices.SortFunc(inspection.provider.Operations, func(left, right pluginmodel.OperationSchema) int {
+		return strings.Compare(left.Name, right.Name)
+	})
+	return inspection, nil
+}
+
+func (i *pluginSchemaInspection) addDiagnostic(diagnostic *schema.Diagnostic) {
+	i.provider.MetadataAvailable = false
+	i.provider.Diagnostics = append(i.provider.Diagnostics, *diagnostic)
+	i.diagnostics = append(i.diagnostics, *diagnostic)
+}
+
+func pluginSchemaIdentity(info *pluginmodel.PluginInfo) (name, version string) {
+	if info == nil || info.Manifest == nil {
+		return "<unknown>", "<unknown>"
+	}
+	name = info.Manifest.Name
+	if name == "" {
+		name = "<unknown>"
+	}
+	version = info.Manifest.Version
+	if version == "" {
+		version = "<unknown>"
+	}
+	return name, version
+}
+
+func pluginVersionDiagnostic(manifest *pluginmodel.Manifest, hostVersion, providerName, pluginVersion string) *schema.Diagnostic {
+	if manifest.AWFVersion == "" {
+		return nil
+	}
+	constraint := normalizePluginVersionConstraint(manifest.AWFVersion)
+	compatible, err := registry.CheckVersionConstraint(constraint, hostVersion)
+	if err != nil {
+		diagnostic := invalidPluginMetadataDiagnostic(providerName, pluginVersion, "manifest.awf_version")
+		return &diagnostic
+	}
+	if compatible {
+		return nil
+	}
+	diagnostic := incompatiblePluginMetadataDiagnostic(providerName, pluginVersion, hostVersion)
+	return &diagnostic
+}
+
+func normalizePluginVersionConstraint(constraint string) string {
+	replacer := strings.NewReplacer(
+		">= ", ">=", "<= ", "<=", "== ", "==", "!= ", "!=", "> ", ">", "< ", "<", "~ ", "~", "^ ", "^",
+	)
+	return replacer.Replace(constraint)
+}
+
+func missingPluginMetadataDiagnostic(name, version string) schema.Diagnostic {
+	return schema.Diagnostic{
+		Severity: schema.SeverityError,
+		Code:     schema.DiagnosticCode("plugin_metadata_missing"),
+		Message:  fmt.Sprintf("plugin %s@%s does not publish operation metadata", name, version),
+	}
+}
+
+func invalidPluginMetadataDiagnostic(name, version, path string) schema.Diagnostic {
+	return schema.Diagnostic{
+		Path:     path,
+		Severity: schema.SeverityError,
+		Code:     schema.DiagnosticCode("plugin_metadata_invalid"),
+		Message:  fmt.Sprintf("plugin %s@%s publishes invalid metadata at %s", name, version, path),
+	}
+}
+
+func incompatiblePluginMetadataDiagnostic(name, version, hostVersion string) schema.Diagnostic {
+	return schema.Diagnostic{
+		Severity: schema.SeverityError,
+		Code:     schema.DiagnosticCode("plugin_metadata_incompatible"),
+		Message:  fmt.Sprintf("plugin %s@%s metadata is incompatible with AWF %s", name, version, hostVersion),
+	}
+}
+
+func pluginMetadataErrorPath(err error) string {
+	message := err.Error()
+	for _, sentinel := range []error{
+		pluginmodel.ErrInvalidAuthoringConstraint,
+		pluginmodel.ErrInvalidAuthoringExample,
+		pluginmodel.ErrInvalidDeprecationReplacement,
+		ErrNilOperationSchema,
+		ErrNilInputSchema,
+	} {
+		if errors.Is(err, sentinel) {
+			return strings.TrimSuffix(message, ": "+sentinel.Error())
+		}
+	}
+	return "operation_metadata"
 }
 
 // Execute delegates an operation call to the correct connected plugin via gRPC.

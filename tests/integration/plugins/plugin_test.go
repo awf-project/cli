@@ -319,6 +319,44 @@ func TestOperationRegistry_Integration(t *testing.T) {
 	assert.False(t, found)
 }
 
+// TestOperationRegistryAuthoringMetadata_Integration verifies enriched operation
+// metadata survives validation and the real registry registration/lookup boundary.
+func TestOperationRegistryAuthoringMetadata_Integration(t *testing.T) {
+	registry := pluginmgr.NewOperationRegistry()
+	op := &pluginmodel.OperationSchema{
+		Name:        "metadata.describe",
+		Description: "Describe authoring metadata",
+		Inputs: map[string]pluginmodel.InputSchema{
+			"query": {
+				Type:        pluginmodel.InputTypeString,
+				Description: "Query to describe",
+				Constraints: []pluginmodel.Constraint{{Name: "minLength", Value: 1}},
+				Examples:    []any{"status"},
+			},
+		},
+		Outputs: []string{"result"},
+		OutputSchemas: []pluginmodel.OutputSchema{{
+			Name:        "result",
+			Type:        pluginmodel.InputTypeString,
+			Description: "Metadata result",
+			Examples:    []any{"available"},
+		}},
+		Examples:   []map[string]any{{"result": "available"}},
+		PluginName: "metadata-plugin",
+	}
+
+	require.NoError(t, op.Validate())
+	require.NoError(t, registry.RegisterOperation(op))
+
+	retrieved, found := registry.GetOperation("metadata.describe")
+	require.True(t, found)
+	require.NotNil(t, retrieved)
+	assert.Equal(t, "Query to describe", retrieved.Inputs["query"].Description)
+	assert.Equal(t, []pluginmodel.Constraint{{Name: "minLength", Value: 1}}, retrieved.Inputs["query"].Constraints)
+	assert.Equal(t, []any{"available"}, retrieved.OutputSchemas[0].Examples)
+	assert.Equal(t, []map[string]any{{"result": "available"}}, retrieved.Examples)
+}
+
 // TestCLI_Plugin_List_Integration tests the `awf plugin list` command.
 func TestCLI_Plugin_List_Integration(t *testing.T) {
 	tmpDir := t.TempDir()

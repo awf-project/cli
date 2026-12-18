@@ -1,0 +1,9 @@
+schema:
+  id: awf.workflow
+  version: 9.0.0
+name: future-schema
+states:
+  initial: done
+  done:
+    type: terminal
+    status: success

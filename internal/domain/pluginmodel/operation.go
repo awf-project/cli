@@ -1,6 +1,8 @@
 package pluginmodel
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -28,51 +30,90 @@ var ValidValidationRules = []string{
 	"nonblank",
 }
 
-type OperationSchema struct {
+var (
+	ErrInvalidAuthoringConstraint    = errors.New("invalid authoring constraint")
+	ErrInvalidAuthoringExample       = errors.New("invalid authoring example")
+	ErrInvalidDeprecationReplacement = errors.New("invalid deprecation replacement")
+)
+
+type Constraint struct {
+	Name  string
+	Value any
+}
+
+type OutputSchema struct {
 	Name        string
+	Type        string
 	Description string
-	Inputs      map[string]InputSchema
-	Outputs     []string
-	PluginName  string
+	Constraints []Constraint
+	Examples    []any
+	Deprecated  bool
+	Replacement string
+}
+
+type OperationSchema struct {
+	Name          string
+	Description   string
+	Inputs        map[string]InputSchema
+	Outputs       []string
+	OutputSchemas []OutputSchema
+	Examples      []map[string]any
+	Deprecated    bool
+	Replacement   string
+	PluginName    string
 }
 
 func (o *OperationSchema) Validate() error {
-	if o.Name == "" {
+	if err := o.validateIdentity(); err != nil {
+		return err
+	}
+
+	if err := validateReplacement("operation replacement", o.Name, o.Deprecated, o.Replacement); err != nil {
+		return err
+	}
+	if err := o.validateInputs(); err != nil {
+		return err
+	}
+	if err := o.validateOutputs(); err != nil {
+		return err
+	}
+	if err := canonicalSort(o.Examples); err != nil {
+		return fmt.Errorf("operation examples: %w", ErrInvalidAuthoringExample)
+	}
+
+	return nil
+}
+
+func (o *OperationSchema) validateIdentity() error {
+	if isBlank(o.Name) {
 		return errors.New("operation name cannot be empty")
 	}
-
-	trimmedName := ""
-	for _, r := range o.Name {
-		if r != ' ' && r != '\t' && r != '\n' && r != '\r' {
-			trimmedName = o.Name
-			break
-		}
-	}
-	if trimmedName == "" {
-		return errors.New("operation name cannot be empty")
-	}
-
-	if o.PluginName == "" {
+	if isBlank(o.PluginName) {
 		return errors.New("plugin name cannot be empty")
 	}
+	return nil
+}
 
-	trimmedPluginName := ""
-	for _, r := range o.PluginName {
-		if r != ' ' && r != '\t' && r != '\n' && r != '\r' {
-			trimmedPluginName = o.PluginName
-			break
-		}
+func (o *OperationSchema) validateInputs() error {
+	inputNames := make([]string, 0, len(o.Inputs))
+	for name := range o.Inputs {
+		inputNames = append(inputNames, name)
 	}
-	if trimmedPluginName == "" {
-		return errors.New("plugin name cannot be empty")
-	}
-
-	for name, inputSchema := range o.Inputs {
-		if err := inputSchema.Validate(); err != nil {
+	slices.Sort(inputNames)
+	for _, name := range inputNames {
+		inputSchema := o.Inputs[name]
+		if err := inputSchema.validate(name); err != nil {
+			if isAuthoringError(err) {
+				return fmt.Errorf("input %q %w", name, err)
+			}
 			return fmt.Errorf("invalid input schema for %q: %w", name, err)
 		}
+		o.Inputs[name] = inputSchema
 	}
+	return nil
+}
 
+func (o *OperationSchema) validateOutputs() error {
 	if len(o.Outputs) > 0 {
 		seen := make(map[string]bool)
 		for _, output := range o.Outputs {
@@ -86,30 +127,85 @@ func (o *OperationSchema) Validate() error {
 		}
 	}
 
+	if o.OutputSchemas != nil {
+		if err := o.validateOutputNamesMatch(); err != nil {
+			return err
+		}
+
+		for index := range o.OutputSchemas {
+			if err := o.OutputSchemas[index].validate(); err != nil {
+				return err
+			}
+		}
+		slices.SortFunc(o.OutputSchemas, func(left, right OutputSchema) int {
+			return bytes.Compare([]byte(left.Name), []byte(right.Name))
+		})
+	}
+
+	slices.Sort(o.Outputs)
 	return nil
+}
+
+func (o *OperationSchema) validateOutputNamesMatch() error {
+	if o.Outputs == nil {
+		return nil
+	}
+	if len(o.Outputs) != len(o.OutputSchemas) {
+		return fmt.Errorf("outputs: %w: output metadata names do not match", ErrInvalidAuthoringConstraint)
+	}
+	for index := range o.Outputs {
+		if o.Outputs[index] != o.OutputSchemas[index].Name {
+			return fmt.Errorf("outputs: %w: output metadata names do not match", ErrInvalidAuthoringConstraint)
+		}
+	}
+	return nil
+}
+
+func isBlank(value string) bool {
+	if value == "" {
+		return true
+	}
+	for _, character := range value {
+		if character != ' ' && character != '\t' && character != '\n' && character != '\r' {
+			return false
+		}
+	}
+	return true
 }
 
 func (o *OperationSchema) GetRequiredInputs() []string {
 	result := []string{}
 
-	for name, schema := range o.Inputs {
+	for name := range o.Inputs {
+		schema := o.Inputs[name]
 		if schema.Required {
 			result = append(result, name)
 		}
 	}
+	slices.Sort(result)
 
 	return result
 }
 
 type InputSchema struct {
-	Type        string
-	Required    bool
-	Default     any
-	Description string
-	Validation  string
+	// ExplicitNullDefault preserves gRPC presence without changing frozen artifact JSON.
+	ExplicitNullDefault bool `json:"-" yaml:"-"`
+	Type                string
+	Required            bool
+	Default             any
+	Description         string
+	Validation          string
+	Constraints         []Constraint
+	Examples            []any
+	Deprecated          bool
+	Replacement         string
 }
 
 func (i *InputSchema) Validate() error {
+	return i.validate("")
+}
+
+func (i *InputSchema) validate(name string) error {
 	if i.Type == "" {
 		return errors.New("input schema type cannot be empty")
 	}
@@ -126,9 +222,113 @@ func (i *InputSchema) Validate() error {
 		if err := i.validateDefaultType(); err != nil {
 			return err
 		}
+		if _, err := json.Marshal(i.Default); err != nil {
+			return fmt.Errorf("default: %w", ErrInvalidAuthoringExample)
+		}
 	}
 
+	if err := canonicalizeConstraints(i.Constraints); err != nil {
+		return fmt.Errorf("constraints: %w", err)
+	}
+	if err := canonicalSort(i.Examples); err != nil {
+		return fmt.Errorf("examples: %w", ErrInvalidAuthoringExample)
+	}
+	return validateReplacement("replacement", name, i.Deprecated, i.Replacement)
+}
+
+func (o *OutputSchema) validate() error {
+	if o.Name == "" {
+		return errors.New("output name cannot be empty")
+	}
+	if !slices.Contains(ValidInputTypes, o.Type) {
+		return fmt.Errorf("output %q type must be one of %v", o.Name, ValidInputTypes)
+	}
+	if err := canonicalizeConstraints(o.Constraints); err != nil {
+		return fmt.Errorf("output %q constraints: %w", o.Name, err)
+	}
+	if err := canonicalSort(o.Examples); err != nil {
+		return fmt.Errorf("output %q examples: %w", o.Name, ErrInvalidAuthoringExample)
+	}
+	return validateReplacement(fmt.Sprintf("output %q replacement", o.Name), o.Name, o.Deprecated, o.Replacement)
+}
+
+func canonicalizeConstraints(constraints []Constraint) error {
+	type keyedConstraint struct {
+		constraint Constraint
+		canonical  []byte
+	}
+
+	keyed := make([]keyedConstraint, len(constraints))
+	seen := make(map[string]struct{}, len(constraints))
+	for index := range constraints {
+		constraint := constraints[index]
+		if constraint.Name == "" {
+			return fmt.Errorf("%w: name cannot be empty", ErrInvalidAuthoringConstraint)
+		}
+		if _, exists := seen[constraint.Name]; exists {
+			return fmt.Errorf("%w: duplicate %q", ErrInvalidAuthoringConstraint, constraint.Name)
+		}
+		seen[constraint.Name] = struct{}{}
+
+		canonical, err := json.Marshal(constraint.Value)
+		if err != nil {
+			return fmt.Errorf("%w: value cannot be represented as canonical JSON", ErrInvalidAuthoringConstraint)
+		}
+		keyed[index] = keyedConstraint{constraint: constraint, canonical: canonical}
+	}
+
+	slices.SortFunc(keyed, func(left, right keyedConstraint) int {
+		if result := bytes.Compare([]byte(left.constraint.Name), []byte(right.constraint.Name)); result != 0 {
+			return result
+		}
+		return bytes.Compare(left.canonical, right.canonical)
+	})
+	for index := range keyed {
+		constraints[index] = keyed[index].constraint
+	}
 	return nil
+}
+
+func canonicalSort[T any](values []T) error {
+	type keyedValue struct {
+		value     T
+		canonical []byte
+	}
+
+	keyed := make([]keyedValue, len(values))
+	for index := range values {
+		canonical, err := json.Marshal(values[index])
+		if err != nil {
+			return fmt.Errorf("marshal canonical JSON: %w", err)
+		}
+		keyed[index] = keyedValue{value: values[index], canonical: canonical}
+	}
+	slices.SortFunc(keyed, func(left, right keyedValue) int {
+		return bytes.Compare(left.canonical, right.canonical)
+	})
+	for index := range keyed {
+		values[index] = keyed[index].value
+	}
+	return nil
+}
+
+func validateReplacement(path, name string, deprecated bool, replacement string) error {
+	if replacement == "" {
+		return nil
+	}
+	if !deprecated {
+		return fmt.Errorf("%s: %w: replacement requires deprecation", path, ErrInvalidDeprecationReplacement)
+	}
+	if name != "" && replacement == name {
+		return fmt.Errorf("%s: %w: replacement must identify a different field", path, ErrInvalidDeprecationReplacement)
+	}
+	return nil
+}
+
+func isAuthoringError(err error) bool {
+	return errors.Is(err, ErrInvalidAuthoringConstraint) ||
+		errors.Is(err, ErrInvalidAuthoringExample) ||
+		errors.Is(err, ErrInvalidDeprecationReplacement)
 }
 
 func (i *InputSchema) validateDefaultType() error {

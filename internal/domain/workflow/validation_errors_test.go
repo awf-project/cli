@@ -335,3 +335,74 @@ func TestValidationCode_CanBeUsedAsMapKey(t *testing.T) {
 	assert.Equal(t, "Referenced sub-workflow not found", codeMessages[ErrUndefinedSubworkflow])
 	assert.Equal(t, "Sub-workflow nesting too deep", codeMessages[ErrMaxNestingExceeded])
 }
+
+func TestSchemaDiagnosticIncludesManualAction(t *testing.T) {
+	tests := []struct {
+		name     string
+		expected ValidationError
+		add      func(*ValidationResult)
+	}{
+		{
+			name: "error diagnostic",
+			expected: ValidationError{
+				Level:        ValidationLevelError,
+				Code:         ErrSchemaManualResolutionRequired,
+				Path:         "states.deploy.operation",
+				Message:      "operation cannot be migrated automatically",
+				ManualAction: "replace the operation with a supported equivalent",
+			},
+			add: func(result *ValidationResult) {
+				result.AddErrorWithAction(
+					ErrSchemaManualResolutionRequired,
+					"states.deploy.operation",
+					"operation cannot be migrated automatically",
+					"replace the operation with a supported equivalent",
+				)
+			},
+		},
+		{
+			name: "warning diagnostic",
+			expected: ValidationError{
+				Level:        ValidationLevelWarning,
+				Code:         ErrPluginMetadataIncompatible,
+				Path:         "plugins.release.schema",
+				Message:      "plugin metadata targets an incompatible schema",
+				ManualAction: "upgrade the plugin before migrating the workflow",
+			},
+			add: func(result *ValidationResult) {
+				result.AddWarningWithAction(
+					ErrPluginMetadataIncompatible,
+					"plugins.release.schema",
+					"plugin metadata targets an incompatible schema",
+					"upgrade the plugin before migrating the workflow",
+				)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := &ValidationResult{}
+			tt.add(result)
+
+			issues := result.AllIssues()
+			require.Len(t, issues, 1)
+			assert.Equal(t, tt.expected, issues[0])
+		})
+	}
+
+	codes := map[ValidationCode]string{
+		ErrSchemaReferenceEmpty:           "schema_reference_empty",
+		ErrSchemaReferenceMalformed:       "schema_reference_malformed",
+		ErrSchemaUnsupportedVersion:       "schema_unsupported_version",
+		ErrSchemaAmbiguousVersion:         "schema_ambiguous_version",
+		ErrSchemaMigrationUnavailable:     "schema_migration_unavailable",
+		ErrSchemaManualResolutionRequired: "schema_manual_resolution_required",
+		ErrPluginMetadataMissing:          "plugin_metadata_missing",
+		ErrPluginMetadataInvalid:          "plugin_metadata_invalid",
+		ErrPluginMetadataIncompatible:     "plugin_metadata_incompatible",
+	}
+	for code, expected := range codes {
+		assert.Equal(t, expected, string(code))
+	}
+}
