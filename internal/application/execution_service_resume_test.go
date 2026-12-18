@@ -319,13 +319,16 @@ func TestExecutionService_ResumedAttemptsKeepStableWorkflowIdentity(t *testing.T
 	initialStartedAt := time.Now().Add(-time.Hour)
 	initialCompletedAt := initialStartedAt.Add(time.Minute)
 	store := &attemptStateStore{state: &workflow.ExecutionContext{
-		WorkflowID: "stable-run", WorkflowName: "attempt-workflow", Status: workflow.StatusFailed,
+		WorkflowID: "stable-run", WorkflowName: "attempt-workflow", Status: workflow.StatusFailed, ExitCode: 7,
 		CurrentStep: "run", Inputs: map[string]any{}, States: map[string]workflow.StepState{}, Env: map[string]string{},
-		HistoryRecordID: "record-1", HistoryAttempt: 1, StartedAt: initialStartedAt, CompletedAt: initialCompletedAt,
+		HistoryRecordID: "record-1", HistoryAttempt: 1, HistoryRecorded: true, StartedAt: initialStartedAt, CompletedAt: initialCompletedAt,
 	}}
 	executor := &observingCommandExecutor{store: store, err: errors.New("still failing")}
 	wf := attemptTestWorkflow("fail")
-	svc := newAttemptExecutionService(wf, store, executor, nil)
+	history := &attemptHistoryStore{}
+	audit := &attemptAuditWriter{}
+	svc := newAttemptExecutionService(wf, store, executor, history)
+	svc.SetAuditTrailWriter(audit)
 
 	for _, outcome := range []struct {
 		name    string
@@ -341,6 +344,7 @@ func TestExecutionService_ResumedAttemptsKeepStableWorkflowIdentity(t *testing.T
 			executor.err = outcome.err
 			wf.Steps["run"].Command = outcome.command
 			prior := cloneAttemptContext(store.state)
+			allocation := len(store.saves)
 
 			execCtx, err := svc.Resume(context.Background(), "stable-run", nil, "current")
 
@@ -359,14 +363,22 @@ func TestExecutionService_ResumedAttemptsKeepStableWorkflowIdentity(t *testing.T
 			require.NotEmpty(t, executor.observed)
 			observed := executor.observed[len(executor.observed)-1]
 			assert.Equal(t, execCtx.HistoryRecordID, observed.HistoryRecordID)
+			require.Greater(t, len(store.saves), allocation)
+			assert.Zero(t, store.saves[allocation].ExitCode, "the allocation must not persist the previous exit code")
+			assert.Zero(t, observed.ExitCode, "the command must start with a clean exit code")
+			if outcome.err == nil {
+				assert.Zero(t, execCtx.ExitCode)
+				assert.Zero(t, store.state.ExitCode)
+			}
 			assert.True(t, observed.StartedAt.After(initialStartedAt), "a resumed attempt must reset StartedAt")
 			assert.Zero(t, observed.CompletedAt, "a resumed attempt must clear prior CompletedAt before execution")
 		})
 	}
 
-	priorDurable := cloneAttemptContext(store.state)
 	store.state.Status = workflow.StatusFailed
-	priorDurable.Status = workflow.StatusFailed
+	store.state.ExitCode = 7
+	priorDurable := cloneAttemptContext(store.state)
+	records, events := history.recordCalls, len(audit.events)
 	store.saveErr = errors.New("cannot persist resumed attempt")
 	executor.calls = 0
 	failedCtx, saveErr := svc.Resume(context.Background(), "stable-run", nil, "current")
@@ -374,8 +386,9 @@ func TestExecutionService_ResumedAttemptsKeepStableWorkflowIdentity(t *testing.T
 	assert.Nil(t, failedCtx)
 	assert.Zero(t, executor.calls)
 	require.NotNil(t, store.state)
-	assert.Equal(t, priorDurable.HistoryRecordID, store.state.HistoryRecordID)
-	assert.Equal(t, priorDurable.HistoryAttempt, store.state.HistoryAttempt)
+	assert.Equal(t, priorDurable, store.state)
+	assert.Equal(t, records, history.recordCalls)
+	assert.Len(t, audit.events, events)
 }
 
 func TestExecutionService_ResumePreservesTimeoutSemantics(t *testing.T) {
