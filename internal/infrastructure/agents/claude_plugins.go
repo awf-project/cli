@@ -65,6 +65,9 @@ func (r *ClaudePluginRegistry) Installed(_ context.Context, provider, plugin str
 	if err := json.Unmarshal(data, &installed); err != nil {
 		return false, fmt.Errorf("parse installed Claude plugins: %w", err)
 	}
+	if installed.Plugins == nil {
+		return false, fmt.Errorf("parse installed Claude plugins: expected a plugins object")
+	}
 	for key, entries := range installed.Plugins {
 		if key != plugin && !strings.HasPrefix(key, plugin+"@") {
 			continue

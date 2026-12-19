@@ -507,3 +507,155 @@ func TestExecuteCallWorkflowStep_ChecksTheRequirementsOfTheChild(t *testing.T) {
 		}
 	})
 }
+
+func TestAssessPluginRequirements(t *testing.T) {
+	enabled := NewPluginService(nil, nil, nil)
+	enabled.RegisterBuiltin("enabled", "", "1.2.3", nil)
+	enabled.RegisterBuiltin("development", "", "dev", nil)
+
+	disabledState := testmocks.NewMockPluginStateStore()
+	require.NoError(t, disabledState.SetEnabled(context.Background(), "disabled", false))
+	disabled := NewPluginService(nil, disabledState, nil)
+	disabled.RegisterBuiltin("disabled", "", "1.2.3", nil)
+
+	registryFailure := errors.New("registry secret: /private/provider/config")
+	tests := []struct {
+		name         string
+		requirement  PluginRequirement
+		pluginSvc    *PluginService
+		agentPlugins ports.AgentPluginRegistry
+		wantState    PluginRequirementState
+		wantAction   PluginRequirementAction
+		wantVersion  string
+	}{
+		{
+			name:        "enabled compatible builtin with any version",
+			requirement: PluginRequirement{Kind: PluginRequirementKindAWF, Name: "enabled"},
+			pluginSvc:   enabled,
+			wantState:   PluginRequirementStateSatisfied,
+			wantAction:  PluginRequirementActionNone,
+			wantVersion: "1.2.3",
+		},
+		{
+			name:        "absent awf plugin",
+			requirement: PluginRequirement{Kind: PluginRequirementKindAWF, Name: "absent", RequestedConstraint: ">=1.0.0"},
+			pluginSvc:   enabled,
+			wantState:   PluginRequirementStateAbsent,
+			wantAction:  PluginRequirementActionInstall,
+		},
+		{
+			name:        "disabled awf plugin",
+			requirement: PluginRequirement{Kind: PluginRequirementKindAWF, Name: "disabled"},
+			pluginSvc:   disabled,
+			wantState:   PluginRequirementStateDisabled,
+			wantAction:  PluginRequirementActionEnable,
+			wantVersion: "1.2.3",
+		},
+		{
+			name:        "incompatible builtin requires a compatible CLI",
+			requirement: PluginRequirement{Kind: PluginRequirementKindAWF, Name: "enabled", RequestedConstraint: ">=2.0.0"},
+			pluginSvc:   enabled,
+			wantState:   PluginRequirementStateIncompatible,
+			wantAction:  PluginRequirementActionChangeAWFVersion,
+			wantVersion: "1.2.3",
+		},
+		{
+			name:        "malformed requested constraint",
+			requirement: PluginRequirement{Kind: PluginRequirementKindAWF, Name: "enabled", RequestedConstraint: "eventually"},
+			pluginSvc:   enabled,
+			wantState:   PluginRequirementStateUnverifiable,
+			wantAction:  PluginRequirementActionNone,
+			wantVersion: "1.2.3",
+		},
+		{
+			name:        "awf plugin with provider",
+			requirement: PluginRequirement{Kind: PluginRequirementKindAWF, Name: "enabled", Provider: "claude"},
+			pluginSvc:   enabled,
+			wantState:   PluginRequirementStateUnverifiable,
+			wantAction:  PluginRequirementActionNone,
+		},
+		{
+			name:        "non semantic installed version",
+			requirement: PluginRequirement{Kind: PluginRequirementKindAWF, Name: "development", RequestedConstraint: ">=1.0.0"},
+			pluginSvc:   enabled,
+			wantState:   PluginRequirementStateUnverifiable,
+			wantAction:  PluginRequirementActionNone,
+		},
+		{
+			name:         "installed agent plugin",
+			requirement:  PluginRequirement{Kind: PluginRequirementKindAgent, Name: "installed@market", Provider: "claude"},
+			agentPlugins: fakeAgentPlugins{installed: map[string]bool{"installed@market": true}},
+			wantState:    PluginRequirementStateSatisfied,
+			wantAction:   PluginRequirementActionNone,
+		},
+		{
+			name:         "absent agent plugin",
+			requirement:  PluginRequirement{Kind: PluginRequirementKindAgent, Name: "absent@market", Provider: "claude"},
+			agentPlugins: fakeAgentPlugins{installed: map[string]bool{}},
+			wantState:    PluginRequirementStateAbsent,
+			wantAction:   PluginRequirementActionInstall,
+		},
+		{
+			name:         "unsupported agent provider",
+			requirement:  PluginRequirement{Kind: PluginRequirementKindAgent, Name: "tool", Provider: "gemini"},
+			agentPlugins: fakeAgentPlugins{installed: map[string]bool{}},
+			wantState:    PluginRequirementStateUnverifiable,
+			wantAction:   PluginRequirementActionNone,
+		},
+		{
+			name:         "agent registry read failure",
+			requirement:  PluginRequirement{Kind: PluginRequirementKindAgent, Name: "tool", Provider: "claude"},
+			agentPlugins: fakeAgentPlugins{installed: map[string]bool{}, err: registryFailure},
+			wantState:    PluginRequirementStateUnverifiable,
+			wantAction:   PluginRequirementActionNone,
+		},
+		{
+			name:        "nil awf service",
+			requirement: PluginRequirement{Kind: PluginRequirementKindAWF, Name: "tool"},
+			wantState:   PluginRequirementStateUnverifiable,
+			wantAction:  PluginRequirementActionNone,
+		},
+		{
+			name:        "nil agent registry",
+			requirement: PluginRequirement{Kind: PluginRequirementKindAgent, Name: "tool", Provider: "claude"},
+			wantState:   PluginRequirementStateUnverifiable,
+			wantAction:  PluginRequirementActionNone,
+		},
+		{
+			name:        "unknown kind",
+			requirement: PluginRequirement{Kind: "mystery", Name: "tool"},
+			pluginSvc:   enabled,
+			wantState:   PluginRequirementStateUnverifiable,
+			wantAction:  PluginRequirementActionNone,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := AssessPluginRequirements(context.Background(), []PluginRequirement{tt.requirement}, tt.pluginSvc, tt.agentPlugins)
+
+			require.Len(t, got, 1)
+			assert.Equal(t, tt.requirement, got[0].PluginRequirement)
+			assert.Equal(t, tt.wantState, got[0].State)
+			assert.Equal(t, tt.wantAction, got[0].Action)
+			assert.Equal(t, tt.wantVersion, got[0].ResolvedVersion)
+			assert.NotContains(t, got[0].Detail, "registry secret")
+			assert.NotContains(t, got[0].Detail, "/private/provider/config")
+			assert.NotContains(t, got[0].Detail, " install ")
+			if got[0].Action == PluginRequirementActionInstall {
+				assert.Equal(t, PluginRequirementStateAbsent, got[0].State)
+			}
+		})
+	}
+
+	ordered := []PluginRequirement{
+		{Kind: PluginRequirementKindAWF, Name: "first"},
+		{Kind: PluginRequirementKindAgent, Name: "second", Provider: "claude", Workflow: "build"},
+		{Kind: "unknown", Name: "third"},
+	}
+	assessments := AssessPluginRequirements(context.Background(), ordered, enabled, fakeAgentPlugins{installed: map[string]bool{}})
+	require.Len(t, assessments, len(ordered))
+	for index := range ordered {
+		assert.Equal(t, ordered[index], assessments[index].PluginRequirement)
+	}
+}
