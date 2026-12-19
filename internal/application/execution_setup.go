@@ -106,6 +106,7 @@ type setupConfig struct {
 	packName               string
 	packResolver           PackWorkflowLoader
 	outputWriters          *OutputWriterPair
+	stepOutputFactory      StepOutputFactory
 	userInputReader        ports.UserInputReader
 	historyStore           ports.HistoryStore
 	templatePaths          []string
@@ -179,6 +180,11 @@ func WithOutputWriters(stdout, stderr io.Writer) SetupOption {
 	return func(c *setupConfig) {
 		c.outputWriters = &OutputWriterPair{Stdout: stdout, Stderr: stderr}
 	}
+}
+
+// WithStepOutputFactory configures per-step output destinations and finalization.
+func WithStepOutputFactory(factory StepOutputFactory) SetupOption {
+	return func(c *setupConfig) { c.stepOutputFactory = factory }
 }
 
 // WithDisplayRendererFactory installs a per-step display renderer factory on the
@@ -402,6 +408,7 @@ func (s *ExecutionSetup) Build(_ context.Context) (*SetupResult, error) {
 		execSvc.SetTemplateService(templateSvc)
 	}
 
+	execSvc.stepOutputFactory = cfg.stepOutputFactory
 	if cfg.outputWriters != nil {
 		execSvc.SetOutputWriters(cfg.outputWriters.Stdout, cfg.outputWriters.Stderr)
 	}

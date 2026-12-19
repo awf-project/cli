@@ -1,8 +1,10 @@
 package pluginmgr
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"testing"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc" // grpc.CallOption for mock interface
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
 
@@ -256,6 +259,106 @@ func TestExecuteStep_HappyPath(t *testing.T) {
 	assert.Equal(t, "success", result.Data["status"])
 }
 
+func TestExecuteStep_UsesStreamingResultWithoutUnaryReplay(t *testing.T) {
+	mockClient := new(MockStepTypeServiceClient)
+	var stdout bytes.Buffer
+	stream := &sliceClientStream[pluginv1.ExecuteStepStreamResponse]{
+		ctx: context.Background(),
+		messages: []*pluginv1.ExecuteStepStreamResponse{
+			{Payload: &pluginv1.ExecuteStepStreamResponse_Output{Output: &pluginv1.ExecutionOutputChunk{
+				Stream: pluginv1.ExecutionOutputStream_EXECUTION_OUTPUT_STREAM_STDOUT,
+				Data:   []byte("first"),
+			}}},
+			{Payload: &pluginv1.ExecuteStepStreamResponse_Result{Result: &pluginv1.ExecuteStepResponse{
+				Output: "complete", ExitCode: 0,
+			}}},
+		},
+		beforeRecv: func(remaining int) {
+			if remaining == 1 {
+				assert.Equal(t, "first", stdout.String(), "output must reach the execution writer before the final result")
+			}
+		},
+	}
+	mockClient.streamClient = stream
+	mockClient.On("ExecuteStep", mock.Anything, mock.Anything).Return(
+		&pluginv1.ExecuteStepResponse{Output: "unary replay"}, nil,
+	).Maybe()
+
+	adapter := newGRPCStepTypeAdapter(mockClient, "test-plugin", time.Second, nil)
+	ctx := ports.WithExecutionOutputWriters(context.Background(), ports.ExecutionOutputWriters{Stdout: &stdout})
+	result, err := adapter.ExecuteStep(ctx, ports.StepExecuteRequest{
+		StepName: "step", StepType: "test-plugin.stream-step",
+	})
+
+	require.NoError(t, err)
+	assert.Equal(t, "complete", result.Output)
+	mockClient.AssertNotCalled(t, "ExecuteStep", mock.Anything, mock.Anything)
+}
+
+func TestExecuteStep_DoesNotReplayOnStreamStartError(t *testing.T) {
+	client := new(MockStepTypeServiceClient)
+	client.streamErr = status.Error(codes.Unimplemented, "could not start stream")
+	adapter := newGRPCStepTypeAdapter(client, "test-plugin", time.Second, nil)
+
+	_, err := adapter.ExecuteStep(ports.WithExecutionOutputWriters(t.Context(), ports.ExecutionOutputWriters{Stdout: io.Discard}), ports.StepExecuteRequest{
+		StepName: "step", StepType: "test-plugin.stream-step",
+	})
+
+	require.Error(t, err)
+	client.AssertNumberOfCalls(t, "ExecuteStep", 0)
+}
+
+func TestExecuteStep_FallsBackOnlyWhenFirstStreamMessageIsUnimplemented(t *testing.T) {
+	mockClient := new(MockStepTypeServiceClient)
+	stream := &sliceClientStream[pluginv1.ExecuteStepStreamResponse]{
+		ctx:     context.Background(),
+		recvErr: status.Error(codes.Unimplemented, "legacy plugin"),
+	}
+	mockClient.streamClient = stream
+	mockClient.On("ExecuteStep", mock.Anything, mock.Anything).Return(
+		&pluginv1.ExecuteStepResponse{Output: "legacy"}, nil,
+	).Once()
+
+	adapter := newGRPCStepTypeAdapter(mockClient, "test-plugin", time.Second, nil)
+	result, err := adapter.ExecuteStep(ports.WithExecutionOutputWriters(t.Context(), ports.ExecutionOutputWriters{Stdout: io.Discard}), ports.StepExecuteRequest{
+		StepName: "step", StepType: "test-plugin.stream-step",
+	})
+
+	require.NoError(t, err)
+	assert.Equal(t, "legacy", result.Output)
+	assert.Equal(t, 1, mockClient.streamCalls)
+	mockClient.AssertNumberOfCalls(t, "ExecuteStep", 1)
+	mockClient.AssertExpectations(t)
+}
+
+func TestExecuteStep_DoesNotFallbackAfterOutputThenUnimplemented(t *testing.T) {
+	mockClient := new(MockStepTypeServiceClient)
+	mockClient.streamClient = &sliceClientStream[pluginv1.ExecuteStepStreamResponse]{
+		ctx: context.Background(),
+		messages: []*pluginv1.ExecuteStepStreamResponse{{
+			Payload: &pluginv1.ExecuteStepStreamResponse_Output{Output: &pluginv1.ExecutionOutputChunk{
+				Stream: pluginv1.ExecutionOutputStream_EXECUTION_OUTPUT_STREAM_STDERR,
+				Data:   []byte("started"),
+			}},
+		}},
+		recvErr: status.Error(codes.Unimplemented, "stream failed after dispatch"),
+	}
+	mockClient.On("ExecuteStep", mock.Anything, mock.Anything).Return(
+		&pluginv1.ExecuteStepResponse{Output: "must not replay"}, nil,
+	).Maybe()
+
+	adapter := newGRPCStepTypeAdapter(mockClient, "test-plugin", time.Second, nil)
+	result, err := adapter.ExecuteStep(ports.WithExecutionOutputWriters(t.Context(), ports.ExecutionOutputWriters{Stdout: io.Discard}), ports.StepExecuteRequest{
+		StepName: "step", StepType: "test-plugin.stream-step",
+	})
+
+	require.Error(t, err)
+	assert.Equal(t, ports.StepExecuteResult{}, result)
+	assert.Equal(t, codes.Unimplemented, status.Code(err))
+	assert.Equal(t, 1, mockClient.streamCalls)
+	mockClient.AssertNotCalled(t, "ExecuteStep", mock.Anything, mock.Anything)
+}
+
 func TestExecuteStep_UsesCallerContext(t *testing.T) {
 	mockClient := new(MockStepTypeServiceClient)
 	callerCtx := context.WithValue(context.Background(), callerContextKey{}, "caller")
@@ -276,6 +379,7 @@ func TestExecuteStep_UsesCallerContext(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "completed", result.Output)
 	mockClient.AssertExpectations(t)
+	assert.Zero(t, mockClient.streamCalls)
 }
 
 func TestExecuteStep_PreservesDeadlineAndCancellation(t *testing.T) {
@@ -386,6 +490,39 @@ func TestExecuteStep_NonZeroExitCode(t *testing.T) {
 // MockStepTypeServiceClient is a testify mock for StepTypeServiceClient.
 type MockStepTypeServiceClient struct {
 	mock.Mock
+	streamClient grpc.ServerStreamingClient[pluginv1.ExecuteStepStreamResponse]
+	streamErr    error
+	streamCalls  int
+}
+
+type sliceClientStream[T any] struct {
+	ctx        context.Context
+	messages   []*T
+	recvErr    error
+	beforeRecv func(remaining int)
+}
+
+func (s *sliceClientStream[T]) Header() (metadata.MD, error) { return nil, nil }
+func (s *sliceClientStream[T]) Trailer() metadata.MD         { return nil }
+func (s *sliceClientStream[T]) CloseSend() error             { return nil }
+func (s *sliceClientStream[T]) Context() context.Context     { return s.ctx }
+func (s *sliceClientStream[T]) SendMsg(any) error            { return nil }
+func (s *sliceClientStream[T]) RecvMsg(any) error            { return io.EOF }
+func (s *sliceClientStream[T]) Recv() (*T, error) {
+	if s.beforeRecv != nil {
+		s.beforeRecv(len(s.messages))
+	}
+	if len(s.messages) == 0 {
+		if s.recvErr != nil {
+			err := s.recvErr
+			s.recvErr = nil
+			return nil, err
+		}
+		return nil, io.EOF
+	}
+	message := s.messages[0]
+	s.messages = s.messages[1:]
+	return message, nil
 }
 
 func (m *MockStepTypeServiceClient) ListStepTypes(ctx context.Context, in *pluginv1.ListStepTypesRequest, opts ...grpc.CallOption) (*pluginv1.ListStepTypesResponse, error) {
@@ -402,6 +539,17 @@ func (m *MockStepTypeServiceClient) ExecuteStep(ctx context.Context, in *pluginv
 		return nil, args.Error(1)
 	}
 	return args.Get(0).(*pluginv1.ExecuteStepResponse), args.Error(1)
+}
+
+func (m *MockStepTypeServiceClient) ExecuteStepStream(ctx context.Context, in *pluginv1.ExecuteStepRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[pluginv1.ExecuteStepStreamResponse], error) {
+	m.streamCalls++
+	if m.streamClient == nil && m.streamErr == nil {
+		return &sliceClientStream[pluginv1.ExecuteStepStreamResponse]{
+			ctx:     ctx,
+			recvErr: status.Error(codes.Unimplemented, "legacy plugin"),
+		}, nil
+	}
+	return m.streamClient, m.streamErr
 }
 
 // MockLogger is a testify mock for ports.Logger.

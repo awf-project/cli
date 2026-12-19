@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/awf-project/cli/internal/domain/ports"
+	"github.com/awf-project/cli/pkg/plugin/sdk"
 	pluginv1 "github.com/awf-project/cli/proto/plugin/v1"
 )
 
@@ -122,13 +123,14 @@ func (a *grpcStepTypeAdapter) ExecuteStep(ctx context.Context, req ports.StepExe
 		return ports.StepExecuteResult{}, fmt.Errorf("marshal inputs: %w", err)
 	}
 
-	// Strip plugin prefix before sending to gRPC — plugin expects its raw short name
-	resp, err := a.client.ExecuteStep(ctx, &pluginv1.ExecuteStepRequest{
+	request := &pluginv1.ExecuteStepRequest{
 		StepName: req.StepName,
 		StepType: a.rawName(req.StepType),
 		Config:   configJSON,
 		Inputs:   inputsJSON,
-	})
+	}
+	writers := ports.ExecutionOutputWritersFromContext(ctx)
+	resp, err := sdk.ExecuteStepType(ctx, a.client, request, writers.Stdout, writers.Stderr)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ports.StepExecuteResult{}, fmt.Errorf("execute step: %w", errors.Join(err, ctxErr))

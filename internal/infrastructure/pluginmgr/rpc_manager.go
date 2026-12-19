@@ -122,11 +122,12 @@ type grpcClientBundle struct {
 // GRPCClient creates gRPC service clients from the connection established by go-plugin.
 // Called by go-plugin on the host side when Dispense("awf-plugin") is invoked.
 func (p *clientPlugin) GRPCClient(_ context.Context, broker *goplugin.GRPCBroker, conn *grpc.ClientConn) (any, error) {
+	execution := sdk.NewExecutionClient(conn)
 	return &grpcClientBundle{
 		plugin:    pluginv1.NewPluginServiceClient(conn),
-		operation: pluginv1.NewOperationServiceClient(conn),
+		operation: execution,
 		validator: pluginv1.NewValidatorServiceClient(conn),
-		stepType:  pluginv1.NewStepTypeServiceClient(conn),
+		stepType:  execution,
 		event:     pluginv1.NewEventServiceClient(conn),
 		broker:    broker,
 	}, nil
@@ -1148,7 +1149,8 @@ func (m *RPCPluginManager) Execute(ctx context.Context, name string, inputs map[
 		if !found || conn.operation == nil {
 			return nil, NewRPCManagerError("execute", name, "plugin not connected")
 		}
-		resp, err := conn.operation.Execute(ctx, req)
+		writers := ports.ExecutionOutputWritersFromContext(ctx)
+		resp, err := sdk.ExecuteOperation(ctx, conn.operation, req, writers.Stdout, writers.Stderr)
 		if err != nil {
 			if delegated {
 				return nil, domainerrors.NewExecutionError(
