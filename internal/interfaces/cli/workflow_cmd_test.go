@@ -4,10 +4,12 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +18,9 @@ import (
 	"testing"
 
 	"github.com/awf-project/cli/internal/application"
+	"github.com/awf-project/cli/internal/domain/ports"
+	"github.com/awf-project/cli/internal/interfaces/cli/ui"
+	"github.com/awf-project/cli/internal/testutil/mocks"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -566,171 +571,260 @@ func TestWorkflowUpdate_GitHubAPIError(t *testing.T) {
 	require.Error(t, err, "should error when GitHub API call fails")
 }
 
-// TestEmitPluginWarnings_NilService_AllWarned verifies all plugins are warned about when pluginSvc is nil.
-func TestEmitPluginWarnings_NilService_AllWarned(t *testing.T) {
-	packDir := t.TempDir()
-
-	manifestContent := `name: test-pack
+func TestWorkflowDependencyReport_CollectsMergedAndWorkflowLocalRequirements(t *testing.T) {
+	projectDir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", projectDir)
+	packDir := filepath.Join(projectDir, ".awf", "workflow-packs", "dependency-pack")
+	require.NoError(t, os.MkdirAll(filepath.Join(packDir, "workflows"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(packDir, "manifest.yaml"), []byte(`name: dependency-pack
 version: "1.0.0"
-description: Test pack
-author: test
-license: MIT
-awf_version: ">=0.5.0"
 plugins:
-  github-plugin: ">=1.0.0"
-  api-plugin: ">=2.0.0"
-workflows:
-  - test
-`
-
-	require.NoError(t, os.WriteFile(filepath.Join(packDir, "manifest.yaml"), []byte(manifestContent), 0o644))
-
-	cmd, errBuf := newTestCommand(t)
-	emitPluginWarnings(cmd, packDir, nil)
-	stderr := errBuf.String()
-
-	assert.Contains(t, stderr, "github-plugin", "should warn about github-plugin")
-	assert.Contains(t, stderr, "api-plugin", "should warn about api-plugin")
-	assert.Contains(t, stderr, ">=1.0.0", "should include version constraint for github-plugin")
-	assert.Contains(t, stderr, ">=2.0.0", "should include version constraint for api-plugin")
-}
-
-// TestEmitPluginWarnings_NoInstalledPlugins_AllWarned verifies all plugins are warned about when none are installed.
-func TestEmitPluginWarnings_NoInstalledPlugins_AllWarned(t *testing.T) {
-	packDir := t.TempDir()
-
-	manifestContent := `name: test-pack
+  shared: ">=1.0.0"
+requires:
+  plugins:
+    shared: ">=2.0.0"
+  agent_plugins:
+    claude: [pack-agent@market]
+workflows: [build]
+`), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(packDir, "workflows", "build.yaml"), []byte(`name: build
 version: "1.0.0"
-description: Test pack
-author: test
-license: MIT
-awf_version: ">=0.5.0"
-plugins:
-  custom-plugin: ">=1.5.0"
-workflows:
-  - test
-`
+requires:
+  plugins:
+    workflow-tool: ">=3.0.0"
+states:
+  initial: done
+  done:
+    type: terminal
+`), 0o644))
 
-	require.NoError(t, os.WriteFile(filepath.Join(packDir, "manifest.yaml"), []byte(manifestContent), 0o644))
+	service := application.NewPluginService(nil, nil, nil)
+	service.RegisterBuiltin("shared", "", "2.1.0", nil)
+	cfg := dependencyReportTestConfig(service)
+	cmd, outBuf := newTestCommand(t)
+	cmd.SetOut(outBuf)
+	require.NoError(t, runWorkflowInfo(cmd, cfg, "dependency-pack"))
+	output := outBuf.String()
 
-	pluginSvc := application.NewPluginService(nil, nil, nil)
-
-	cmd, errBuf := newTestCommand(t)
-	emitPluginWarnings(cmd, packDir, pluginSvc)
-	stderr := errBuf.String()
-
-	assert.Contains(t, stderr, "custom-plugin", "should warn about custom-plugin when not installed")
+	assert.Equal(t, 1, strings.Count(output, "shared"))
+	assert.Contains(t, output, ">=2.0.0")
+	assert.Contains(t, output, "pack-agent@market")
+	assert.Contains(t, output, "workflow-tool")
+	assert.Contains(t, output, "workflow: build")
+	sharedIndex := strings.Index(output, "shared")
+	workflowIndex := strings.Index(output, "workflow-tool")
+	if assert.NotEqual(t, -1, sharedIndex) && assert.NotEqual(t, -1, workflowIndex) {
+		assert.Less(t, sharedIndex, workflowIndex)
+	}
 }
 
-// TestEmitPluginWarnings_SomeInstalledPlugins_OnlyUninstalledWarned verifies only uninstalled plugins are warned about.
-func TestEmitPluginWarnings_SomeInstalledPlugins_OnlyUninstalledWarned(t *testing.T) {
-	packDir := t.TempDir()
-
-	manifestContent := `name: test-pack
+func TestWorkflowDependencyReport_RendersCommandSpecificStatuses(t *testing.T) {
+	projectDir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", projectDir)
+	packDir := filepath.Join(projectDir, ".awf", "workflow-packs", "dependency-pack")
+	require.NoError(t, os.MkdirAll(packDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(packDir, "manifest.yaml"), []byte(`name: dependency-pack
 version: "1.0.0"
-description: Test pack
-author: test
-license: MIT
-awf_version: ">=0.5.0"
-plugins:
-  installed-plugin: ">=1.0.0"
-  missing-plugin: ">=2.0.0"
-workflows:
-  - test
-`
+requires:
+  plugins:
+    missing: ">=1.0.0"
+    compatible: ">=1.0.0"
+    disabled: ""
+    incompatible: ">=2.0.0"
+    devtool: ">=1.0.0"
+  agent_plugins:
+    gemini: [unknown]
+`), 0o644))
 
-	require.NoError(t, os.WriteFile(filepath.Join(packDir, "manifest.yaml"), []byte(manifestContent), 0o644))
+	state := mocks.NewMockPluginStateStore()
+	require.NoError(t, state.SetEnabled(context.Background(), "disabled", false))
+	service := application.NewPluginService(nil, state, nil)
+	service.RegisterBuiltin("compatible", "", "1.1.0", nil)
+	service.RegisterBuiltin("devtool", "", "dev", nil)
+	service.RegisterBuiltin("disabled", "", "1.0.0", nil)
+	service.RegisterBuiltin("incompatible", "", "1.0.0", nil)
+	cfg := dependencyReportTestConfig(service)
+	cmd, outBuf := newTestCommand(t)
+	cmd.SetOut(outBuf)
+	require.NoError(t, runWorkflowInfo(cmd, cfg, "dependency-pack"))
+	output := outBuf.String()
 
-	pluginSvc := application.NewPluginService(nil, nil, nil)
-	pluginSvc.RegisterBuiltin("installed-plugin", "Installed plugin", "1.0.0", []string{})
+	assert.Contains(t, output, "compatible")
+	assert.Contains(t, output, "satisfied")
+	assert.Contains(t, output, "missing")
+	assert.Contains(t, output, "absent")
+	assert.Contains(t, output, "awf plugin install <owner>/missing")
+	assert.Contains(t, output, "gemini")
+	assert.Contains(t, output, "unverifiable")
+	assert.NotContains(t, output, "claude plugin install unknown")
+	assert.Contains(t, output, "disabled")
+	assert.Contains(t, output, "awf plugin enable disabled")
+	assert.Contains(t, output, "Workflow validation accepts this version")
+	assert.Contains(t, output, "incompatible")
+	assert.Contains(t, output, "use a compatible version of AWF")
+	assert.NotContains(t, output, "awf plugin update incompatible")
 
-	cmd, errBuf := newTestCommand(t)
-	emitPluginWarnings(cmd, packDir, pluginSvc)
-	stderr := errBuf.String()
+	assert.Contains(t, output, "Warning: Dependency missing")
 
-	assert.NotContains(t, stderr, "installed-plugin", "should NOT warn about installed-plugin")
-	assert.Contains(t, stderr, "missing-plugin", "should warn about missing-plugin")
+	for _, format := range []string{"json", "quiet"} {
+		t.Run(format, func(t *testing.T) {
+			cfg := dependencyReportTestConfig(service)
+			if format == "json" {
+				cfg.OutputFormat = ui.FormatJSON
+			} else {
+				cfg.Quiet = true
+			}
+			cmd, stderr := newTestCommand(t)
+			var stdout bytes.Buffer
+			cmd.SetOut(&stdout)
+			require.NoError(t, runWorkflowInfo(cmd, cfg, "dependency-pack"))
+			assert.NotContains(t, stdout.String(), "Dependency ")
+			assert.NotContains(t, stderr.String(), "Dependency compatible")
+			assert.Contains(t, stderr.String(), "Warning: Dependency missing")
+		})
+	}
+	for _, command := range []string{"install", "update"} {
+		t.Run(command, func(t *testing.T) {
+			commandOutput := runDependencyReportCommand(t, command, cfg, []byte(`name: dependency-pack
+version: "1.1.0"
+awf_version: ">=0.1.0"
+requires:
+  plugins:
+    missing: ">=1.0.0"
+    compatible: ">=1.0.0"
+workflows: [report-workflow]
+`))
+			if command == "install" {
+				assert.Contains(t, commandOutput, "compatible")
+				assert.Contains(t, commandOutput, "satisfied")
+				assert.Contains(t, commandOutput, "Warning: Dependency missing")
+			} else {
+				assert.NotContains(t, commandOutput, "Dependency compatible")
+				assert.Contains(t, commandOutput, "Warning: Dependency missing")
+			}
+		})
+	}
 }
 
-// TestEmitPluginWarnings_AllPluginsInstalled_NoWarnings verifies no warnings when all plugins are installed.
-func TestEmitPluginWarnings_AllPluginsInstalled_NoWarnings(t *testing.T) {
-	packDir := t.TempDir()
-
-	manifestContent := `name: test-pack
-version: "1.0.0"
-description: Test pack
-author: test
-license: MIT
-awf_version: ">=0.5.0"
-plugins:
-  plugin-a: ">=1.0.0"
-  plugin-b: ">=2.0.0"
-workflows:
-  - test
-`
-
-	require.NoError(t, os.WriteFile(filepath.Join(packDir, "manifest.yaml"), []byte(manifestContent), 0o644))
-
-	pluginSvc := application.NewPluginService(nil, nil, nil)
-	pluginSvc.RegisterBuiltin("plugin-a", "Plugin A", "1.0.0", []string{})
-	pluginSvc.RegisterBuiltin("plugin-b", "Plugin B", "2.0.0", []string{})
-
-	cmd, errBuf := newTestCommand(t)
-	emitPluginWarnings(cmd, packDir, pluginSvc)
-	stderr := errBuf.String()
-
-	assert.Empty(t, stderr, "should emit no warnings when all plugins are installed")
+func dependencyReportTestConfig(service *application.PluginService) *Config {
+	return &Config{pluginSystemInitializer: func(
+		_ context.Context,
+		_ *Config,
+		_ ports.Logger,
+	) (*PluginSystemResult, error) {
+		return &PluginSystemResult{Service: service, Cleanup: func() {}}, nil
+	}}
 }
 
-// TestEmitPluginWarnings_MissingManifest_Silent verifies function returns silently when manifest is missing.
-func TestEmitPluginWarnings_MissingManifest_Silent(t *testing.T) {
-	packDir := t.TempDir()
+func TestWorkflowDependencyReport_RemainsNonblockingWhenDiscoveryOrWorkflowInspectionFails(t *testing.T) {
+	for _, command := range []string{"info", "install", "update"} {
+		t.Run(command, func(t *testing.T) {
+			claudeDir := filepath.Join(t.TempDir(), "claude")
+			require.NoError(t, os.MkdirAll(filepath.Join(claudeDir, "plugins"), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(claudeDir, "plugins", "installed_plugins.json"), []byte(`{"version":2,"plugins":{"installed@market":[{"scope":"user"}]}}`), 0o600))
+			t.Setenv("CLAUDE_CONFIG_DIR", claudeDir)
+			initializations, cleanups := 0, 0
+			cfg := &Config{pluginSystemInitializer: func(context.Context, *Config, ports.Logger) (*PluginSystemResult, error) {
+				initializations++
+				return &PluginSystemResult{Cleanup: func() { cleanups++ }}, fmt.Errorf("discovery secret /private/plugins")
+			}}
+			manifest := []byte(`name: dependency-pack
+version: "1.1.0"
+awf_version: ">=0.1.0"
+requires:
+  plugins:
+    valid: ""
+  agent_plugins:
+    claude: [installed@market]
+workflows: [missing-workflow]
+`)
+			output := runDependencyReportCommand(t, command, cfg, manifest)
 
-	cmd, errBuf := newTestCommand(t)
-	emitPluginWarnings(cmd, packDir, nil)
-	stderr := errBuf.String()
-
-	assert.Empty(t, stderr, "should emit no warnings when manifest is missing")
+			assert.Equal(t, 1, initializations)
+			assert.Equal(t, 1, cleanups)
+			assert.Contains(t, output, "unverifiable")
+			if command == "info" {
+				assert.Contains(t, output, "missing-workflow")
+			}
+			assert.Contains(t, output, "valid")
+			if command != "update" {
+				assert.Contains(t, output, "Dependency claude/installed@market")
+				assert.Contains(t, output, "satisfied")
+			}
+			assert.NotContains(t, output, "discovery secret")
+			assert.NotContains(t, output, "/private/plugins")
+		})
+	}
 }
 
-// TestEmitPluginWarnings_InvalidManifest_Silent verifies function returns silently when manifest is invalid.
-func TestEmitPluginWarnings_InvalidManifest_Silent(t *testing.T) {
-	packDir := t.TempDir()
+func runDependencyReportCommand(t *testing.T, command string, cfg *Config, manifest []byte) string {
+	t.Helper()
+	projectDir := t.TempDir()
+	t.Chdir(projectDir)
+	require.NoError(t, os.MkdirAll(".awf", 0o755))
+	t.Setenv("XDG_CONFIG_HOME", projectDir)
+	cmd := &cobra.Command{}
+	var output bytes.Buffer
+	cmd.SetOut(&output)
+	cmd.SetErr(&output)
+	if command == "info" {
+		require.NoError(t, os.MkdirAll(filepath.Join(".awf", "workflow-packs", "dependency-pack"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(".awf", "workflow-packs", "dependency-pack", "manifest.yaml"), manifest, 0o644))
+		require.NoError(t, runWorkflowInfo(cmd, cfg, "dependency-pack"))
+		return output.String()
+	}
 
-	invalidContent := `invalid: yaml: content: [
-This is not valid YAML
-`
+	tarball := createDependencyReportTarball(t, manifest)
+	assetName := "awf-workflow-dependency-pack_1.1.0.tar.gz"
+	checksum := createTestWorkflowSHA256FileForUnit(t, tarball, assetName)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/releases"):
+			_ = json.NewEncoder(w).Encode([]map[string]any{{"tag_name": "v1.1.0", "assets": []map[string]any{
+				{"name": assetName, "browser_download_url": "http://" + r.Host + "/pack.tar.gz"},
+				{"name": "checksums.txt", "browser_download_url": "http://" + r.Host + "/checksums.txt"},
+			}}})
+		case strings.HasSuffix(r.URL.Path, "/pack.tar.gz"):
+			_, _ = w.Write(tarball)
+		case strings.HasSuffix(r.URL.Path, "/checksums.txt"):
+			_, _ = w.Write([]byte(checksum))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("GITHUB_API_URL", server.URL)
 
-	require.NoError(t, os.WriteFile(filepath.Join(packDir, "manifest.yaml"), []byte(invalidContent), 0o644))
-
-	cmd, errBuf := newTestCommand(t)
-	emitPluginWarnings(cmd, packDir, nil)
-	stderr := errBuf.String()
-
-	assert.Empty(t, stderr, "should emit no warnings when manifest is invalid")
+	if command == "install" {
+		require.NoError(t, runWorkflowInstall(cmd, cfg, "org/awf-workflow-dependency-pack", workflowInstallFlags{}))
+	} else {
+		packDir := filepath.Join(".awf", "workflow-packs", "dependency-pack")
+		require.NoError(t, os.MkdirAll(packDir, 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(packDir, "manifest.yaml"), manifest, 0o644))
+		require.NoError(t, os.WriteFile(filepath.Join(packDir, "state.json"), []byte(`{"name":"dependency-pack","enabled":true,"source_data":{"repository":"org/awf-workflow-dependency-pack","version":"1.1.0","installed_at":"2025-01-01T00:00:00Z","updated_at":"2025-01-01T00:00:00Z"}}`), 0o644))
+		require.NoError(t, runWorkflowUpdate(cmd, cfg, "dependency-pack", workflowUpdateFlags{}))
+	}
+	return output.String()
 }
 
-// TestEmitPluginWarnings_NoPluginsInManifest_Silent verifies function returns silently when manifest has no plugins.
-func TestEmitPluginWarnings_NoPluginsInManifest_Silent(t *testing.T) {
-	packDir := t.TempDir()
-
-	manifestContent := `name: test-pack
-version: "1.0.0"
-description: Test pack with no plugins
-author: test
-license: MIT
-awf_version: ">=0.5.0"
-workflows:
-  - test
-`
-
-	require.NoError(t, os.WriteFile(filepath.Join(packDir, "manifest.yaml"), []byte(manifestContent), 0o644))
-
-	cmd, errBuf := newTestCommand(t)
-	emitPluginWarnings(cmd, packDir, nil)
-	stderr := errBuf.String()
-
-	assert.Empty(t, stderr, "should emit no warnings when manifest has no plugins")
+func createDependencyReportTarball(t *testing.T, manifest []byte) []byte {
+	t.Helper()
+	var buffer bytes.Buffer
+	gzipWriter := gzip.NewWriter(&buffer)
+	tarWriter := tar.NewWriter(gzipWriter)
+	require.NoError(t, tarWriter.WriteHeader(&tar.Header{Name: "manifest.yaml", Size: int64(len(manifest)), Mode: 0o644}))
+	_, err := tarWriter.Write(manifest)
+	require.NoError(t, err)
+	require.NoError(t, tarWriter.WriteHeader(&tar.Header{Name: "workflows", Mode: 0o755, Typeflag: tar.TypeDir}))
+	workflow := []byte("name: report-workflow\nversion: \"1.0.0\"\nstates:\n  initial: done\n  done:\n    type: terminal\n")
+	for _, name := range []string{"report-workflow", "missing-workflow"} {
+		require.NoError(t, tarWriter.WriteHeader(&tar.Header{Name: "workflows/" + name + ".yaml", Size: int64(len(workflow)), Mode: 0o644}))
+		_, err = tarWriter.Write(workflow)
+		require.NoError(t, err)
+	}
+	require.NoError(t, tarWriter.Close())
+	require.NoError(t, gzipWriter.Close())
+	return buffer.Bytes()
 }
 
 // newTestCommand creates a cobra.Command with a custom error stream for testing.
@@ -1000,18 +1094,7 @@ func TestRunWorkflowList_EmptyShowsNoMessage(t *testing.T) {
 	assert.Contains(t, outBuf.String(), "No workflow packs installed.", "empty state should show 'No workflow packs installed.'")
 }
 
-// TestLoadWorkflowDescription_RejectsInvalidWorkflowName verifies that the CLI
-// loadWorkflowDescription helper returns an empty string for workflow names that
-// fail ValidateName, without touching the filesystem.
-//
-// The critical case is that an attacker-controlled workflowName containing ".."
-// must not read files outside the pack's workflows/ directory, even if such files
-// exist. We create a sentinel file at the expected escape path and assert it is
-// never read.
-//
-// This is the P2 fix: the CLI copy of loadWorkflowDescription now applies the
-// shared name guard before building a filepath.
-func TestLoadWorkflowDescription_RejectsInvalidWorkflowName(t *testing.T) {
+func TestLoadPackWorkflowMetadata_RejectsInvalidWorkflowName(t *testing.T) {
 	// Layout:
 	//   root/
 	//     sensitive/
@@ -1043,10 +1126,8 @@ func TestLoadWorkflowDescription_RejectsInvalidWorkflowName(t *testing.T) {
 	}
 	for _, tt := range invalidNames {
 		t.Run(tt.name, func(t *testing.T) {
-			desc := loadWorkflowDescription(packDir, tt.input)
-			assert.Empty(t, desc,
-				"loadWorkflowDescription must return empty string for invalid name %q; "+
-					"got %q which may indicate path traversal", tt.input, desc)
+			_, err := loadPackWorkflowMetadata(packDir, tt.input)
+			assert.Error(t, err)
 		})
 	}
 }
@@ -1077,4 +1158,119 @@ func TestFindPackDir_RejectsPathTraversal(t *testing.T) {
 				"findPackDir(%q) must return empty string for invalid pack name", tt.input)
 		})
 	}
+}
+
+func TestWorkflowDependencyReport_HandlesUnavailableOrEmptyManifest(t *testing.T) {
+	for _, tc := range []struct{ name, manifest, warning string }{
+		{"missing", "", "pack manifest cannot be read"},
+		{"invalid", "plugins: [", "pack manifest cannot be parsed"},
+		{"no dependencies", "name: demo\nversion: 1.0.0\n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if tc.manifest != "" {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "manifest.yaml"), []byte(tc.manifest), 0o600))
+			}
+			cmd, stderr := newTestCommand(t)
+			var stdout bytes.Buffer
+			cmd.SetOut(&stdout)
+			reporter := newWorkflowDependencyReporter(cmd, &Config{})
+			defer reporter.close()
+			reporter.reportInstalledPack(dir, dependencyReportFull)
+			assert.Empty(t, stdout.String())
+			if tc.warning == "" {
+				assert.Empty(t, stderr.String())
+			} else {
+				assert.Contains(t, stderr.String(), tc.warning)
+				assert.NotContains(t, stderr.String(), "plugin install")
+			}
+		})
+	}
+}
+
+func TestWorkflowDependencyReport_PreservesDescriptionsAndSeparatesWarnings(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	dir := filepath.Join(".awf", "workflow-packs", "probe")
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "workflows"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "manifest.yaml"), []byte(`name: probe
+version: 1.0.0
+workflows: [review]
+plugins: {github: "", broken: "", damaged: "", extra: "<2.0.0", missing: ""}
+`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "workflows", "review.yaml"), []byte("description: Review code\nrequires: {plugins: [bad]}\n"), 0o600))
+	plugins := filepath.Join(root, "plugins")
+	for name, data := range map[string]string{
+		"broken":             "name: [",
+		"awf-plugin-damaged": "name: [",
+		"missing":            "name: extra\nversion: 3.0.0\nawf_version: '>=0.1.0'\ncapabilities: [operations]\n",
+	} {
+		require.NoError(t, os.MkdirAll(filepath.Join(plugins, name), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(plugins, name, "plugin.yaml"), []byte(data), 0o600))
+	}
+	t.Setenv("XDG_CONFIG_HOME", root)
+	cmd, stderr := newTestCommand(t)
+	var stdout bytes.Buffer
+	cmd.SetOut(&stdout)
+	require.NoError(t, runWorkflowInfo(cmd, &Config{PluginsDir: plugins}, "probe"))
+	assert.Contains(t, stdout.String(), "review: Review code")
+	assert.Contains(t, stdout.String(), "Dependency github (pack)")
+	assert.NotContains(t, stdout.String(), "Dependency missing")
+	warnings := stderr.String()
+	assert.NotContains(t, warnings, "Dependency github")
+	assert.Contains(t, warnings, "cannot read dependencies for workflow \"review\"")
+	assert.Contains(t, warnings, "Dependency broken (pack): unverifiable")
+	assert.Contains(t, warnings, "Dependency damaged (pack): unverifiable")
+	assert.Contains(t, warnings, "use a compatible version of extra")
+	assert.NotContains(t, warnings, "awf plugin update")
+	assert.Contains(t, warnings, "awf plugin install <owner>/missing")
+	assert.Equal(t, 1, strings.Count(warnings, "awf plugin install"))
+}
+
+func TestWorkflowDependencyReport_UpdateAllIdentifiesEachPack(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	t.Setenv("HOME", root)
+	t.Setenv("XDG_CONFIG_HOME", root)
+	t.Setenv("XDG_DATA_HOME", root)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `[{"tag_name":"v1.0.0"}]`)
+	}))
+	defer server.Close()
+	t.Setenv("GITHUB_API_URL", server.URL)
+	packs := []string{"alpha", "beta"}
+	for _, name := range packs {
+		dir := filepath.Join(".awf", "workflow-packs", name)
+		require.NoError(t, os.MkdirAll(filepath.Join(dir, "workflows"), 0o755))
+		manifest := fmt.Sprintf("name: %s\nversion: 1.0.0\nawf_version: '>=0.1.0'\nworkflows: [review]\n", name)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "manifest.yaml"), []byte(manifest), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "workflows", "review.yaml"), []byte("requires: {plugins: {missing: ''}}\n"), 0o600))
+		state := fmt.Sprintf(`{"name":%q,"enabled":true,"source_data":{"repository":"org/awf-workflow-%s","version":"1.0.0","installed_at":"2025-01-01T00:00:00Z","updated_at":"2025-01-01T00:00:00Z"}}`, name, name)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "state.json"), []byte(state), 0o600))
+	}
+	cmd, stderr := newTestCommand(t)
+	cmd.SetOut(io.Discard)
+	cfg := dependencyReportTestConfig(application.NewPluginService(nil, nil, nil))
+	require.NoError(t, runWorkflowUpdate(cmd, cfg, "", workflowUpdateFlags{all: true}))
+	for _, name := range packs {
+		assert.Contains(t, stderr.String(), fmt.Sprintf("Warning: pack %q: Dependency missing (workflow: review)", name))
+	}
+}
+
+func TestWorkflowDependencyReport_QuotesControlCharactersAndOmitsInvalidCommands(t *testing.T) {
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	cfg := dependencyReportTestConfig(application.NewPluginService(nil, nil, nil))
+	output := runDependencyReportCommand(t, "info", cfg, []byte(`name: dependency-pack
+version: 1.0.0
+requires:
+  plugins:
+    "bad name": ">=1.0.0\ntext"
+  agent_plugins:
+    claude: ["helper\ntext", "--invalid", "real@market"]
+    "other\ntext": [unknown]
+`))
+	assert.NotContains(t, output, "\ntext")
+	assert.NotContains(t, output, "awf plugin install")
+	assert.Equal(t, 1, strings.Count(output, "claude plugin install"))
+	assert.Contains(t, output, "claude plugin install real@market")
 }

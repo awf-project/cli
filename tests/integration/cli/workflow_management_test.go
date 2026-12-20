@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	cli "github.com/awf-project/cli/internal/interfaces/cli"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -439,12 +440,27 @@ This is a test workflow pack.
 	assert.Contains(t, output, "Features")
 }
 
-// T005: TestWorkflowUpdate_NewerVersionAvailable
-// Update command downloads and installs when newer version exists on GitHub.
-// Covers: Version comparison, download, checksum verify, atomic install, state.json update.
-func TestWorkflowUpdate_NewerVersionAvailable(t *testing.T) {
+func TestWorkflowDependencyReport_UpdateWarnsForUnsatisfiedDependencies(t *testing.T) {
+	originalVersion := cli.Version
+	cli.Version = "1.0.0"
+	t.Cleanup(func() { cli.Version = originalVersion })
 	tmpDir := setupTestDir(t)
 	t.Setenv("XDG_CONFIG_HOME", tmpDir)
+	t.Setenv("XDG_DATA_HOME", tmpDir)
+	pluginsDir := filepath.Join(tmpDir, "plugins-fixture")
+	for name, version := range map[string]string{"disabled": "1.0.0", "incompatible": "1.0.0"} {
+		pluginDir := filepath.Join(pluginsDir, name)
+		require.NoError(t, os.MkdirAll(pluginDir, 0o755))
+		manifest := fmt.Sprintf("name: %s\nversion: %s\nawf_version: \">=0.1.0\"\ncapabilities: [operations]\n", name, version)
+		require.NoError(t, os.WriteFile(filepath.Join(pluginDir, "plugin.yaml"), []byte(manifest), 0o644))
+	}
+	t.Setenv("AWF_PLUGINS_PATH", pluginsDir)
+	stateDir := filepath.Join(tmpDir, "awf", "plugins")
+	require.NoError(t, os.MkdirAll(stateDir, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(stateDir, "plugins.json"), []byte(`{
+  "disabled": {"enabled": false, "config": {}},
+  "incompatible": {"enabled": true, "config": {}}
+}`), 0o600))
 
 	// Create pack with version 1.0.0
 	source := PackSourceForState{
@@ -467,7 +483,12 @@ states:
 	// Create mock GitHub server with version 1.1.0 available
 	newVersion := "1.1.0"
 	assetName := fmt.Sprintf("awf-workflow-speckit_%s.tar.gz", newVersion)
-	tarball := createTestWorkflowTarball(t, "speckit")
+	tarball := createPackTarballWithPlugins(t, "awf-workflow-speckit", map[string]string{
+		"github":       "",
+		"disabled":     "",
+		"incompatible": ">=2.0.0",
+		"missing":      "",
+	})
 	checksumData := createTestWorkflowSHA256File(t, tarball, assetName)
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -513,6 +534,25 @@ states:
 
 	assert.NoError(t, err)
 	assert.Contains(t, output, "1.1.0")
+	rowFor := func(name string) string {
+		for _, row := range strings.Split(output, "\n") {
+			if strings.Contains(row, "Dependency "+name+" ") {
+				return row
+			}
+		}
+		return ""
+	}
+	assert.Empty(t, rowFor("github"))
+	assert.Contains(t, rowFor("disabled"), ": disabled —")
+	assert.Contains(t, rowFor("disabled"), "awf plugin enable disabled")
+	assert.Contains(t, rowFor("incompatible"), ": incompatible —")
+	assert.Contains(t, rowFor("incompatible"), "use a compatible version of incompatible")
+	assert.NotContains(t, rowFor("incompatible"), "awf plugin update")
+	assert.Contains(t, rowFor("missing"), "absent")
+	assert.Contains(t, rowFor("missing"), "awf plugin install <owner>/missing")
+	unsupportedRow := rowFor("gemini/unsupported")
+	assert.Contains(t, unsupportedRow, "unverifiable")
+	assert.NotContains(t, unsupportedRow, "install")
 
 	// Verify state.json was updated with new version
 	statePath := filepath.Join(tmpDir, ".awf", "workflow-packs", "speckit", "state.json")
@@ -801,13 +841,13 @@ states:
 	assert.Contains(t, output, "1.0.0")
 }
 
-// T009: TestPluginWarnings
-// Verifies that awf workflow info emits non-blocking warnings for packs with plugin dependencies.
-// The warning format must include the plugin name, version constraint, and an install suggestion.
-// Warnings are non-blocking — the command succeeds even when plugins are missing.
-func TestPluginWarnings_WorkflowInfo_EmitsWarningWithInstallSuggestion(t *testing.T) {
+func TestWorkflowDependencyReport_InfoShowsMixedPackStatuses(t *testing.T) {
 	tmpDir := setupTestDir(t)
 	t.Setenv("XDG_CONFIG_HOME", tmpDir)
+	claudeDir := filepath.Join(tmpDir, "claude")
+	require.NoError(t, os.MkdirAll(filepath.Join(claudeDir, "plugins"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(claudeDir, "plugins", "installed_plugins.json"), []byte(`{"version":2,"plugins":{"installed@market":[{"scope":"user"}]}}`), 0o600))
+	t.Setenv("CLAUDE_CONFIG_DIR", claudeDir)
 
 	packName := "plugin-dep-pack"
 	packDir := filepath.Join(tmpDir, ".awf", "workflow-packs", packName)
@@ -820,7 +860,13 @@ author: test-author
 license: MIT
 awf_version: ">=0.5.0"
 plugins:
-  my-plugin: ">=1.0.0"
+  github: ">=99.0.0"
+requires:
+  plugins:
+    github: ""
+  agent_plugins:
+    claude: [installed@market]
+    gemini: [unsupported]
 workflows:
   - test-workflow
 `, packName)
@@ -828,6 +874,9 @@ workflows:
 	require.NoError(t, os.WriteFile(filepath.Join(packDir, "manifest.yaml"), []byte(manifestContent), 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(packDir, "workflows", "test-workflow.yaml"), []byte(`name: test-workflow
 version: "1.0.0"
+requires:
+  plugins:
+    workflow-missing: ">=1.0.0"
 states:
   initial: done
   done:
@@ -849,28 +898,45 @@ states:
 
 	output, err := runCLI(t, "workflow", "info", packName)
 
-	// Plugin warnings are non-blocking — command succeeds even with missing plugins
-	assert.NoError(t, err)
-	// Warning format: "Warning: pack requires plugin "my-plugin" (>=1.0.0) — install with: awf plugin install <owner>/my-plugin"
-	assert.Contains(t, output, "Warning:")
-	assert.Contains(t, output, "my-plugin")
-	assert.Contains(t, output, "awf plugin install")
+	require.NoError(t, err)
+	assertMixedPackDependencies(t, output)
 }
 
-// T009: TestPluginWarnings_WorkflowInstall_EmitsWarning
-// Verifies that awf workflow install emits plugin dependency warnings after a successful install.
-// Reuses the existing mock HTTP server pattern from TestWorkflowUpdate_NewerVersionAvailable.
-// This test is RED: emitPluginWarnings writes to os.Stderr, not cmd.ErrOrStderr(), so warnings
-// are not captured by runCLI which sets cmd.SetErr(&out).
-func TestPluginWarnings_WorkflowInstall_EmitsWarning(t *testing.T) {
+func assertMixedPackDependencies(t *testing.T, output string) {
+	t.Helper()
+	for _, tc := range []struct{ name, state string }{
+		{"github", "satisfied"},
+		{"claude/installed@market", "satisfied"},
+		{"gemini/unsupported", "unverifiable"},
+		{"workflow-missing", "absent"},
+	} {
+		prefix := "Dependency " + tc.name + " "
+		require.Equal(t, 1, strings.Count(output, prefix), output)
+		_, rest, _ := strings.Cut(output, prefix)
+		row, _, _ := strings.Cut(rest, "\n")
+		assert.Contains(t, row, tc.state)
+		if tc.name == "workflow-missing" {
+			assert.Contains(t, row, "workflow: test-workflow")
+			assert.Contains(t, row, ">=1.0.0")
+			assert.Contains(t, row, "awf plugin install <owner>/workflow-missing")
+		} else {
+			assert.NotContains(t, row, " plugin install ")
+		}
+	}
+}
+
+func TestWorkflowDependencyReport_InstallShowsMixedPackStatuses(t *testing.T) {
 	tmpDir := setupInitTestDir(t)
 	t.Setenv("XDG_CONFIG_HOME", tmpDir)
+	claudeDir := filepath.Join(tmpDir, "claude")
+	require.NoError(t, os.MkdirAll(filepath.Join(claudeDir, "plugins"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(claudeDir, "plugins", "installed_plugins.json"), []byte(`{"version":2,"plugins":{"installed@market":[{"scope":"user"}]}}`), 0o600))
+	t.Setenv("CLAUDE_CONFIG_DIR", claudeDir)
 	require.NoError(t, os.Mkdir(".awf", 0o755))
 
-	// Build a tarball containing a manifest with a plugin dependency
 	packName := "awf-workflow-plugin-pack"
 	tarball := createPackTarballWithPlugins(t, packName, map[string]string{
-		"my-plugin": ">=1.0.0",
+		"github": ">=99.0.0",
 	})
 
 	checksumHex := sha256HexOf(tarball)
@@ -909,19 +975,14 @@ func TestPluginWarnings_WorkflowInstall_EmitsWarning(t *testing.T) {
 
 	t.Setenv("GITHUB_API_URL", server.URL)
 
-	// Requires .awf/ project directory (created by setupInitTestDir via awf init)
 	output, err := runCLI(t, "workflow", "install", "test-org/"+packName)
 
-	// Plugin warnings are non-blocking — install succeeds regardless
-	assert.NoError(t, err)
-	// Warning must appear in captured output (requires emitPluginWarnings to write to cmd.ErrOrStderr())
-	assert.Contains(t, output, "Warning:")
-	assert.Contains(t, output, "my-plugin")
-	assert.Contains(t, output, "awf plugin install")
+	require.NoError(t, err)
+	assert.Contains(t, output, "Installed workflow pack")
+	assertMixedPackDependencies(t, output)
 }
 
-// createPackTarballWithPlugins creates a tar.gz containing a manifest with plugin dependencies.
-// Used by plugin warning tests to install a pack that requires specific plugins.
+// createPackTarballWithPlugins creates a tar.gz containing a manifest with declared dependencies.
 // The manifest name uses the extracted pack name (without "awf-workflow-" prefix) to match
 // what the installer derives from the GitHub repo path.
 func createPackTarballWithPlugins(t *testing.T, packName string, plugins map[string]string) []byte {
@@ -946,7 +1007,13 @@ author: test-author
 license: MIT
 awf_version: ">=0.5.0"
 plugins:
-%sworkflows:
+%srequires:
+  plugins:
+    github: ""
+  agent_plugins:
+    claude: [installed@market]
+    gemini: [unsupported]
+workflows:
   - test-workflow
 `, shortName, pluginsYAML)
 
@@ -969,6 +1036,9 @@ plugins:
 
 	workflowContent := `name: test-workflow
 version: "1.0.0"
+requires:
+  plugins:
+    workflow-missing: ">=1.0.0"
 states:
   initial: done
   done:

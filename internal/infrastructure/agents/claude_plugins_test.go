@@ -61,9 +61,16 @@ func TestClaudePluginRegistry_NoRegistryFileMeansNoPlugin(t *testing.T) {
 }
 
 func TestClaudePluginRegistry_InvalidRegistryFile(t *testing.T) {
-	_, err := NewClaudePluginRegistryAt(claudeConfig(t, "{"), "/anywhere").Installed(context.Background(), "claude", "egm@egm")
+	for _, data := range []string{"{", "null", `{}`, `{"plugins":null}`} {
+		_, err := NewClaudePluginRegistryAt(claudeConfig(t, data), "/anywhere").Installed(context.Background(), "claude", "egm@egm")
+		assert.ErrorContains(t, err, "parse installed Claude plugins", data)
+	}
+}
 
-	assert.ErrorContains(t, err, "parse installed Claude plugins")
+func TestClaudePluginRegistry_EmptyPluginMap(t *testing.T) {
+	installed, err := NewClaudePluginRegistryAt(claudeConfig(t, `{"plugins":{}}`), "/anywhere").Installed(context.Background(), "claude", "egm@egm")
+	require.NoError(t, err)
+	assert.False(t, installed)
 }
 
 func TestClaudePluginRegistry_SupportsClaudeOnly(t *testing.T) {
