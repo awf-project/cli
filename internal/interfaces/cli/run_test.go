@@ -1,13 +1,20 @@
 package cli
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"io"
+	"strings"
 	"testing"
 
 	"github.com/awf-project/cli/internal/application"
 	domerrors "github.com/awf-project/cli/internal/domain/errors"
 	"github.com/awf-project/cli/internal/domain/ports"
 	infraotel "github.com/awf-project/cli/internal/infrastructure/otel"
+	"github.com/awf-project/cli/internal/interfaces/cli/ui"
+	"github.com/awf-project/cli/internal/testutil/facadetest"
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -411,6 +418,131 @@ func TestCLIRun_ExitCodeFromTerminalEvent(t *testing.T) {
 	}
 }
 
+func TestRunWorkflowViaFacadeJSON(t *testing.T) {
+	sessionErr := domerrors.NewStructuredError("WORKFLOW.VALIDATION.CYCLE_DETECTED", "cycle detected", nil, nil)
+	for _, tc := range []struct {
+		name       string
+		terminal   ports.Event
+		sessionErr error
+		wantError  string
+		wantCode   int
+	}{
+		{
+			name:     "success",
+			terminal: ports.Event{Kind: ports.EventWorkflowCompleted},
+		},
+		{
+			name:       "session error takes precedence",
+			terminal:   ports.Event{Kind: ports.EventWorkflowFailed, Payload: &ports.EnrichedTerminal{Error: "fallback"}},
+			sessionErr: sessionErr,
+			wantError:  sessionErr.Error(),
+			wantCode:   ExitWorkflow,
+		},
+		{
+			name:      "terminal failure only",
+			terminal:  ports.Event{Kind: ports.EventWorkflowFailed, Payload: &ports.EnrichedTerminal{Error: "bad \"step\"\nexit code 1"}},
+			wantError: "workflow failed: bad \"step\"\nexit code 1",
+			wantCode:  ExitExecution,
+		},
+		{
+			name:      "terminal without details",
+			terminal:  ports.Event{Kind: ports.EventWorkflowFailed, Payload: (*ports.EnrichedTerminal)(nil)},
+			wantError: "workflow failed",
+			wantCode:  ExitExecution,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events := make(chan ports.Event, 3)
+			events <- ports.Event{Kind: ports.EventStepStarted, Payload: &ports.EnrichedStepPayload{StepName: "work"}}
+			events <- ports.Event{Kind: ports.EventMessageAssistant, Payload: &ports.EnrichedMessagePayload{Content: "progress"}}
+			events <- tc.terminal
+			close(events)
+			session := &mockSessionForRun{eventsChan: events, sessionErr: tc.sessionErr}
+			cfg := &Config{Facade: &mockFacadeForRun{mockSession: session}, OutputFormat: ui.FormatJSON}
+			var stdout, stderr bytes.Buffer
+			writer := ui.NewOutputWriter(&stdout, &stderr, ui.FormatJSON, true, false)
+			err := runWorkflowViaFacade(t.Context(), &cobra.Command{}, cfg, writer, nil, "workflow", nil)
+
+			assert.Empty(t, stderr.String())
+			assert.Empty(t, events)
+			var result ui.RunResult
+			require.NoError(t, json.Unmarshal(stdout.Bytes(), &result), stdout.String())
+			assert.Equal(t, session.ID(), result.WorkflowID)
+			assert.GreaterOrEqual(t, result.DurationMs, int64(0))
+			assert.Contains(t, stdout.String(), `"duration_ms"`)
+			assert.Equal(t, tc.wantError, result.Error)
+			if tc.wantCode == 0 {
+				require.NoError(t, err)
+				assert.Equal(t, "completed", result.Status)
+				return
+			}
+			assert.Equal(t, "failed", result.Status)
+			var exitErr *exitError
+			require.ErrorAs(t, err, &exitErr)
+			assert.Equal(t, tc.wantCode, exitErr.ExitCode())
+			assert.True(t, exitErr.Handled(), "main must not print a second error")
+			if tc.sessionErr != nil {
+				assert.ErrorIs(t, err, tc.sessionErr)
+			}
+		})
+	}
+}
+
+func TestRunWorkflowViaFacadeJSONInput(t *testing.T) {
+	events := make(chan ports.Event, 2)
+	events <- ports.Event{Kind: ports.EventInputRequired}
+	events <- ports.Event{Kind: ports.EventWorkflowCompleted}
+	close(events)
+	session := &mockSessionForRun{eventsChan: events}
+	cfg := &Config{Facade: &mockFacadeForRun{mockSession: session}, OutputFormat: ui.FormatJSON}
+	var stdout, stderr bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetErr(&stderr)
+	cmd.SetIn(strings.NewReader("a; $(answer)\n"))
+	writer := ui.NewOutputWriter(&stdout, &stderr, ui.FormatJSON, true, false)
+	require.NoError(t, runWorkflowViaFacade(t.Context(), cmd, cfg, writer, nil, "workflow", nil))
+	assert.Equal(t, []ports.InputResponse{{Value: "a; $(answer)"}}, session.responses)
+	assert.Equal(t, "> ", stderr.String())
+	assert.True(t, json.Valid(stdout.Bytes()), stdout.String())
+}
+
+func TestRunWorkflowViaFacadeJSONDispatchError(t *testing.T) {
+	cfg := &Config{Facade: facadetest.New(), OutputFormat: ui.FormatJSON}
+	var stdout, stderr bytes.Buffer
+	writer := ui.NewOutputWriter(&stdout, &stderr, ui.FormatJSON, true, false)
+	err := runWorkflowViaFacade(t.Context(), &cobra.Command{}, cfg, writer, nil, "", nil)
+
+	require.ErrorIs(t, err, ports.ErrInvalidRequest)
+	assert.Empty(t, stdout.String(), "a rejected run has no session result")
+	var response ui.ErrorResponse
+	require.NoError(t, json.Unmarshal(stderr.Bytes(), &response))
+	assert.Equal(t, ports.ErrInvalidRequest.Error(), response.Error)
+	assert.Equal(t, categorizeError(ports.ErrInvalidRequest), response.Code)
+}
+
+func TestWriteStructuredRunResultLeavesNonJSONErrorsForMain(t *testing.T) {
+	for _, format := range []ui.OutputFormat{ui.FormatTable, ui.FormatQuiet} {
+		t.Run(format.String(), func(t *testing.T) {
+			var stdout bytes.Buffer
+			writer := ui.NewOutputWriter(&stdout, io.Discard, format, true, false)
+			err := writeStructuredRunResult(writer, "run-id", 1, context.Canceled)
+			var exitErr *exitError
+			require.ErrorAs(t, err, &exitErr)
+			assert.ErrorIs(t, err, context.Canceled)
+			assert.False(t, exitErr.Handled())
+			assert.Contains(t, stdout.String(), "run-id")
+		})
+	}
+}
+
+func TestWriteStructuredRunResultReportsWriteError(t *testing.T) {
+	reader, out := io.Pipe()
+	require.NoError(t, reader.Close())
+	defer out.Close()
+	writer := ui.NewOutputWriter(out, io.Discard, ui.FormatJSON, true, false)
+	require.ErrorIs(t, writeStructuredRunResult(writer, "run-id", 1, nil), io.ErrClosedPipe)
+}
+
 // Mock implementations for testing
 type mockFacadeForRun struct {
 	mockSession *mockSessionForRun
@@ -447,6 +579,7 @@ func (m *mockFacadeForRun) RunStep(_ context.Context, _ ports.RunStepRequest) (p
 type mockSessionForRun struct {
 	eventsChan <-chan ports.Event
 	sessionErr error
+	responses  []ports.InputResponse
 }
 
 func (m *mockSessionForRun) ID() string {
@@ -458,6 +591,7 @@ func (m *mockSessionForRun) Events() <-chan ports.Event {
 }
 
 func (m *mockSessionForRun) Respond(resp ports.InputResponse) error {
+	m.responses = append(m.responses, resp)
 	return nil
 }
 

@@ -1148,7 +1148,11 @@ func collectMissingInputsIfNeeded(
 
 	// Create collector and service
 	colorizer := ui.NewColorizer(!cfg.NoColor)
-	collector := ui.NewCLIInputCollector(cmd.InOrStdin(), cmd.OutOrStdout(), colorizer)
+	promptOut := cmd.OutOrStdout()
+	if cfg.OutputFormat == ui.FormatJSON {
+		promptOut = cmd.ErrOrStderr()
+	}
+	collector := ui.NewCLIInputCollector(cmd.InOrStdin(), promptOut, colorizer)
 	service := application.NewInputCollectionService(collector, logger)
 
 	// Collect missing inputs
@@ -1200,11 +1204,8 @@ func buildRunCapableFacade(
 	return adapter
 }
 
-// runWorkflowViaFacade executes a workflow through the single-core ports.WorkflowFacade
-// (T068): it dispatches via cfg.Facade.Run, streams the projected events to stdout as they
-// arrive, and maps the terminal outcome to the CLI exit-code taxonomy. A dispatch rejection
-// (e.g. unknown/empty identifier) and a terminal failure both flow through categorizeError
-// so the exit codes match the legacy execSvc path.
+// runWorkflowViaFacade streams text progress or emits a single JSON result once
+// the session has finished. Dispatch errors have no session or workflow ID.
 func runWorkflowViaFacade(
 	ctx context.Context,
 	cmd *cobra.Command,
@@ -1214,7 +1215,12 @@ func runWorkflowViaFacade(
 	workflowName string,
 	inputs map[string]any,
 ) error {
-	configureFacadeInput(cfg.Facade, cmd.InOrStdin(), writer.Out())
+	promptOut := writer.Out()
+	if writer.IsJSONFormat() {
+		promptOut = cmd.ErrOrStderr()
+	}
+	configureFacadeInput(cfg.Facade, cmd.InOrStdin(), promptOut)
+	start := time.Now()
 	session, err := cfg.Facade.Run(ctx, ports.RunRequest{
 		Identifier: workflowName,
 		Inputs:     inputs,
@@ -1224,70 +1230,74 @@ func runWorkflowViaFacade(
 	}
 	defer func() { _ = session.Close() }()
 
-	// Restore the legacy "Workflow started:" / "Workflow ID:" lines (F110 G2). The
-	// production facade does not emit a run.started transcript event, so no EventRunStarted
-	// reaches the session; the run ID is the session ID. Render a synthetic run-started event
-	// through the same renderer so the phrasing stays centralized (and quiet-suppressed).
-	if out := RenderFacadeEventsToTextWithOptions(
-		[]ports.Event{{Kind: ports.EventRunStarted, RunID: session.ID()}},
-		facadeRenderOptions{Quiet: cfg.Quiet},
-	); len(out) > 0 {
-		// writer.Out() is the shared SyncWriter, so projector writes serialize with the
-		// background execution goroutine's logger/step output (no stdout data race).
-		fmt.Fprint(writer.Out(), string(out))
+	render := func(ev ports.Event) {
+		if writer.IsJSONFormat() {
+			return
+		}
+		if out := RenderFacadeEventsToTextWithOptions([]ports.Event{ev}, facadeRenderOptions{Quiet: cfg.Quiet}); len(out) > 0 {
+			fmt.Fprint(writer.Out(), string(out))
+		}
 	}
+	// The production facade has no run.started transcript event.
+	render(ports.Event{Kind: ports.EventRunStarted, RunID: session.ID()})
+	input := ui.NewStdinInputReader(cmd.InOrStdin(), promptOut)
+	runErr := drainRunSession(ctx, session, input, render)
+	if writer.IsJSONFormat() {
+		return writeStructuredRunResult(writer, session.ID(), time.Since(start).Milliseconds(), runErr)
+	}
+	if runErr != nil {
+		return writeErrorAndExit(writer, runErr, categorizeError(runErr))
+	}
+	return nil
+}
 
-	// Interactive conversation turns park the workflow with EventInputRequired; the
-	// driver answers them from stdin and resumes via session.Respond (F110 G4). This
-	// mirrors how ACP routes input requests, so the conversation reaches the agent
-	// instead of EOFing on a process-global stdin read. A non-terminal/EOF stdin yields
-	// an empty response, which the ConversationManager treats as a graceful user exit.
-	inputReader := ui.NewStdinInputReader(cmd.InOrStdin(), writer.Out())
-
-	// Stream each projected event to stdout as it arrives (the same renderer the facade
-	// conformance test exercises). Draining to completion also guarantees the terminal
-	// event has been observed before we read the outcome. Failure is signaled either via
-	// session.Err() (the production Adapter) or via an EventWorkflowFailed terminal (the
-	// test fake, whose Err() is always nil) — handle both.
-	var failed bool
-	var failPayload any
+// Even in JSON mode the CLI must answer parked conversation turns before
+// the session can complete. The session error takes priority over event text.
+func drainRunSession(ctx context.Context, session ports.RunSession, input ports.UserInputReader, render func(ports.Event)) error {
+	var terminalErr error
 	for ev := range session.Events() {
 		if ev.Kind == ports.EventInputRequired {
-			value, readErr := inputReader.ReadInput(ctx)
+			value, readErr := input.ReadInput(ctx)
 			if readErr != nil {
-				// EOF (non-interactive) or cancellation: respond with empty input so the
-				// conversation ends cleanly instead of stalling the parked turn.
+				// An empty response ends the conversation on EOF or cancellation.
 				value = ""
 			}
 			_ = session.Respond(ports.InputResponse{Value: value}) //nolint:errcheck // a closed/duplicate respond is non-fatal; the run terminates via its own events
 			continue
 		}
 		if ev.Kind == ports.EventWorkflowFailed {
-			failed = true
-			failPayload = ev.Payload
+			terminalErr = terminalRunError(ev.Payload)
 		}
-		if out := RenderFacadeEventsToTextWithOptions([]ports.Event{ev}, facadeRenderOptions{Quiet: cfg.Quiet}); len(out) > 0 {
-			fmt.Fprint(writer.Out(), string(out))
-		}
+		render(ev)
 	}
+	if err := session.Err(); err != nil {
+		return err
+	}
+	return terminalErr
+}
 
-	if runErr := session.Err(); runErr != nil {
-		return writeErrorAndExit(writer, runErr, categorizeError(runErr))
-	}
-	if failed {
-		runErr := fmt.Errorf("workflow failed")
-		if failPayload != nil {
-			// EventWorkflowFailed always carries *ports.EnrichedTerminal (see facade_adapter.go
-			// emitTerminalEvent and input_bridge.go). Type-assert to extract the structured error
-			// message rather than formatting the raw struct pointer (which produces "&{...}").
-			if termPayload, ok := failPayload.(*ports.EnrichedTerminal); ok && termPayload.Error != "" {
-				runErr = fmt.Errorf("workflow failed: %s", termPayload.Error)
-			} else if !ok {
-				// Unexpected payload type: format as-is so debug info is not silently lost.
-				runErr = fmt.Errorf("workflow failed: %v", failPayload)
-			}
+func terminalRunError(payload any) error {
+	if terminal, ok := payload.(*ports.EnrichedTerminal); ok {
+		if terminal != nil && terminal.Error != "" {
+			return fmt.Errorf("workflow failed: %s", terminal.Error)
 		}
-		return writeErrorAndExit(writer, runErr, categorizeError(runErr))
+	} else if payload != nil {
+		return fmt.Errorf("workflow failed: %v", payload)
+	}
+	return errors.New("workflow failed")
+}
+
+func writeStructuredRunResult(writer *ui.OutputWriter, workflowID string, durationMs int64, runErr error) error {
+	result := ui.RunResult{WorkflowID: workflowID, Status: "completed", DurationMs: durationMs}
+	if runErr != nil {
+		result.Status = "failed"
+		result.Error = runErr.Error()
+	}
+	if err := writer.WriteRunResult(&result); err != nil {
+		return err
+	}
+	if runErr != nil {
+		return &exitError{code: categorizeError(runErr), err: runErr, handled: writer.IsJSONFormat()}
 	}
 	return nil
 }

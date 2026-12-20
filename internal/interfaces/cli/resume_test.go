@@ -1,24 +1,34 @@
-package cli_test
+package cli
 
 import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/awf-project/cli/internal/application"
+	"github.com/awf-project/cli/internal/domain/ports"
+	"github.com/awf-project/cli/internal/domain/workflow"
+	infraotel "github.com/awf-project/cli/internal/infrastructure/otel"
 	"github.com/awf-project/cli/internal/infrastructure/store"
-	"github.com/awf-project/cli/internal/interfaces/cli"
+	infratranscript "github.com/awf-project/cli/internal/infrastructure/transcript"
+	"github.com/awf-project/cli/internal/interfaces/cli/ui"
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func TestResumeCommand_Exists(t *testing.T) {
-	cmd := cli.NewRootCommand()
+	cmd := NewRootCommand()
 
 	found := false
 	for _, sub := range cmd.Commands() {
@@ -32,7 +42,7 @@ func TestResumeCommand_Exists(t *testing.T) {
 }
 
 func TestResumeCommand_HasListFlag(t *testing.T) {
-	cmd := cli.NewRootCommand()
+	cmd := NewRootCommand()
 
 	for _, sub := range cmd.Commands() {
 		if sub.Name() == "resume" {
@@ -47,7 +57,7 @@ func TestResumeCommand_HasListFlag(t *testing.T) {
 }
 
 func TestResumeCommand_HasInputFlag(t *testing.T) {
-	cmd := cli.NewRootCommand()
+	cmd := NewRootCommand()
 
 	for _, sub := range cmd.Commands() {
 		if sub.Name() == "resume" {
@@ -62,7 +72,7 @@ func TestResumeCommand_HasInputFlag(t *testing.T) {
 }
 
 func TestResumeCommand_HasOutputFlag(t *testing.T) {
-	cmd := cli.NewRootCommand()
+	cmd := NewRootCommand()
 
 	for _, sub := range cmd.Commands() {
 		if sub.Name() == "resume" {
@@ -77,7 +87,7 @@ func TestResumeCommand_HasOutputFlag(t *testing.T) {
 }
 
 func TestResumeCommand_Help(t *testing.T) {
-	cmd := cli.NewRootCommand()
+	cmd := NewRootCommand()
 
 	buf := new(bytes.Buffer)
 	cmd.SetOut(buf)
@@ -99,7 +109,7 @@ func TestResumeCommand_Help(t *testing.T) {
 
 func TestResumeCommand_NoArgsNoListFlag(t *testing.T) {
 	// Without --list flag and without workflow-id argument, should error
-	cmd := cli.NewRootCommand()
+	cmd := NewRootCommand()
 
 	buf := new(bytes.Buffer)
 	cmd.SetOut(buf)
@@ -118,7 +128,7 @@ func TestResumeCommand_ListFlag_NoResumableWorkflows(t *testing.T) {
 	statesDir := filepath.Join(tmpDir, "states")
 	require.NoError(t, os.MkdirAll(statesDir, 0o755))
 
-	cmd, cleanup := cli.NewRootCommandAutoFacade()
+	cmd, cleanup := NewRootCommandAutoFacade()
 	defer cleanup()
 	buf := new(bytes.Buffer)
 	cmd.SetOut(buf)
@@ -179,7 +189,7 @@ func TestResumeCommand_ListUsesStableWorkflowIdentity(t *testing.T) {
 	}
 	require.NoError(t, db.Close())
 
-	cmd, cleanup := cli.NewRootCommandAutoFacade()
+	cmd, cleanup := NewRootCommandAutoFacade()
 	defer cleanup()
 	buf := new(bytes.Buffer)
 	cmd.SetOut(buf)
@@ -206,7 +216,7 @@ func TestResumeCommand_WorkflowNotFound(t *testing.T) {
 	statesDir := filepath.Join(tmpDir, "states")
 	require.NoError(t, os.MkdirAll(statesDir, 0o755))
 
-	cmd, cleanup := cli.NewRootCommandAutoFacade()
+	cmd, cleanup := NewRootCommandAutoFacade()
 	defer cleanup()
 	buf := new(bytes.Buffer)
 	cmd.SetOut(buf)
@@ -262,7 +272,7 @@ states:
 		0o644,
 	))
 
-	cmd, cleanup := cli.NewRootCommandAutoFacade()
+	cmd, cleanup := NewRootCommandAutoFacade()
 	defer cleanup()
 	buf := new(bytes.Buffer)
 	cmd.SetOut(buf)
@@ -319,7 +329,7 @@ states:
 		0o644,
 	))
 
-	cmd, cleanup := cli.NewRootCommandAutoFacade()
+	cmd, cleanup := NewRootCommandAutoFacade()
 	defer cleanup()
 	buf := new(bytes.Buffer)
 	cmd.SetOut(buf)
@@ -359,7 +369,7 @@ func TestResumeCommand_WorkflowDefinitionDeleted(t *testing.T) {
 	))
 	// Note: No workflow file created for "deleted-workflow"
 
-	cmd, cleanup := cli.NewRootCommandAutoFacade()
+	cmd, cleanup := NewRootCommandAutoFacade()
 	defer cleanup()
 	buf := new(bytes.Buffer)
 	cmd.SetOut(buf)
@@ -421,7 +431,7 @@ states:
 `
 	createTestWorkflow(t, tmpDir, "success-workflow.yaml", workflowContent)
 
-	cmd, cleanup := cli.NewRootCommandAutoFacade()
+	cmd, cleanup := NewRootCommandAutoFacade()
 	defer cleanup()
 	buf := new(bytes.Buffer)
 	cmd.SetOut(buf)
@@ -438,7 +448,7 @@ states:
 
 func TestResumeCommand_MultipleInputOverrides(t *testing.T) {
 	// Test that multiple --input flags work
-	cmd := cli.NewRootCommand()
+	cmd := NewRootCommand()
 
 	// Find the resume command
 	for _, sub := range cmd.Commands() {
@@ -504,7 +514,7 @@ states:
 `
 	createTestWorkflow(t, tmpDir, "sqlite-workflow.yaml", workflowContent)
 
-	cmd, cleanup := cli.NewRootCommandAutoFacade()
+	cmd, cleanup := NewRootCommandAutoFacade()
 	defer cleanup()
 	buf := new(bytes.Buffer)
 	cmd.SetOut(buf)
@@ -559,7 +569,7 @@ func TestResumeCommand_ConcurrentAccess(t *testing.T) {
 
 	for i := 0; i < concurrency; i++ {
 		go func() {
-			cmd, workerCleanup := cli.NewRootCommandAutoFacade()
+			cmd, workerCleanup := NewRootCommandAutoFacade()
 			defer workerCleanup()
 			buf := new(bytes.Buffer)
 			cmd.SetOut(buf)
@@ -698,7 +708,7 @@ states:
 				args = append(args, "--input="+input)
 			}
 
-			cmd, cleanup := cli.NewRootCommandAutoFacade()
+			cmd, cleanup := NewRootCommandAutoFacade()
 			defer cleanup()
 			buf := new(bytes.Buffer)
 			cmd.SetOut(buf)
@@ -770,7 +780,7 @@ states:
 `
 		createTestWorkflow(t, tmpDir, "error-workflow.yaml", workflowContent)
 
-		cmd, cleanup := cli.NewRootCommandAutoFacade()
+		cmd, cleanup := NewRootCommandAutoFacade()
 		defer cleanup()
 		buf := new(bytes.Buffer)
 		cmd.SetOut(buf)
@@ -837,7 +847,7 @@ states:
 `
 	createTestWorkflow(t, tmpDir, "no-config-workflow.yaml", workflowContent)
 
-	cmd, cleanup := cli.NewRootCommandAutoFacade()
+	cmd, cleanup := NewRootCommandAutoFacade()
 	defer cleanup()
 	buf := new(bytes.Buffer)
 	cmd.SetOut(buf)
@@ -916,7 +926,7 @@ states:
 	createTestWorkflow(t, tmpDir, "merge-workflow.yaml", workflowContent)
 
 	// CLI overrides 'shared' and adds 'cli_only'
-	cmd, cleanup := cli.NewRootCommandAutoFacade()
+	cmd, cleanup := NewRootCommandAutoFacade()
 	defer cleanup()
 	buf := new(bytes.Buffer)
 	cmd.SetOut(buf)
@@ -1004,7 +1014,7 @@ states:
 `
 	createTestWorkflow(t, tmpDir, "comments-workflow.yaml", workflowContent)
 
-	cmd, cleanup := cli.NewRootCommandAutoFacade()
+	cmd, cleanup := NewRootCommandAutoFacade()
 	defer cleanup()
 	buf := new(bytes.Buffer)
 	cmd.SetOut(buf)
@@ -1017,7 +1027,7 @@ states:
 
 // TestResumeCommand_HasFromFlag verifies --from flag is registered with default "current".
 func TestResumeCommand_HasFromFlag(t *testing.T) {
-	cmd := cli.NewRootCommand()
+	cmd := NewRootCommand()
 
 	for _, sub := range cmd.Commands() {
 		if sub.Name() != "resume" {
@@ -1036,7 +1046,7 @@ func TestResumeCommand_HasFromFlag(t *testing.T) {
 // TestResumeCommand_Help_ShowsFromFlag verifies --help output describes the --from flag
 // with references to current, previous, and step name options.
 func TestResumeCommand_Help_ShowsFromFlag(t *testing.T) {
-	cmd := cli.NewRootCommand()
+	cmd := NewRootCommand()
 
 	buf := new(bytes.Buffer)
 	cmd.SetOut(buf)
@@ -1060,7 +1070,7 @@ func TestResumeCommand_FromPreviousFlag_AcceptedByCLI(t *testing.T) {
 	statesDir := filepath.Join(tmpDir, "states")
 	require.NoError(t, os.MkdirAll(statesDir, 0o755))
 
-	cmd, cleanup := cli.NewRootCommandAutoFacade()
+	cmd, cleanup := NewRootCommandAutoFacade()
 	defer cleanup()
 	buf := new(bytes.Buffer)
 	cmd.SetOut(buf)
@@ -1083,7 +1093,7 @@ func TestResumeCommand_FromStepNameFlag_AcceptedByCLI(t *testing.T) {
 	statesDir := filepath.Join(tmpDir, "states")
 	require.NoError(t, os.MkdirAll(statesDir, 0o755))
 
-	cmd, cleanup := cli.NewRootCommandAutoFacade()
+	cmd, cleanup := NewRootCommandAutoFacade()
 	defer cleanup()
 	buf := new(bytes.Buffer)
 	cmd.SetOut(buf)
@@ -1159,7 +1169,7 @@ states:
 `
 	createTestWorkflow(t, tmpDir, "empty-inputs-workflow.yaml", workflowContent)
 
-	cmd, cleanup := cli.NewRootCommandAutoFacade()
+	cmd, cleanup := NewRootCommandAutoFacade()
 	defer cleanup()
 	buf := new(bytes.Buffer)
 	cmd.SetOut(buf)
@@ -1168,4 +1178,439 @@ states:
 
 	err := cmd.Execute()
 	require.NoError(t, err, "resume should succeed with empty config inputs")
+}
+
+type resumeTelemetryEventLog struct {
+	mu     sync.Mutex
+	events []string
+}
+
+func (l *resumeTelemetryEventLog) add(event string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.events = append(l.events, event)
+}
+
+func (l *resumeTelemetryEventLog) snapshot() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.events...)
+}
+
+type resumeTelemetrySpan struct {
+	mu         sync.Mutex
+	name       string
+	attributes map[string]any
+	log        *resumeTelemetryEventLog
+	endOnce    sync.Once
+}
+
+func (s *resumeTelemetrySpan) End() {
+	s.endOnce.Do(func() { s.log.add("span.end:" + s.name) })
+}
+
+func (s *resumeTelemetrySpan) SetAttribute(key string, value any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.attributes[key] = value
+}
+
+func (s *resumeTelemetrySpan) RecordError(error) {}
+
+func (s *resumeTelemetrySpan) AddEvent(string) {}
+
+func (s *resumeTelemetrySpan) snapshotAttributes() map[string]any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return maps.Clone(s.attributes)
+}
+
+type resumeTelemetryTracer struct {
+	mu    sync.Mutex
+	log   *resumeTelemetryEventLog
+	spans []*resumeTelemetrySpan
+}
+
+func (t *resumeTelemetryTracer) Start(ctx context.Context, name string) (context.Context, ports.Span) {
+	span := &resumeTelemetrySpan{name: name, attributes: make(map[string]any), log: t.log}
+	t.mu.Lock()
+	t.spans = append(t.spans, span)
+	t.mu.Unlock()
+	t.log.add("span.start:" + name)
+	return ctx, span
+}
+
+func (t *resumeTelemetryTracer) snapshotSpans() []*resumeTelemetrySpan {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return append([]*resumeTelemetrySpan(nil), t.spans...)
+}
+
+type resumeTelemetryExecutor struct {
+	err error
+}
+
+func (e resumeTelemetryExecutor) Execute(_ context.Context, command *ports.Command) (*ports.CommandResult, error) {
+	if e.err != nil {
+		return nil, e.err
+	}
+	if command.Stdout != nil {
+		_, _ = io.WriteString(command.Stdout, "resume telemetry output\n")
+	}
+	return &ports.CommandResult{Stdout: "resume telemetry output\n"}, nil
+}
+
+type resumeTelemetryAuditWriter struct{}
+
+func (resumeTelemetryAuditWriter) Write(context.Context, *workflow.AuditEvent) error { return nil }
+
+func (resumeTelemetryAuditWriter) Close() error { return nil }
+
+type resumeTelemetryHistoryStore struct {
+	log *resumeTelemetryEventLog
+}
+
+func (*resumeTelemetryHistoryStore) Record(context.Context, *workflow.ExecutionRecord) error {
+	return nil
+}
+
+func (*resumeTelemetryHistoryStore) List(context.Context, *workflow.HistoryFilter) ([]*workflow.ExecutionRecord, error) {
+	return nil, nil
+}
+
+func (*resumeTelemetryHistoryStore) GetStats(context.Context, *workflow.HistoryFilter) (*workflow.HistoryStats, error) {
+	return &workflow.HistoryStats{}, nil
+}
+
+func (*resumeTelemetryHistoryStore) Cleanup(context.Context, time.Duration) (int, error) {
+	return 0, nil
+}
+
+func (s *resumeTelemetryHistoryStore) Close() error {
+	s.log.add("setup.cleanup")
+	return nil
+}
+
+func TestResumeCommandWiresConfiguredTelemetry(t *testing.T) {
+	originalFactory := newResumeTracer
+	originalAuditFactory := newResumeAuditWriter
+	originalTranscriptFactory := wireResumeTranscript
+	t.Cleanup(func() {
+		newResumeTracer = originalFactory
+		newResumeAuditWriter = originalAuditFactory
+		wireResumeTranscript = originalTranscriptFactory
+	})
+
+	t.Run("project configuration is injected and flushed after resumed spans", func(t *testing.T) {
+		storagePath := setupResumeTelemetryFixture(t, "telemetry-success", `telemetry:
+  exporter: project-collector:4317
+  service_name: project-resume
+`)
+		t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "environment-collector:4317")
+		t.Setenv("OTEL_SERVICE_NAME", "environment-resume")
+
+		log := &resumeTelemetryEventLog{}
+		tracer := &resumeTelemetryTracer{log: log}
+		var capturedConfig infraotel.TracerConfig
+		factoryCalls := 0
+		shutdownCalls := 0
+		newResumeTracer = func(_ context.Context, cfg infraotel.TracerConfig) (ports.Tracer, func(), error) {
+			factoryCalls++
+			capturedConfig = cfg
+			return tracer, func() {
+				shutdownCalls++
+				log.add("tracer.shutdown")
+			}, nil
+		}
+		newResumeAuditWriter = func() (ports.AuditTrailWriter, func(), error) {
+			return resumeTelemetryAuditWriter{}, func() { log.add("audit.cleanup") }, nil
+		}
+		wireResumeTranscript = func(string, string) (ports.Recorder, func() error, error) {
+			return infratranscript.NewNopRecorder(), func() error {
+				log.add("transcript.cleanup")
+				return nil
+			}, nil
+		}
+
+		cfg, cmd, writer, formatter, output := newResumeTelemetryDependencies(t, storagePath, nil, log)
+		cfg.ExecutionSetupOptions = append(
+			cfg.ExecutionSetupOptions,
+			application.WithHistoryStore(&resumeTelemetryHistoryStore{log: log}),
+		)
+		facade, cleanup, err := buildResumeFacade(cmd, cfg, formatter)
+		require.NoError(t, err)
+		require.NotNil(t, facade)
+		require.NotNil(t, cleanup)
+		cfg.Facade = facade
+
+		require.NoError(t, runResumeViaFacade(cmd, cfg, writer, formatter, "telemetry-success", nil, ""))
+		assert.Contains(t, output.String(), "completed")
+		assert.Equal(t, 1, factoryCalls)
+		assert.Equal(t, "project-collector:4317", capturedConfig.Endpoint)
+		assert.Equal(t, "project-resume", capturedConfig.ServiceName)
+
+		persisted, loadErr := store.NewJSONStore(filepath.Join(storagePath, "states")).Load(context.Background(), "telemetry-success")
+		require.NoError(t, loadErr)
+		require.NotNil(t, persisted)
+		assert.Equal(t, workflow.StatusCompleted, persisted.Status)
+
+		spans := tracer.snapshotSpans()
+		require.NotEmpty(t, spans)
+		spanNames := make([]string, 0, len(spans))
+		for _, span := range spans {
+			spanNames = append(spanNames, span.name)
+			attributes := span.snapshotAttributes()
+			assert.Equal(t, "telemetry-success", attributes["workflow_id"], span.name)
+			assert.NotEmpty(t, attributes["attempt_id"], span.name)
+		}
+		assert.Contains(t, spanNames, "workflow.run")
+		assert.Contains(t, spanNames, "step.work")
+		assert.Contains(t, spanNames, "shell.execute")
+
+		cleanup()
+		cleanup()
+		assert.Equal(t, 1, shutdownCalls)
+		events := log.snapshot()
+		assert.Equal(t, 1, countResumeTelemetryEvents(events, "setup.cleanup"))
+		assert.Equal(t, 1, countResumeTelemetryEvents(events, "plugin.cleanup"))
+		assert.Equal(t, 1, countResumeTelemetryEvents(events, "audit.cleanup"))
+		assert.Equal(t, 1, countResumeTelemetryEvents(events, "transcript.cleanup"))
+		assertEventPrecedes(t, events, "span.end:workflow.run", "tracer.shutdown")
+		assertEventPrecedes(t, events, "setup.cleanup", "tracer.shutdown")
+		assertEventPrecedes(t, events, "plugin.cleanup", "tracer.shutdown")
+		assertEventPrecedes(t, events, "audit.cleanup", "tracer.shutdown")
+		assertEventPrecedes(t, events, "transcript.cleanup", "tracer.shutdown")
+	})
+
+	t.Run("unset project values remain empty for environment fallback", func(t *testing.T) {
+		newResumeAuditWriter = originalAuditFactory
+		wireResumeTranscript = originalTranscriptFactory
+		storagePath := setupResumeTelemetryFixture(t, "telemetry-environment", "")
+		t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "environment-collector:4317")
+		t.Setenv("OTEL_SERVICE_NAME", "environment-resume")
+
+		log := &resumeTelemetryEventLog{}
+		tracer := &resumeTelemetryTracer{log: log}
+		var capturedConfig infraotel.TracerConfig
+		factoryCalls := 0
+		newResumeTracer = func(_ context.Context, cfg infraotel.TracerConfig) (ports.Tracer, func(), error) {
+			factoryCalls++
+			capturedConfig = cfg
+			return tracer, func() { log.add("tracer.shutdown") }, nil
+		}
+
+		cfg, cmd, writer, formatter, _ := newResumeTelemetryDependencies(t, storagePath, nil, log)
+		facade, cleanup, err := buildResumeFacade(cmd, cfg, formatter)
+		require.NoError(t, err)
+		require.NotNil(t, facade)
+		require.NotNil(t, cleanup)
+		cfg.Facade = facade
+		require.NoError(t, runResumeViaFacade(cmd, cfg, writer, formatter, "telemetry-environment", nil, ""))
+		cleanup()
+
+		assert.Equal(t, 1, factoryCalls)
+		assert.Empty(t, capturedConfig.Endpoint)
+		assert.Empty(t, capturedConfig.ServiceName)
+		assert.NotEmpty(t, tracer.snapshotSpans())
+	})
+
+	initializationErr := errors.New("resume tracer initialization sentinel")
+	for _, testCase := range []struct {
+		name        string
+		runID       string
+		workflowErr error
+		wantStatus  workflow.ExecutionStatus
+	}{
+		{name: "initialization failure preserves successful resume", runID: "telemetry-init-success", wantStatus: workflow.StatusCompleted},
+		{name: "initialization failure preserves workflow failure", runID: "telemetry-init-failure", workflowErr: errors.New("resume workflow sentinel"), wantStatus: workflow.StatusFailed},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			newResumeAuditWriter = originalAuditFactory
+			wireResumeTranscript = originalTranscriptFactory
+			storagePath := setupResumeTelemetryFixture(t, testCase.runID, `telemetry:
+  exporter: unavailable-collector:4317
+  service_name: resume-init-failure
+`)
+			log := &resumeTelemetryEventLog{}
+			newResumeTracer = func(context.Context, infraotel.TracerConfig) (ports.Tracer, func(), error) {
+				return nil, nil, initializationErr
+			}
+
+			cfg, cmd, writer, formatter, output := newResumeTelemetryDependencies(t, storagePath, testCase.workflowErr, log)
+			facade, cleanup, err := buildResumeFacade(cmd, cfg, formatter)
+			require.NoError(t, err)
+			require.NotNil(t, facade)
+			require.NotNil(t, cleanup)
+			cfg.Facade = facade
+			defer cleanup()
+
+			runErr := runResumeViaFacade(cmd, cfg, writer, formatter, testCase.runID, nil, "")
+			assert.Contains(t, output.String(), "failed to initialize tracer, tracing disabled")
+			assert.Contains(t, output.String(), "error="+initializationErr.Error())
+			assert.NotErrorIs(t, runErr, initializationErr)
+
+			if testCase.workflowErr == nil {
+				assert.NoError(t, runErr)
+				assert.Contains(t, output.String(), "completed")
+			} else {
+				require.Error(t, runErr)
+				var commandErr *exitError
+				require.ErrorAs(t, runErr, &commandErr)
+				assert.Equal(t, categorizeError(testCase.workflowErr), commandErr.ExitCode())
+				assert.ErrorIs(t, runErr, testCase.workflowErr)
+			}
+
+			persisted, loadErr := store.NewJSONStore(filepath.Join(storagePath, "states")).Load(context.Background(), testCase.runID)
+			require.NoError(t, loadErr)
+			require.NotNil(t, persisted)
+			assert.Equal(t, testCase.wantStatus, persisted.Status)
+		})
+	}
+
+	setupErr := errors.New("resume setup sentinel")
+	for _, tc := range []struct {
+		name       string
+		partial    bool
+		wantEvents []string
+	}{
+		{"plugin setup failure", false, []string{"tracer.shutdown"}},
+		{"partial plugin setup failure", true, []string{"plugin.cleanup", "tracer.shutdown"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			newResumeAuditWriter = originalAuditFactory
+			wireResumeTranscript = originalTranscriptFactory
+			storagePath := setupResumeTelemetryFixture(t, "telemetry-setup-failure", "")
+			log := &resumeTelemetryEventLog{}
+			newResumeTracer = func(context.Context, infraotel.TracerConfig) (ports.Tracer, func(), error) {
+				return &resumeTelemetryTracer{log: log}, func() { log.add("tracer.shutdown") }, nil
+			}
+
+			cfg, cmd, _, formatter, _ := newResumeTelemetryDependencies(t, storagePath, nil, log)
+			cfg.pluginSystemInitializer = func(context.Context, *Config, ports.Logger) (*PluginSystemResult, error) {
+				if tc.partial {
+					return &PluginSystemResult{Cleanup: func() { log.add("plugin.cleanup") }}, setupErr
+				}
+				return nil, setupErr
+			}
+
+			facade, cleanup, err := buildResumeFacade(cmd, cfg, formatter)
+			require.ErrorIs(t, err, setupErr)
+			assert.Nil(t, facade)
+			require.NotNil(t, cleanup)
+			assert.Equal(t, tc.wantEvents, log.snapshot())
+			cleanup()
+			cleanup()
+			assert.Equal(t, tc.wantEvents, log.snapshot())
+		})
+	}
+}
+
+func setupResumeTelemetryFixture(t *testing.T, runID, projectConfig string) string {
+	t.Helper()
+	root := t.TempDir()
+	storagePath := filepath.Join(root, "storage")
+	workflowsPath := filepath.Join(root, "workflows")
+	require.NoError(t, os.MkdirAll(workflowsPath, 0o755))
+	t.Setenv("AWF_WORKFLOWS_PATH", workflowsPath)
+	t.Setenv("XDG_DATA_HOME", filepath.Join(root, "xdg-data"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "xdg-config"))
+
+	configPath := filepath.Join(root, "config.yaml")
+	if projectConfig != "" {
+		require.NoError(t, os.WriteFile(configPath, []byte(projectConfig), 0o600))
+	}
+	t.Setenv("AWF_CONFIG_PATH", configPath)
+
+	workflowYAML := fmt.Sprintf(`name: %s-workflow
+version: "1.0.0"
+states:
+  initial: work
+  work:
+    type: step
+    command: resume-telemetry-command
+    on_success: done
+  done:
+    type: terminal
+`, runID)
+	require.NoError(t, os.WriteFile(filepath.Join(workflowsPath, runID+"-workflow.yaml"), []byte(workflowYAML), 0o600))
+
+	execCtx := workflow.NewExecutionContext(runID, runID+"-workflow")
+	execCtx.Status = workflow.StatusRunning
+	execCtx.CurrentStep = "work"
+	require.NoError(t, store.NewJSONStore(filepath.Join(storagePath, "states")).Save(context.Background(), execCtx))
+	return storagePath
+}
+
+func newResumeTelemetryDependencies(
+	t *testing.T,
+	storagePath string,
+	workflowErr error,
+	log *resumeTelemetryEventLog,
+) (*Config, *cobra.Command, *ui.OutputWriter, *ui.Formatter, *bytes.Buffer) {
+	t.Helper()
+	cfg := DefaultConfig()
+	cfg.StoragePath = storagePath
+	cfg.NoColor = true
+	cfg.CommandExecutor = resumeTelemetryExecutor{err: workflowErr}
+	cfg.pluginSystemInitializer = func(context.Context, *Config, ports.Logger) (*PluginSystemResult, error) {
+		return &PluginSystemResult{
+			Service: application.NewPluginService(nil, nil, ports.NopLogger{}),
+			Cleanup: func() { log.add("plugin.cleanup") },
+		}, nil
+	}
+
+	output := new(bytes.Buffer)
+	cmd := &cobra.Command{}
+	cmd.SetContext(context.Background())
+	cmd.SetOut(output)
+	cmd.SetErr(output)
+	writer := ui.NewOutputWriter(output, output, cfg.OutputFormat, true, true)
+	formatter := ui.NewFormatter(output, ui.FormatOptions{NoColor: true})
+	return cfg, cmd, writer, formatter, output
+}
+
+func assertEventPrecedes(t *testing.T, events []string, before, after string) {
+	t.Helper()
+	beforeIndex, afterIndex := -1, -1
+	for index, event := range events {
+		if event == before && beforeIndex == -1 {
+			beforeIndex = index
+		}
+		if event == after && afterIndex == -1 {
+			afterIndex = index
+		}
+	}
+	require.NotEqual(t, -1, beforeIndex, "%q missing from %v", before, events)
+	require.NotEqual(t, -1, afterIndex, "%q missing from %v", after, events)
+	assert.Less(t, beforeIndex, afterIndex, "%q must precede %q in %v", before, after, events)
+}
+
+func countResumeTelemetryEvents(events []string, target string) int {
+	count := 0
+	for _, event := range events {
+		if event == target {
+			count++
+		}
+	}
+	return count
+}
+
+func setupTestDir(t *testing.T) string {
+	t.Helper()
+	tmpDir := t.TempDir()
+	workflowsDir := filepath.Join(tmpDir, ".awf", "workflows")
+	promptsDir := filepath.Join(tmpDir, ".awf", "prompts")
+	require.NoError(t, os.MkdirAll(workflowsDir, 0o755))
+	require.NoError(t, os.MkdirAll(promptsDir, 0o755))
+	t.Setenv("PWD", tmpDir)
+	t.Setenv("AWF_WORKFLOWS_PATH", workflowsDir)
+	t.Setenv("AWF_PROMPTS_PATH", promptsDir)
+	return tmpDir
+}
+
+func createTestWorkflow(t *testing.T, baseDir, filename, content string) string {
+	t.Helper()
+	workflowPath := filepath.Join(baseDir, ".awf", "workflows", filename)
+	require.NoError(t, os.WriteFile(workflowPath, []byte(content), 0o644))
+	return workflowPath
 }
