@@ -2,6 +2,7 @@ package workflow_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
@@ -10,9 +11,110 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Component: T001
-// Feature: F071
 // Tests: AuditEvent entity with constructors and custom JSON marshaling
+
+func TestAuditEventRepresentsResumeAncestry(t *testing.T) {
+	const (
+		workflowID       = "11111111-1111-4111-8111-111111111111"
+		initialAttemptID = "22222222-2222-4222-8222-222222222222"
+		resumedAttemptID = "33333333-3333-4333-8333-333333333333"
+		secretCanary     = "raw-input-secret-canary"
+	)
+
+	startedAt := time.Date(2026, 12, 19, 10, 11, 12, 123000000, time.UTC)
+	completedAt := startedAt.Add(3 * time.Second)
+	initialCtx := &workflow.ExecutionContext{
+		WorkflowID:   workflowID,
+		WorkflowName: "initial-workflow-name-canary",
+		StartedAt:    startedAt,
+		Inputs:       map[string]any{"secret": secretCanary},
+	}
+	require.NoError(t, initialCtx.BeginInitialHistoryAttempt(initialAttemptID))
+
+	resumedCtx := &workflow.ExecutionContext{
+		WorkflowID:   workflowID,
+		WorkflowName: "resumed-workflow-name-canary",
+		StartedAt:    startedAt,
+		CompletedAt:  completedAt,
+		Status:       workflow.StatusFailed,
+		ExitCode:     7,
+	}
+	require.NoError(t, resumedCtx.BeginResumedHistoryAttempt(resumedAttemptID, initialAttemptID, 2))
+
+	tests := []struct {
+		name             string
+		event            workflow.AuditEvent
+		wantAttemptID    string
+		wantParentID     string
+		wantJSON         string
+		wantLegacyValues func(t *testing.T, event workflow.AuditEvent)
+	}{
+		{
+			name:          "initial attempt omits parent",
+			event:         workflow.NewStartedEvent(initialCtx, map[string]any{"secret": "***"}, "initial-user-canary"),
+			wantAttemptID: initialAttemptID,
+			wantJSON: fmt.Sprintf(
+				`{"event":"workflow.started","execution_id":%q,"workflow_id":%q,"attempt_id":%q,"timestamp":"2026-12-19T10:11:12.123Z","user":"initial-user-canary","workflow_name":"initial-workflow-name-canary","inputs":{"secret":"***"},"schema_version":1}`,
+				initialAttemptID,
+				workflowID,
+				initialAttemptID,
+			),
+			wantLegacyValues: func(t *testing.T, event workflow.AuditEvent) {
+				t.Helper()
+				assert.Equal(t, workflow.EventWorkflowStarted, event.Event)
+				assert.Equal(t, startedAt, event.Timestamp)
+				assert.Equal(t, "initial-user-canary", event.User)
+				assert.Equal(t, "initial-workflow-name-canary", event.WorkflowName)
+				assert.Equal(t, map[string]any{"secret": "***"}, event.Inputs)
+			},
+		},
+		{
+			name:          "resumed attempt includes immediate parent",
+			event:         workflow.NewCompletedEvent(resumedCtx, "resumed-user-canary", "resumed-error-canary"),
+			wantAttemptID: resumedAttemptID,
+			wantParentID:  initialAttemptID,
+			wantJSON: fmt.Sprintf(
+				`{"event":"workflow.completed","execution_id":%q,"workflow_id":%q,"attempt_id":%q,"parent_attempt_id":%q,"timestamp":"2026-12-19T10:11:15.123Z","user":"resumed-user-canary","workflow_name":"resumed-workflow-name-canary","status":"failure","exit_code":7,"duration_ms":3000,"error":"resumed-error-canary","schema_version":1}`,
+				resumedAttemptID,
+				workflowID,
+				resumedAttemptID,
+				initialAttemptID,
+			),
+			wantLegacyValues: func(t *testing.T, event workflow.AuditEvent) {
+				t.Helper()
+				assert.Equal(t, workflow.EventWorkflowCompleted, event.Event)
+				assert.Equal(t, completedAt, event.Timestamp)
+				assert.Equal(t, "resumed-user-canary", event.User)
+				assert.Equal(t, "resumed-workflow-name-canary", event.WorkflowName)
+				assert.Equal(t, "failure", event.Status)
+				require.NotNil(t, event.ExitCode)
+				assert.Equal(t, 7, *event.ExitCode)
+				require.NotNil(t, event.DurationMs)
+				assert.Equal(t, int64(3000), *event.DurationMs)
+				assert.Equal(t, "resumed-error-canary", event.Error)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, workflowID, tt.event.WorkflowID)
+			assert.Equal(t, tt.wantAttemptID, tt.event.AttemptID)
+			assert.Equal(t, tt.wantParentID, tt.event.ParentAttemptID)
+			assert.Equal(t, tt.wantAttemptID, tt.event.ExecutionID)
+			assert.Equal(t, 1, tt.event.SchemaVersion)
+			tt.wantLegacyValues(t, tt.event)
+
+			data, err := json.Marshal(tt.event)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantJSON, string(data))
+			assert.NotContains(t, string(data), secretCanary)
+			if tt.wantParentID == "" {
+				assert.NotContains(t, string(data), `"parent_attempt_id"`)
+			}
+		})
+	}
+}
 
 // TestNewStartedEvent tests AuditEvent creation for workflow start.
 func TestNewStartedEvent_PopulatesAllRequiredFields(t *testing.T) {

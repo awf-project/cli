@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/awf-project/cli/internal/application"
@@ -14,11 +15,18 @@ import (
 	"github.com/awf-project/cli/internal/infrastructure/agents"
 	"github.com/awf-project/cli/internal/infrastructure/audit"
 	"github.com/awf-project/cli/internal/infrastructure/executor"
+	infraotel "github.com/awf-project/cli/internal/infrastructure/otel"
 	"github.com/awf-project/cli/internal/infrastructure/roles"
 	"github.com/awf-project/cli/internal/infrastructure/store"
 	"github.com/awf-project/cli/internal/interfaces/cli/ui"
 	"github.com/google/uuid"
 	"github.com/spf13/cobra"
+)
+
+var (
+	newResumeTracer      = infraotel.NewTracerFromConfig
+	newResumeAuditWriter = audit.NewWriterFromEnv
+	wireResumeTranscript = WireTranscript
 )
 
 func newResumeCommand(cfg *Config) *cobra.Command {
@@ -225,150 +233,183 @@ func runResume(cmd *cobra.Command, cfg *Config, workflowID string, inputFlags []
 	return runResumeViaFacade(cmd, cfg, writer, formatter, workflowID, inputOverrides, fromStep)
 }
 
-// buildResumeFacade constructs an execution-capable ports.WorkflowFacade for the
-// `resume` command (T069). It loads project config (so a malformed .awf/config.yaml
-// surfaces as a "config" error before any execution), builds the real ExecutionService
-// via the canonical application.ExecutionSetup builder, and wraps it in the same
-// run-capable Adapter the `run` path uses (buildRunCapableFacade). The returned cleanup
-// releases the execution stack's resources (history store, etc.).
-func buildResumeFacade(cmd *cobra.Command, cfg *Config, formatter *ui.Formatter) (facade ports.WorkflowFacade, cleanup func(), err error) {
+// buildResumeFacade returns a run-capable facade and its idempotent cleanup.
+// On setup failure it releases any resources acquired before the error.
+func buildResumeFacade(cmd *cobra.Command, cfg *Config, formatter *ui.Formatter) (ports.WorkflowFacade, func(), error) {
 	ctx := cmd.Context()
-	if ctxErr := ctx.Err(); ctxErr != nil {
-		err = ctxErr
-		return
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
 	}
 
-	repo := NewWorkflowRepository()
-	stateStore := store.NewJSONStore(cfg.StoragePath + "/states")
-	var shellExecutor ports.CommandExecutor = executor.NewShellExecutor()
-	if cfg.CommandExecutor != nil {
-		shellExecutor = cfg.CommandExecutor
-	}
 	silentOutput := cfg.OutputFormat == ui.FormatJSON || cfg.OutputFormat == ui.FormatTable
 	logger := &cliLogger{
 		formatter: formatter,
 		verbose:   cfg.Verbose && !silentOutput,
 		silent:    silentOutput,
 	}
-
-	// Load project config from .awf/config.yaml. A malformed config is a USER error
-	// (FR-005): surface it before building the execution stack.
-	projectCfg, cfgErr := loadProjectConfig(logger)
-	if cfgErr != nil {
-		err = fmt.Errorf("config error: %w", cfgErr)
-		return
-	}
-	agentAliases, aliasErr := agents.LoadAliases(projectCfg)
-	if aliasErr != nil {
-		err = fmt.Errorf("config error: %w", aliasErr)
-		return
+	projectCfg, err := loadProjectConfig(logger)
+	if err != nil {
+		return nil, nil, fmt.Errorf("config error: %w", err)
 	}
 
-	// History store: lifecycle is owned by the ExecutionSetup builder via WithHistoryStore,
-	// which closes it during SetupResult.Cleanup.
-	historyStore, hsErr := store.NewSQLiteHistoryStore(filepath.Join(cfg.StoragePath, "history.db"))
-	if hsErr != nil {
-		err = fmt.Errorf("failed to open history store: %w", hsErr)
-		return
+	resources := &resumeResources{}
+	cleanup := sync.OnceFunc(resources.close)
+	tracer := resources.initTracer(ctx, logger, infraotel.TracerConfig{
+		Endpoint:    projectCfg.Telemetry.Exporter,
+		ServiceName: projectCfg.Telemetry.ServiceName,
+	})
+	agentAliases, err := agents.LoadAliases(projectCfg)
+	if err != nil {
+		cleanup()
+		return nil, cleanup, fmt.Errorf("config error: %w", err)
 	}
 
-	// Initialize the plugin system, as `run` does. Without it the operation registry only holds the built-ins, and the
-	// operation validation that precedes a resume rejects every step that calls a plugin operation ("operation ... not
-	// found in step ..."), although the same workflow ran.
-	pluginResult, pluginErr := initializePluginSystem(ctx, cfg, logger)
-	if pluginErr != nil {
-		err = fmt.Errorf("failed to initialize plugins: %w", pluginErr)
-		return
+	facade, err := resources.build(ctx, cfg, logger, tracer, agentAliases)
+	if err != nil {
+		cleanup()
+	}
+	return facade, cleanup, err
+}
+
+type resumeResources struct {
+	executionCleanup  func()
+	pluginCleanup     func()
+	auditCleanup      func()
+	transcriptCleanup func() error
+	tracerShutdown    func()
+}
+
+func (r *resumeResources) close() {
+	if r.executionCleanup != nil {
+		r.executionCleanup()
+	}
+	if r.pluginCleanup != nil {
+		r.pluginCleanup()
+	}
+	if r.auditCleanup != nil {
+		r.auditCleanup()
+	}
+	if r.transcriptCleanup != nil {
+		_ = r.transcriptCleanup() //nolint:errcheck // best-effort transcript flush on cleanup
+	}
+	// Flush only after every producer has finished.
+	if r.tracerShutdown != nil {
+		r.tracerShutdown()
+	}
+}
+
+func (r *resumeResources) initTracer(ctx context.Context, logger ports.Logger, cfg infraotel.TracerConfig) ports.Tracer {
+	tracer, shutdown, err := newResumeTracer(ctx, cfg)
+	if err != nil {
+		logger.Warn("failed to initialize tracer, tracing disabled", "error", err)
+		return ports.NopTracer{}
+	}
+	r.tracerShutdown = shutdown
+	return tracer
+}
+
+func (r *resumeResources) build(
+	ctx context.Context,
+	cfg *Config,
+	logger ports.Logger,
+	tracer ports.Tracer,
+	aliases map[string]agents.Alias,
+) (ports.WorkflowFacade, error) {
+	historyStore, err := store.NewSQLiteHistoryStore(filepath.Join(cfg.StoragePath, "history.db"))
+	if err != nil {
+		return nil, fmt.Errorf("failed to open history store: %w", err)
+	}
+	// ExecutionSetup takes ownership of history only after Build succeeds.
+	r.executionCleanup = func() { _ = historyStore.Close() }
+
+	plugins, err := initializePluginSystem(ctx, cfg, logger)
+	if plugins != nil {
+		r.pluginCleanup = plugins.Cleanup
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize plugins: %w", err)
+	}
+	if plugins == nil {
+		return nil, fmt.Errorf("failed to initialize plugins: missing plugin system")
 	}
 
-	setupOpts := []application.SetupOption{
-		application.WithAgentAliases(agentAliases),
+	opts := []application.SetupOption{
+		application.WithAgentAliases(aliases),
 		application.WithHistoryStore(historyStore),
 		application.WithAgentRoleRepository(roles.NewFilesystemAgentRoleRepository(logger)),
 		application.WithUserInputReader(ui.NewStdinInputReader(os.Stdin, os.Stdout)),
-		application.WithPluginState(pluginResult.Service),
-		application.WithPluginService(pluginResult.Service),
-		// No pack name here: Resume reads it from the saved state and loads the workflow through this resolver.
+		application.WithPluginState(plugins.Service),
+		application.WithPluginService(plugins.Service),
+		// Resume reads the pack name from the saved state.
 		application.WithPackContext("", newPackResolver(newPackDiscoverer())),
+		application.WithPluginProviders(resumePluginProviders(cfg, plugins, logger)),
 	}
-	operationProvider := discoveredOperationProvider(cfg, pluginResult)
-	pluginProviders := application.PluginProviders{Operations: operationProvider}
-	if pluginResult.RPCManager != nil {
-		pluginProviders.Validators = pluginResult.RPCManager.ValidatorProvider(0)
-		pluginProviders.StepTypes = pluginResult.RPCManager.StepTypeProvider(logger)
+	if plugins.EventPublisher != nil {
+		opts = append(opts, application.WithEventPublisher(plugins.EventPublisher))
 	}
-	setupOpts = append(setupOpts, application.WithPluginProviders(pluginProviders))
-	if pluginResult.EventPublisher != nil {
-		setupOpts = append(setupOpts, application.WithEventPublisher(pluginResult.EventPublisher))
-	}
+	opts = append(opts, application.WithTracer(tracer))
+	opts = r.withAudit(opts, logger)
+	opts, recorder := r.withTranscript(opts, logger, cfg.StoragePath)
+	opts = append(opts, cfg.ExecutionSetupOptions...)
 
-	// Setup audit trail writer (F071), best-effort.
-	var auditCleanup func()
-	if auditWriter, ac, auditErr := audit.NewWriterFromEnv(); auditErr != nil {
-		logger.Warn("failed to initialize audit writer, audit trail disabled", "error", auditErr)
-	} else if auditWriter != nil {
-		auditCleanup = ac
-		setupOpts = append(setupOpts, application.WithAuditWriter(auditWriter))
+	repo := NewWorkflowRepository()
+	stateStore := store.NewJSONStore(cfg.StoragePath + "/states")
+	shellExecutor := cfg.CommandExecutor
+	if shellExecutor == nil {
+		shellExecutor = executor.NewShellExecutor()
 	}
+	result, err := application.NewExecutionSetup(repo, stateStore, shellExecutor, logger, opts...).Build(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize execution: %w", err)
+	}
+	r.executionCleanup = result.Cleanup
 
-	// Setup transcript recorder (F106) so resumed-run transcript events stream into the
-	// session, matching the `run` path. Best-effort: a nil recorder falls back to a
-	// NopRecorder inside buildRunCapableFacade.
-	runID := uuid.New().String()
-	var recorder ports.Recorder
-	var transcriptCleanup func() error
-	if rec, rc, recErr := WireTranscript(runID, cfg.StoragePath); recErr != nil {
-		logger.Warn("failed to initialize transcript recorder, transcripts disabled", "error", recErr)
-	} else {
-		recorder = rec
-		transcriptCleanup = rc
-		setupOpts = append(
-			setupOpts,
-			application.WithRecorder(recorder),
-			application.WithRecorderFactory(NewRecorderFactory()),
-			application.WithTranscriptDir(filepath.Join(cfg.StoragePath, "transcripts")),
-		)
+	facade := buildRunCapableFacade(result.ExecService, result.WorkflowSvc, historyStore, repo, recorder, logger)
+	if facade == nil {
+		return nil, fmt.Errorf("resume: failed to construct run-capable facade")
 	}
+	return facade, nil
+}
 
-	setupOpts = append(setupOpts, cfg.ExecutionSetupOptions...)
-	setupResult, buildErr := application.NewExecutionSetup(repo, stateStore, shellExecutor, logger, setupOpts...).Build(ctx)
-	if buildErr != nil {
-		pluginResult.Cleanup()
-		if auditCleanup != nil {
-			auditCleanup()
-		}
-		if transcriptCleanup != nil {
-			_ = transcriptCleanup() //nolint:errcheck // best-effort transcript flush on cleanup
-		}
-		err = fmt.Errorf("failed to initialize execution: %w", buildErr)
-		return
+// Resume validates operations before running, so it needs the same providers as run.
+func resumePluginProviders(cfg *Config, plugins *PluginSystemResult, logger ports.Logger) application.PluginProviders {
+	providers := application.PluginProviders{Operations: discoveredOperationProvider(cfg, plugins)}
+	if plugins.RPCManager != nil {
+		providers.Validators = plugins.RPCManager.ValidatorProvider(0)
+		providers.StepTypes = plugins.RPCManager.StepTypeProvider(logger)
 	}
+	return providers
+}
 
-	runFacade := buildRunCapableFacade(setupResult.ExecService, setupResult.WorkflowSvc, historyStore, repo, recorder, logger)
-	if runFacade == nil {
-		setupResult.Cleanup()
-		pluginResult.Cleanup()
-		if auditCleanup != nil {
-			auditCleanup()
-		}
-		if transcriptCleanup != nil {
-			_ = transcriptCleanup() //nolint:errcheck // best-effort transcript flush on cleanup
-		}
-		err = fmt.Errorf("resume: failed to construct run-capable facade")
-		return
+func (r *resumeResources) withAudit(opts []application.SetupOption, logger ports.Logger) []application.SetupOption {
+	writer, cleanup, err := newResumeAuditWriter()
+	if err != nil {
+		logger.Warn("failed to initialize audit writer, audit trail disabled", "error", err)
+		return opts
 	}
+	if writer == nil {
+		return opts
+	}
+	r.auditCleanup = cleanup
+	return append(opts, application.WithAuditWriter(writer))
+}
 
-	cleanup = func() {
-		setupResult.Cleanup()
-		pluginResult.Cleanup()
-		if auditCleanup != nil {
-			auditCleanup()
-		}
-		if transcriptCleanup != nil {
-			_ = transcriptCleanup() //nolint:errcheck // best-effort transcript flush on cleanup
-		}
+func (r *resumeResources) withTranscript(
+	opts []application.SetupOption,
+	logger ports.Logger,
+	storagePath string,
+) ([]application.SetupOption, ports.Recorder) {
+	recorder, cleanup, err := wireResumeTranscript(uuid.NewString(), storagePath)
+	if err != nil {
+		logger.Warn("failed to initialize transcript recorder, transcripts disabled", "error", err)
+		return opts, nil
 	}
-	return runFacade, cleanup, nil
+	r.transcriptCleanup = cleanup
+	return append(opts,
+		application.WithRecorder(recorder),
+		application.WithRecorderFactory(NewRecorderFactory()),
+		application.WithTranscriptDir(filepath.Join(storagePath, "transcripts")),
+	), recorder
 }
 
 // runResumeViaFacade resumes a run through ports.WorkflowFacade.Resume (T069).
@@ -405,25 +446,8 @@ func runResumeViaFacade(cmd *cobra.Command, cfg *Config, writer *ui.OutputWriter
 	// return session.Err(). application.Drain is the single shared consumer helper
 	// (FR-015); this interface layer MUST NOT reimplement the loop directly.
 	execErr := application.Drain(session)
-	durationMs := time.Since(startTime).Milliseconds()
-
-	if cfg.OutputFormat == ui.FormatJSON || cfg.OutputFormat == ui.FormatQuiet || cfg.OutputFormat == ui.FormatTable {
-		result := ui.RunResult{
-			WorkflowID: session.ID(),
-			Status:     "completed",
-			DurationMs: durationMs,
-		}
-		if execErr != nil {
-			result.Status = "failed"
-			result.Error = execErr.Error()
-		}
-		if writeErr := writer.WriteRunResult(&result); writeErr != nil {
-			return writeErr
-		}
-		if execErr != nil {
-			return &exitError{code: categorizeError(execErr), err: execErr}
-		}
-		return nil
+	if silentOutput || cfg.OutputFormat == ui.FormatQuiet {
+		return writeStructuredRunResult(writer, session.ID(), time.Since(startTime).Milliseconds(), execErr)
 	}
 
 	if execErr != nil {

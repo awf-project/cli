@@ -503,7 +503,12 @@ func (s *ExecutionService) startSpan(ctx context.Context, name string) (context.
 	if t == nil {
 		t = ports.NopTracer{}
 	}
-	return t.Start(ctx, name)
+	spanCtx, span := t.Start(ctx, name)
+	if correlation, ok := attemptCorrelationFromContext(ctx); ok {
+		applyAttemptCorrelationToSpan(span, correlation)
+		spanCtx = withAttemptCorrelation(spanCtx, correlation)
+	}
+	return spanCtx, span
 }
 
 func (s *ExecutionService) resolveAuditUser() string {
@@ -547,6 +552,7 @@ func (s *ExecutionService) emitAuditStarted(ctx context.Context, execCtx *workfl
 
 	auditUser := s.resolveAuditUser()
 	event := workflow.NewStartedEvent(execCtx, maskedInputs, auditUser)
+	mergeAttemptCorrelationAuditEvent(&event, attemptCorrelationForExecution(ctx, execCtx))
 	if err := s.auditTrailWriter.Write(ctx, &event); err != nil {
 		if s.logger != nil {
 			s.logger.Warn("audit trail write failed", "error", err, "event", workflow.EventWorkflowStarted)
@@ -571,6 +577,7 @@ func (s *ExecutionService) emitAuditCompleted(ctx context.Context, execCtx *work
 
 	auditUser := s.resolveAuditUser()
 	event := workflow.NewCompletedEvent(execCtx, auditUser, errorMsg)
+	mergeAttemptCorrelationAuditEvent(&event, attemptCorrelationForExecution(ctx, execCtx))
 	if err := s.auditTrailWriter.Write(ctx, &event); err != nil {
 		if s.logger != nil {
 			s.logger.Warn("audit trail write failed", "error", err, "event", workflow.EventWorkflowCompleted)
@@ -581,6 +588,9 @@ func (s *ExecutionService) emitAuditCompleted(ctx context.Context, execCtx *work
 func (s *ExecutionService) emitEvent(ctx context.Context, eventType string, metadata map[string]string) {
 	if s.eventPublisher == nil {
 		return
+	}
+	if correlation, ok := attemptCorrelationFromContext(ctx); ok {
+		metadata = mergeAttemptCorrelationMetadata(metadata, correlation)
 	}
 
 	masked := make(map[string]string, len(metadata))
@@ -692,8 +702,7 @@ func (s *ExecutionService) RunWithWorkflowInPackAndRunID(
 	return s.runWithCallStackAndWorkflow(ctx, "", wf, inputs, nil, runID, "", packName)
 }
 
-// prepareExecution handles workflow setup: span creation, template expansion, context
-// initialization, input validation, audit emission, and workflow_start hooks.
+// prepareExecution starts the root span and validates inputs before attempt allocation.
 // Returns the span-enriched context, the span (caller must End() it), and the execution context.
 //
 // runID, when non-empty, is used verbatim as the execution's WorkflowID so the
@@ -707,6 +716,7 @@ func (s *ExecutionService) prepareExecution(
 	parentCallStack []string,
 	runID, parentRunID, effectivePack string,
 ) (context.Context, ports.Span, *workflow.ExecutionContext, error) {
+	ctx = withoutAttemptCorrelation(ctx)
 	ctx, span := s.startSpan(ctx, "workflow.run")
 	span.SetAttribute("workflow.name", wf.Name)
 	span.SetAttribute("workflow.version", wf.Version)
@@ -892,6 +902,9 @@ func (s *ExecutionService) runWithCallStackAndWorkflow(
 	if err := s.prepareInitialHistoryAttempt(spanCtx, execCtx); err != nil {
 		return nil, err
 	}
+	correlation := attemptCorrelationFromExecutionContext(execCtx)
+	applyAttemptCorrelationToSpan(span, correlation)
+	spanCtx = withAttemptCorrelation(spanCtx, correlation)
 
 	return execCtx, s.executeStartedAttempt(spanCtx, wf, execCtx, func() error {
 		return s.runExecutionLoop(spanCtx, wf, execCtx)
@@ -899,7 +912,7 @@ func (s *ExecutionService) runWithCallStackAndWorkflow(
 }
 
 func (s *ExecutionService) prepareInitialHistoryAttempt(ctx context.Context, execCtx *workflow.ExecutionContext) error {
-	if err := execCtx.BeginInitialHistoryAttempt(uuid.NewString()); err != nil {
+	if err := execCtx.BeginInitialHistoryAttempt(newAttemptID()); err != nil {
 		return fmt.Errorf("allocate initial history attempt: %w", err)
 	}
 	return s.persistHistoryAttemptAllocation(ctx, execCtx)
@@ -928,9 +941,9 @@ func (s *ExecutionService) prepareResumedHistoryAttempt(ctx context.Context, exe
 
 	var err error
 	if previousAttempt == 0 {
-		err = execCtx.BeginInitialHistoryAttempt(uuid.NewString())
+		err = execCtx.BeginInitialHistoryAttempt(newAttemptID())
 	} else {
-		err = execCtx.BeginResumedHistoryAttempt(uuid.NewString(), previousID, previousAttempt+1)
+		err = execCtx.BeginResumedHistoryAttempt(newAttemptID(), previousID, previousAttempt+1)
 	}
 	if err != nil {
 		return fmt.Errorf("allocate resumed history attempt: %w", err)
@@ -2174,6 +2187,7 @@ func (s *ExecutionService) Resume(
 	inputOverrides map[string]any,
 	fromStep string,
 ) (*workflow.ExecutionContext, error) {
+	ctx = withoutAttemptCorrelation(ctx)
 	if !tryBeginResume(workflowID) {
 		return nil, fmt.Errorf("resume workflow %s: %w", workflowID, errResumeInProgress)
 	}
@@ -2276,6 +2290,14 @@ func (s *ExecutionService) Resume(
 	if err := s.prepareResumedHistoryAttempt(ctx, execCtx); err != nil {
 		return nil, err
 	}
+	correlation := attemptCorrelationFromExecutionContext(execCtx)
+	ctx = withAttemptCorrelation(ctx, correlation)
+	ctx, span := s.startSpan(ctx, "workflow.run")
+	defer span.End()
+	span.SetAttribute("workflow.name", wf.Name)
+	span.SetAttribute("workflow.version", wf.Version)
+	span.SetAttribute("user", s.resolveAuditUser())
+	span.SetAttribute("execution_id", execCtx.WorkflowID)
 	// 10. Execute from resolved step
 	s.logger.Info("resuming workflow", "id", workflowID, "from", execCtx.CurrentStep)
 

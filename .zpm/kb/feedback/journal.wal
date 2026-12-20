@@ -114,3 +114,9 @@
 {"ts":1797467147,"op":"assert","clause":"trigger('preserve_legacy_plugin_schema_compatibility','',project)"}
 {"ts":1797467148,"op":"assert","clause":"rule('register_new_packages_in_architecture_lint',architecture,'Always register new domain and infrastructure packages in architecture lint with explicit inward dependency rules.',high,'implement')"}
 {"ts":1797467149,"op":"assert","clause":"trigger('register_new_packages_in_architecture_lint','',project)"}
+{"ts":1797694329,"op":"assert","clause":"rule('project_one_immutable_attempt_correlation_projection',architecture,'Always derive workflow and attempt correlation once in the application layer and reuse that immutable projection across audit events, event metadata, and execution spans.',high,'implement')"}
+{"ts":1797694329,"op":"assert","clause":"trigger('project_one_immutable_attempt_correlation_projection','internal/application/*.go',file)"}
+{"ts":1797694329,"op":"assert","clause":"rule('attach_correlation_after_durable_attempt_allocation',architecture,'Always attach attempt correlation only after fresh or resumed attempt allocation has been durably saved.',high,'implement')"}
+{"ts":1797694330,"op":"assert","clause":"trigger('attach_correlation_after_durable_attempt_allocation','internal/application/*.go',file)"}
+{"ts":1797694330,"op":"assert","clause":"rule('wire_resume_tracing_through_execution_setup',architecture,'Always initialize configured OTLP tracing for resumed workflows through the existing tracer factory and inject it via ExecutionSetup, with tracing shutdown after execution cleanup.',high,'implement')"}
+{"ts":1797694330,"op":"assert","clause":"trigger('wire_resume_tracing_through_execution_setup','internal/interfaces/cli/resume.go',file)"}

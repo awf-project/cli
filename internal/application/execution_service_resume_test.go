@@ -3,17 +3,21 @@ package application_test
 import (
 	"context"
 	"errors"
+	"maps"
 	"math"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/awf-project/cli/internal/application"
 	domainerrors "github.com/awf-project/cli/internal/domain/errors"
+	"github.com/awf-project/cli/internal/domain/pluginmodel"
 	"github.com/awf-project/cli/internal/domain/ports"
 	"github.com/awf-project/cli/internal/domain/workflow"
 	testmocks "github.com/awf-project/cli/internal/testutil/mocks"
 	"github.com/awf-project/cli/pkg/interpolation"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -24,6 +28,7 @@ type attemptStateStore struct {
 	saves   []*workflow.ExecutionContext
 	saveErr error
 	loadErr error
+	onSave  func(*workflow.ExecutionContext)
 }
 
 func cloneAttemptContext(src *workflow.ExecutionContext) *workflow.ExecutionContext {
@@ -42,12 +47,17 @@ func cloneAttemptContext(src *workflow.ExecutionContext) *workflow.ExecutionCont
 
 func (s *attemptStateStore) Save(_ context.Context, state *workflow.ExecutionContext) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.saveErr != nil {
+		s.mu.Unlock()
 		return s.saveErr
 	}
 	s.state = cloneAttemptContext(state)
 	s.saves = append(s.saves, cloneAttemptContext(state))
+	saved, onSave := cloneAttemptContext(state), s.onSave
+	s.mu.Unlock()
+	if onSave != nil {
+		onSave(saved)
+	}
 	return nil
 }
 
@@ -159,6 +169,220 @@ func (w *attemptAuditWriter) Write(_ context.Context, event *workflow.AuditEvent
 
 func (*attemptAuditWriter) Close() error { return nil }
 
+type attemptLifecycleObservation struct {
+	kind            string
+	workflowID      string
+	attemptID       string
+	parentAttemptID string
+}
+
+type attemptLifecycleObserver struct {
+	mu     sync.Mutex
+	items  []attemptLifecycleObservation
+	audits []workflow.AuditEvent
+	events []*pluginmodel.DomainEvent
+	spans  []*attemptLifecycleSpan
+}
+
+func (o *attemptLifecycleObserver) record(kind string, execCtx *workflow.ExecutionContext) {
+	recordID, _, parentID, _ := execCtx.GetHistoryAttempt()
+	o.mu.Lock()
+	o.items = append(o.items, attemptLifecycleObservation{
+		kind: kind, workflowID: execCtx.WorkflowID, attemptID: recordID, parentAttemptID: parentID,
+	})
+	o.mu.Unlock()
+}
+
+func (o *attemptLifecycleObserver) snapshot() (
+	[]attemptLifecycleObservation,
+	[]workflow.AuditEvent,
+	[]*pluginmodel.DomainEvent,
+	[]*attemptLifecycleSpan,
+) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return append([]attemptLifecycleObservation(nil), o.items...),
+		append([]workflow.AuditEvent(nil), o.audits...),
+		append([]*pluginmodel.DomainEvent(nil), o.events...),
+		append([]*attemptLifecycleSpan(nil), o.spans...)
+}
+
+func (o *attemptLifecycleObserver) reset() {
+	o.mu.Lock()
+	o.items = nil
+	o.audits = nil
+	o.events = nil
+	o.spans = nil
+	o.mu.Unlock()
+}
+
+type attemptLifecycleAuditWriter struct{ observer *attemptLifecycleObserver }
+
+func (w *attemptLifecycleAuditWriter) Write(_ context.Context, event *workflow.AuditEvent) error {
+	w.observer.mu.Lock()
+	w.observer.audits = append(w.observer.audits, *event)
+	w.observer.items = append(w.observer.items, attemptLifecycleObservation{
+		kind: "audit", workflowID: event.WorkflowID, attemptID: event.AttemptID,
+		parentAttemptID: event.ParentAttemptID,
+	})
+	w.observer.mu.Unlock()
+	return nil
+}
+
+func (*attemptLifecycleAuditWriter) Close() error { return nil }
+
+type attemptLifecyclePublisher struct{ observer *attemptLifecycleObserver }
+
+func (p *attemptLifecyclePublisher) Publish(_ context.Context, event *pluginmodel.DomainEvent) error {
+	copyEvent := *event
+	copyEvent.Metadata = maps.Clone(event.Metadata)
+	p.observer.mu.Lock()
+	p.observer.events = append(p.observer.events, &copyEvent)
+	p.observer.items = append(p.observer.items, attemptLifecycleObservation{
+		kind: "plugin", workflowID: copyEvent.Metadata["workflow_id"],
+		attemptID: copyEvent.Metadata["attempt_id"], parentAttemptID: copyEvent.Metadata["parent_attempt_id"],
+	})
+	p.observer.mu.Unlock()
+	return nil
+}
+
+func (*attemptLifecyclePublisher) Close() error { return nil }
+
+type attemptLifecycleSpan struct {
+	name       string
+	mu         sync.Mutex
+	attributes map[string]any
+	observer   *attemptLifecycleObserver
+	correlated sync.Once
+}
+
+func (*attemptLifecycleSpan) End()              {}
+func (*attemptLifecycleSpan) RecordError(error) {}
+func (*attemptLifecycleSpan) AddEvent(string)   {}
+
+func (s *attemptLifecycleSpan) SetAttribute(key string, value any) {
+	s.mu.Lock()
+	s.attributes[key] = value
+	s.mu.Unlock()
+	if key == "workflow_id" {
+		s.correlated.Do(func() {
+			s.observer.mu.Lock()
+			s.observer.items = append(s.observer.items, attemptLifecycleObservation{kind: "span.correlation"})
+			s.observer.mu.Unlock()
+		})
+	}
+}
+
+func (s *attemptLifecycleSpan) snapshot() map[string]any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return maps.Clone(s.attributes)
+}
+
+type attemptLifecycleTracer struct{ observer *attemptLifecycleObserver }
+
+func (t *attemptLifecycleTracer) Start(ctx context.Context, name string) (context.Context, ports.Span) {
+	span := &attemptLifecycleSpan{name: name, attributes: make(map[string]any), observer: t.observer}
+	t.observer.mu.Lock()
+	t.observer.spans = append(t.observer.spans, span)
+	t.observer.items = append(t.observer.items, attemptLifecycleObservation{kind: "span.start"})
+	t.observer.mu.Unlock()
+	return ctx, span
+}
+
+type concurrentAttemptStateStore struct {
+	mu     sync.RWMutex
+	states map[string]*workflow.ExecutionContext
+	onSave func(*workflow.ExecutionContext)
+}
+
+type concurrentAttemptHistoryStore struct {
+	mu      sync.Mutex
+	records []*workflow.ExecutionRecord
+}
+
+func (s *concurrentAttemptHistoryStore) Record(_ context.Context, record *workflow.ExecutionRecord) error {
+	s.mu.Lock()
+	copyRecord := *record
+	s.records = append(s.records, &copyRecord)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *concurrentAttemptHistoryStore) List(_ context.Context, filter *workflow.HistoryFilter) ([]*workflow.ExecutionRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	result := make([]*workflow.ExecutionRecord, 0, len(s.records))
+	for _, record := range s.records {
+		if filter != nil && filter.WorkflowID != "" && record.WorkflowID != filter.WorkflowID {
+			continue
+		}
+		copyRecord := *record
+		result = append(result, &copyRecord)
+	}
+	return result, nil
+}
+
+func (*concurrentAttemptHistoryStore) GetStats(context.Context, *workflow.HistoryFilter) (*workflow.HistoryStats, error) {
+	return &workflow.HistoryStats{}, nil
+}
+
+func (*concurrentAttemptHistoryStore) Cleanup(context.Context, time.Duration) (int, error) {
+	return 0, nil
+}
+
+func (*concurrentAttemptHistoryStore) Close() error { return nil }
+
+func newConcurrentAttemptStateStore() *concurrentAttemptStateStore {
+	return &concurrentAttemptStateStore{states: make(map[string]*workflow.ExecutionContext)}
+}
+
+func (s *concurrentAttemptStateStore) Save(_ context.Context, state *workflow.ExecutionContext) error {
+	saved := cloneAttemptContext(state)
+	s.mu.Lock()
+	s.states[state.WorkflowID] = saved
+	s.mu.Unlock()
+	if s.onSave != nil {
+		s.onSave(saved)
+	}
+	return nil
+}
+
+func (s *concurrentAttemptStateStore) Load(_ context.Context, workflowID string) (*workflow.ExecutionContext, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return cloneAttemptContext(s.states[workflowID]), nil
+}
+
+func (s *concurrentAttemptStateStore) Delete(_ context.Context, workflowID string) error {
+	s.mu.Lock()
+	delete(s.states, workflowID)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *concurrentAttemptStateStore) List(context.Context) ([]string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ids := make([]string, 0, len(s.states))
+	for id := range s.states {
+		ids = append(ids, id)
+	}
+	return ids, nil
+}
+
+type switchableAttemptExecutor struct {
+	fail atomic.Bool
+	err  error
+}
+
+func (e *switchableAttemptExecutor) Execute(context.Context, *ports.Command) (*ports.CommandResult, error) {
+	if e.fail.Load() {
+		return nil, e.err
+	}
+	return &ports.CommandResult{}, nil
+}
+
 func newAttemptExecutionService(
 	wf *workflow.Workflow,
 	store *attemptStateStore,
@@ -196,6 +420,473 @@ func attemptTestWorkflow(command string) *workflow.Workflow {
 			"done": {Name: "done", Type: workflow.StepTypeTerminal},
 		},
 	}
+}
+
+func observeAttemptLifecycle(
+	service *application.ExecutionService,
+	store *attemptStateStore,
+) *attemptLifecycleObserver {
+	observer := &attemptLifecycleObserver{}
+	store.onSave = func(state *workflow.ExecutionContext) { observer.record("save", state) }
+	service.SetAuditTrailWriter(&attemptLifecycleAuditWriter{observer: observer})
+	service.SetEventPublisher(&attemptLifecyclePublisher{observer: observer})
+	service.SetTracer(&attemptLifecycleTracer{observer: observer})
+	return observer
+}
+
+func assertAttemptLifecycleObservedAfterAllocation(
+	t *testing.T,
+	observer *attemptLifecycleObserver,
+	execCtx *workflow.ExecutionContext,
+) {
+	t.Helper()
+	items, audits, events, spans := observer.snapshot()
+	recordID, _, parentID, _ := execCtx.GetHistoryAttempt()
+	allocationIndex := -1
+	for index, item := range items {
+		if item.kind == "save" && item.attemptID == recordID {
+			allocationIndex = index
+			break
+		}
+	}
+	require.NotEqual(t, -1, allocationIndex, "attempt allocation save must be observed")
+	for index, item := range items {
+		if item.kind == "audit" || item.kind == "plugin" || item.kind == "span.correlation" {
+			assert.Greater(t, index, allocationIndex, item.kind)
+		}
+	}
+	require.NotEmpty(t, audits)
+	for index := range audits {
+		event := &audits[index]
+		assert.Equal(t, execCtx.WorkflowID, event.WorkflowID)
+		assert.Equal(t, recordID, event.AttemptID)
+		assert.Equal(t, parentID, event.ParentAttemptID)
+	}
+	require.NotEmpty(t, events)
+	for _, event := range events {
+		assert.Equal(t, execCtx.WorkflowID, event.Metadata["workflow_id"])
+		assert.Equal(t, recordID, event.Metadata["attempt_id"])
+		assert.Equal(t, parentID, event.Metadata["parent_attempt_id"])
+	}
+	require.NotEmpty(t, spans)
+	for _, span := range spans {
+		attributes := span.snapshot()
+		assert.Equal(t, execCtx.WorkflowID, attributes["workflow_id"], span.name)
+		assert.Equal(t, recordID, attributes["attempt_id"], span.name)
+		if parentID == "" {
+			assert.NotContains(t, attributes, "parent_attempt_id", span.name)
+		} else {
+			assert.Equal(t, parentID, attributes["parent_attempt_id"], span.name)
+		}
+	}
+}
+
+func TestExecutionServiceCorrelatesInitialAndResumedAttempts(t *testing.T) {
+	t.Run("exported fresh entry points allocate before correlation", func(t *testing.T) {
+		for _, entryPoint := range []struct {
+			name string
+			run  func(*application.ExecutionService, *workflow.Workflow, string) (*workflow.ExecutionContext, error)
+		}{
+			{
+				name: "workflow",
+				run: func(service *application.ExecutionService, wf *workflow.Workflow, runID string) (*workflow.ExecutionContext, error) {
+					return service.RunWithWorkflowAndRunID(context.Background(), wf, nil, runID)
+				},
+			},
+			{
+				name: "workflow in pack",
+				run: func(service *application.ExecutionService, wf *workflow.Workflow, runID string) (*workflow.ExecutionContext, error) {
+					return service.RunWithWorkflowInPackAndRunID(context.Background(), wf, nil, runID, "example-pack")
+				},
+			},
+		} {
+			t.Run(entryPoint.name, func(t *testing.T) {
+				store := &attemptStateStore{}
+				wf := attemptTestWorkflow("success")
+				service := newAttemptExecutionService(wf, store, &observingCommandExecutor{store: store}, nil)
+				observer := observeAttemptLifecycle(service, store)
+				runID := uuid.NewString()
+
+				execCtx, err := entryPoint.run(service, wf, runID)
+
+				require.NoError(t, err)
+				require.NotNil(t, execCtx)
+				assert.Equal(t, runID, execCtx.WorkflowID)
+				recordID, attempt, parentID, _ := execCtx.GetHistoryAttempt()
+				assert.NotEmpty(t, recordID)
+				assert.Equal(t, 1, attempt)
+				assert.Empty(t, parentID)
+				assertAttemptLifecycleObservedAfterAllocation(t, observer, execCtx)
+			})
+		}
+	})
+
+	t.Run("resume outcomes retain immediate ancestry", func(t *testing.T) {
+		for _, outcome := range []struct {
+			name   string
+			err    error
+			status workflow.ExecutionStatus
+		}{
+			{name: "failed", err: errors.New("command failed"), status: workflow.StatusFailed},
+			{name: "cancelled", err: context.Canceled, status: workflow.StatusCancelled},
+			{name: "successful", status: workflow.StatusCompleted},
+		} {
+			t.Run(outcome.name, func(t *testing.T) {
+				parentID := uuid.NewString()
+				workflowID := uuid.NewString()
+				state := workflow.NewExecutionContext(workflowID, "attempt-workflow")
+				state.Status, state.CurrentStep = workflow.StatusFailed, "run"
+				require.NoError(t, state.BeginInitialHistoryAttempt(parentID))
+				require.True(t, state.TryBeginHistoryFinalization())
+				state.FinishHistoryFinalization(true)
+				store := &attemptStateStore{state: state}
+				executor := &observingCommandExecutor{store: store, err: outcome.err}
+				wf := attemptTestWorkflow("run")
+				service := newAttemptExecutionService(wf, store, executor, nil)
+				observer := observeAttemptLifecycle(service, store)
+
+				execCtx, err := service.Resume(context.Background(), workflowID, nil, "current")
+
+				if outcome.err == nil {
+					require.NoError(t, err)
+				} else {
+					require.ErrorIs(t, err, outcome.err)
+				}
+				require.NotNil(t, execCtx)
+				recordID, attempt, resumedFromID, _ := execCtx.GetHistoryAttempt()
+				assert.Equal(t, workflowID, execCtx.WorkflowID)
+				assert.Equal(t, 2, attempt)
+				assert.NotEmpty(t, recordID)
+				assert.NotEqual(t, parentID, recordID)
+				assert.Equal(t, parentID, resumedFromID)
+				assert.Equal(t, outcome.status, execCtx.Status)
+				assertAttemptLifecycleObservedAfterAllocation(t, observer, execCtx)
+			})
+		}
+	})
+
+	t.Run("repeated and sibling resumes mint distinct child attempts", func(t *testing.T) {
+		parentID := uuid.NewString()
+		workflowID := uuid.NewString()
+		base := workflow.NewExecutionContext(workflowID, "attempt-workflow")
+		base.Status, base.CurrentStep = workflow.StatusFailed, "run"
+		require.NoError(t, base.BeginInitialHistoryAttempt(parentID))
+		require.True(t, base.TryBeginHistoryFinalization())
+		base.FinishHistoryFinalization(true)
+		childIDs := make(map[string]struct{})
+		for range 2 {
+			store := &attemptStateStore{state: cloneAttemptContext(base)}
+			wf := attemptTestWorkflow("success")
+			service := newAttemptExecutionService(wf, store, &observingCommandExecutor{store: store}, nil)
+			child, err := service.Resume(context.Background(), workflowID, nil, "current")
+			require.NoError(t, err)
+			childID, attempt, resumedFromID, _ := child.GetHistoryAttempt()
+			assert.Equal(t, 2, attempt)
+			assert.Equal(t, parentID, resumedFromID)
+			childIDs[childID] = struct{}{}
+		}
+		assert.Len(t, childIDs, 2)
+
+		repeatedStore := &attemptStateStore{state: cloneAttemptContext(base)}
+		repeatedExecutor := &observingCommandExecutor{store: repeatedStore, err: errors.New("retryable failure")}
+		repeatedService := newAttemptExecutionService(attemptTestWorkflow("run"), repeatedStore, repeatedExecutor, nil)
+		first, firstErr := repeatedService.Resume(context.Background(), workflowID, nil, "current")
+		require.ErrorIs(t, firstErr, repeatedExecutor.err)
+		require.NotNil(t, first)
+		firstID, firstAttempt, firstParentID, _ := first.GetHistoryAttempt()
+		assert.Equal(t, 2, firstAttempt)
+		assert.Equal(t, parentID, firstParentID)
+
+		repeatedExecutor.err = nil
+		second, secondErr := repeatedService.Resume(context.Background(), workflowID, nil, "current")
+		require.NoError(t, secondErr)
+		require.NotNil(t, second)
+		secondID, secondAttempt, secondParentID, _ := second.GetHistoryAttempt()
+		assert.Equal(t, 3, secondAttempt)
+		assert.Equal(t, firstID, secondParentID)
+		assert.NotEqual(t, firstID, secondID)
+	})
+
+	t.Run("invalid and cross-workflow ancestry remain invalid", func(t *testing.T) {
+		workflowID := uuid.NewString()
+		store := &attemptStateStore{state: &workflow.ExecutionContext{
+			WorkflowID: workflowID, WorkflowName: "attempt-workflow", Status: workflow.StatusFailed,
+			CurrentStep: "run", Inputs: map[string]any{}, States: map[string]workflow.StepState{}, Env: map[string]string{},
+		}}
+		history := &attemptHistoryStore{records: []*workflow.ExecutionRecord{
+			{ID: "foreign-parent", WorkflowID: uuid.NewString(), Attempt: 1},
+			{ID: uuid.NewString(), WorkflowID: workflowID, Attempt: 2, ResumedFromID: "foreign-parent"},
+		}}
+		service := newAttemptExecutionService(attemptTestWorkflow("success"), store, &observingCommandExecutor{store: store}, history)
+
+		execCtx, err := service.Resume(context.Background(), workflowID, nil, "current")
+
+		assert.Nil(t, execCtx)
+		assert.ErrorIs(t, err, workflow.ErrInvalidHistoryAttempt)
+	})
+
+	t.Run("allocation persistence failure exposes no correlation", func(t *testing.T) {
+		saveSentinel := errors.New("allocation unavailable")
+		for _, scenario := range []struct {
+			name   string
+			resume bool
+		}{
+			{name: "fresh"},
+			{name: "resumed", resume: true},
+		} {
+			t.Run(scenario.name, func(t *testing.T) {
+				workflowID := uuid.NewString()
+				store := &attemptStateStore{saveErr: saveSentinel}
+				if scenario.resume {
+					state := workflow.NewExecutionContext(workflowID, "attempt-workflow")
+					state.Status, state.CurrentStep = workflow.StatusFailed, "run"
+					require.NoError(t, state.BeginInitialHistoryAttempt(uuid.NewString()))
+					require.True(t, state.TryBeginHistoryFinalization())
+					state.FinishHistoryFinalization(true)
+					store.state = cloneAttemptContext(state)
+				}
+				before := cloneAttemptContext(store.state)
+				wf := attemptTestWorkflow("success")
+				service := newAttemptExecutionService(wf, store, &observingCommandExecutor{store: store}, nil)
+				observer := observeAttemptLifecycle(service, store)
+
+				var execCtx *workflow.ExecutionContext
+				var err error
+				if scenario.resume {
+					execCtx, err = service.Resume(context.Background(), workflowID, nil, "current")
+				} else {
+					execCtx, err = service.RunWithWorkflowAndRunID(context.Background(), wf, nil, workflowID)
+				}
+
+				assert.Nil(t, execCtx)
+				require.ErrorContains(t, err, "persist history attempt allocation")
+				assert.ErrorIs(t, err, saveSentinel)
+				_, audits, events, spans := observer.snapshot()
+				assert.Empty(t, audits)
+				assert.Empty(t, events)
+				for _, span := range spans {
+					attributes := span.snapshot()
+					assert.NotContains(t, attributes, "workflow_id")
+					assert.NotContains(t, attributes, "attempt_id")
+					assert.NotContains(t, attributes, "parent_attempt_id")
+				}
+				if scenario.resume {
+					assert.Equal(t, before, store.state)
+				}
+			})
+		}
+	})
+}
+
+type concurrentAttemptOperationResult struct {
+	workflowID string
+	execCtx    *workflow.ExecutionContext
+	err        error
+}
+
+type concurrentAttemptTuple struct {
+	attemptID       string
+	parentAttemptID string
+}
+
+func countInvalidAssignment(invalidByKind map[string]int, kind string) {
+	invalidByKind[kind]++
+}
+
+func collectConcurrentAttemptTuples(
+	results <-chan concurrentAttemptOperationResult,
+	expectedParents map[string]string,
+) (map[string]concurrentAttemptTuple, map[string]string, map[string]int) {
+	tuples := make(map[string]concurrentAttemptTuple, len(expectedParents))
+	seenAttempts := make(map[string]string, len(expectedParents))
+	invalidByKind := make(map[string]int)
+	for result := range results {
+		if result.err != nil || result.execCtx == nil {
+			countInvalidAssignment(invalidByKind, "operation")
+			continue
+		}
+		if result.execCtx.WorkflowID != result.workflowID {
+			countInvalidAssignment(invalidByKind, "workflow")
+		}
+		if _, parseErr := uuid.Parse(result.execCtx.WorkflowID); parseErr != nil {
+			countInvalidAssignment(invalidByKind, "workflow_uuid")
+		}
+		attemptID, attempt, parentID, _ := result.execCtx.GetHistoryAttempt()
+		if _, parseErr := uuid.Parse(attemptID); parseErr != nil {
+			countInvalidAssignment(invalidByKind, "attempt_uuid")
+		}
+		if parentID != expectedParents[result.workflowID] {
+			countInvalidAssignment(invalidByKind, "parent")
+		}
+		wantAttempt := 1
+		if parentID != "" {
+			wantAttempt = 2
+		}
+		if attempt != wantAttempt {
+			countInvalidAssignment(invalidByKind, "ordinal")
+		}
+		if priorWorkflowID, duplicate := seenAttempts[attemptID]; duplicate && priorWorkflowID != result.workflowID {
+			countInvalidAssignment(invalidByKind, "duplicate")
+		}
+		seenAttempts[attemptID] = result.workflowID
+		tuples[result.workflowID] = concurrentAttemptTuple{attemptID: attemptID, parentAttemptID: parentID}
+	}
+	return tuples, seenAttempts, invalidByKind
+}
+
+func countConcurrentSurfaceMismatches(
+	observer *attemptLifecycleObserver,
+	tuples map[string]concurrentAttemptTuple,
+	invalidByKind map[string]int,
+) {
+	_, audits, events, spans := observer.snapshot()
+	auditWorkflows := make(map[string]struct{}, len(tuples))
+	for index := range audits {
+		event := &audits[index]
+		tuple, ok := tuples[event.WorkflowID]
+		if !ok || event.AttemptID != tuple.attemptID || event.ParentAttemptID != tuple.parentAttemptID {
+			countInvalidAssignment(invalidByKind, "audit")
+			continue
+		}
+		auditWorkflows[event.WorkflowID] = struct{}{}
+	}
+	pluginWorkflows := make(map[string]struct{}, len(tuples))
+	for _, event := range events {
+		workflowID := event.Metadata["workflow_id"]
+		tuple, ok := tuples[workflowID]
+		if !ok || event.Metadata["attempt_id"] != tuple.attemptID ||
+			event.Metadata["parent_attempt_id"] != tuple.parentAttemptID {
+			countInvalidAssignment(invalidByKind, "plugin")
+			continue
+		}
+		pluginWorkflows[workflowID] = struct{}{}
+	}
+	spanWorkflows := make(map[string]struct{}, len(tuples))
+	for _, span := range spans {
+		attributes := span.snapshot()
+		workflowID, _ := attributes["workflow_id"].(string)
+		attemptID, _ := attributes["attempt_id"].(string)
+		parentID, _ := attributes["parent_attempt_id"].(string)
+		tuple, ok := tuples[workflowID]
+		if !ok || attemptID != tuple.attemptID || parentID != tuple.parentAttemptID {
+			countInvalidAssignment(invalidByKind, "span")
+			continue
+		}
+		spanWorkflows[workflowID] = struct{}{}
+	}
+	countMissingConcurrentSurfaces(tuples, auditWorkflows, pluginWorkflows, spanWorkflows, invalidByKind)
+}
+
+func countMissingConcurrentSurfaces(
+	tuples map[string]concurrentAttemptTuple,
+	auditWorkflows, pluginWorkflows, spanWorkflows map[string]struct{},
+	invalidByKind map[string]int,
+) {
+	for workflowID := range tuples {
+		if _, ok := auditWorkflows[workflowID]; !ok {
+			countInvalidAssignment(invalidByKind, "missing_audit")
+		}
+		if _, ok := pluginWorkflows[workflowID]; !ok {
+			countInvalidAssignment(invalidByKind, "missing_plugin")
+		}
+		if _, ok := spanWorkflows[workflowID]; !ok {
+			countInvalidAssignment(invalidByKind, "missing_span")
+		}
+	}
+}
+
+func totalInvalidAssignments(invalidByKind map[string]int) int {
+	total := 0
+	for _, count := range invalidByKind {
+		total += count
+	}
+	return total
+}
+
+func TestConcurrentAttemptCorrelationRemainsIsolated(t *testing.T) {
+	const (
+		freshCount  = 5000
+		resumeCount = 5000
+	)
+
+	wf := attemptTestWorkflow("measure")
+	store := newConcurrentAttemptStateStore()
+	executor := &switchableAttemptExecutor{err: errors.New("setup failure")}
+	executor.fail.Store(true)
+	repo := testmocks.NewMockWorkflowRepository()
+	repo.AddWorkflow(wf.Name, wf)
+	logger := testmocks.NewMockLogger()
+	wfService := application.NewWorkflowService(repo, store, executor, logger, nil)
+	historyService := application.NewHistoryService(&concurrentAttemptHistoryStore{}, logger)
+	service := application.NewExecutionService(
+		wfService, executor, application.NewParallelExecutor(logger), store, logger,
+		interpolation.NewTemplateResolver(), historyService,
+	)
+	observer := &attemptLifecycleObserver{}
+	store.onSave = func(state *workflow.ExecutionContext) { observer.record("save", state) }
+	service.SetAuditTrailWriter(&attemptLifecycleAuditWriter{observer: observer})
+	service.SetEventPublisher(&attemptLifecyclePublisher{observer: observer})
+	service.SetTracer(&attemptLifecycleTracer{observer: observer})
+
+	expectedParents := make(map[string]string, resumeCount)
+	resumeIDs := make([]string, 0, resumeCount)
+	for range resumeCount {
+		workflowID := uuid.NewString()
+		failed, err := service.RunWithWorkflowAndRunID(context.Background(), wf, nil, workflowID)
+		require.ErrorIs(t, err, executor.err)
+		require.NotNil(t, failed)
+		persisted, loadErr := store.Load(context.Background(), workflowID)
+		require.NoError(t, loadErr)
+		require.NotNil(t, persisted)
+		require.Equal(t, workflow.StatusFailed, persisted.Status)
+		require.Equal(t, "run", persisted.CurrentStep)
+		parentID, attempt, resumedFromID, _ := persisted.GetHistoryAttempt()
+		require.NotEmpty(t, parentID)
+		require.Equal(t, 1, attempt)
+		require.Empty(t, resumedFromID)
+		expectedParents[workflowID] = parentID
+		resumeIDs = append(resumeIDs, workflowID)
+	}
+
+	observer.reset()
+	executor.fail.Store(false)
+	start := make(chan struct{})
+	results := make(chan concurrentAttemptOperationResult, freshCount+resumeCount)
+	var workers sync.WaitGroup
+	workers.Add(freshCount + resumeCount)
+	for _, workflowID := range resumeIDs {
+		go func() {
+			defer workers.Done()
+			<-start
+			execCtx, err := service.Resume(context.Background(), workflowID, nil, "current")
+			results <- concurrentAttemptOperationResult{workflowID: workflowID, execCtx: execCtx, err: err}
+		}()
+	}
+	for range freshCount {
+		workflowID := uuid.NewString()
+		expectedParents[workflowID] = ""
+		go func() {
+			defer workers.Done()
+			<-start
+			execCtx, err := service.RunWithWorkflowAndRunID(context.Background(), wf, nil, workflowID)
+			results <- concurrentAttemptOperationResult{workflowID: workflowID, execCtx: execCtx, err: err}
+		}()
+	}
+	close(start)
+	workers.Wait()
+	close(results)
+
+	tuples, seenAttempts, invalidByKind := collectConcurrentAttemptTuples(results, expectedParents)
+	countConcurrentSurfaceMismatches(observer, tuples, invalidByKind)
+	invalidAssignments := totalInvalidAssignments(invalidByKind)
+
+	t.Logf(
+		"fresh=%d resumed=%d total=%d invalid_assignments=%d invalid_by_kind=%v",
+		freshCount, resumeCount, len(tuples), invalidAssignments, invalidByKind,
+	)
+	assert.Equal(t, freshCount+resumeCount, len(tuples))
+	assert.Len(t, seenAttempts, freshCount+resumeCount)
+	assert.Zero(t, invalidAssignments)
 }
 
 func TestExecutionService_ResumeRejectsInvalidInputsBeforeAllocation(t *testing.T) {

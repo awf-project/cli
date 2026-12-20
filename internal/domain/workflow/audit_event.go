@@ -24,6 +24,9 @@ type AuditEvent struct {
 	Event           string         `json:"event"`
 	Timestamp       time.Time      `json:"timestamp"`
 	ExecutionID     string         `json:"execution_id"`
+	WorkflowID      string         `json:"workflow_id"`
+	AttemptID       string         `json:"attempt_id"`
+	ParentAttemptID string         `json:"parent_attempt_id,omitempty"`
 	User            string         `json:"user"`
 	WorkflowName    string         `json:"workflow_name"`
 	Inputs          map[string]any `json:"inputs,omitempty"`
@@ -38,15 +41,9 @@ type AuditEvent struct {
 // Inputs should already be secret-masked by the caller.
 // Called immediately after ExecutionContext creation, before WorkflowStart hooks.
 func NewStartedEvent(execCtx *ExecutionContext, maskedInputs map[string]any, user string) AuditEvent {
-	return AuditEvent{
-		SchemaVersion: auditSchemaVersion,
-		Event:         EventWorkflowStarted,
-		ExecutionID:   auditExecutionID(execCtx),
-		Timestamp:     execCtx.StartedAt,
-		User:          user,
-		WorkflowName:  execCtx.WorkflowName,
-		Inputs:        maskedInputs,
-	}
+	event := newAuditEvent(execCtx, EventWorkflowStarted, execCtx.StartedAt, user)
+	event.Inputs = maskedInputs
+	return event
 }
 
 // NewCompletedEvent creates an audit event for workflow completion.
@@ -62,37 +59,45 @@ func NewCompletedEvent(execCtx *ExecutionContext, user, errorMsg string) AuditEv
 	}
 	durationMs := execCtx.CompletedAt.Sub(execCtx.StartedAt).Milliseconds()
 
-	return AuditEvent{
-		SchemaVersion: auditSchemaVersion,
-		Event:         EventWorkflowCompleted,
-		ExecutionID:   auditExecutionID(execCtx),
-		Timestamp:     execCtx.CompletedAt,
-		User:          user,
-		WorkflowName:  execCtx.WorkflowName,
-		Status:        status,
-		ExitCode:      &exitCode,
-		DurationMs:    &durationMs,
-		Error:         errorMsg,
-	}
+	event := newAuditEvent(execCtx, EventWorkflowCompleted, execCtx.CompletedAt, user)
+	event.Status = status
+	event.ExitCode = &exitCode
+	event.DurationMs = &durationMs
+	event.Error = errorMsg
+	return event
 }
 
-func auditExecutionID(execCtx *ExecutionContext) string {
-	recordID, _, _, _ := execCtx.GetHistoryAttempt()
-	if recordID != "" {
-		return recordID
+func newAuditEvent(execCtx *ExecutionContext, name string, timestamp time.Time, user string) AuditEvent {
+	attemptID, _, parentID, _ := execCtx.GetHistoryAttempt()
+	executionID := attemptID
+	if executionID == "" {
+		executionID = execCtx.WorkflowID
 	}
-	return execCtx.WorkflowID
+	return AuditEvent{
+		SchemaVersion:   auditSchemaVersion,
+		Event:           name,
+		Timestamp:       timestamp,
+		ExecutionID:     executionID,
+		WorkflowID:      execCtx.WorkflowID,
+		AttemptID:       attemptID,
+		ParentAttemptID: parentID,
+		User:            user,
+		WorkflowName:    execCtx.WorkflowName,
+	}
 }
 
 // MarshalJSON produces ordered JSON with millisecond timestamp precision.
-// Field order: event, execution_id, timestamp, user, workflow_name,
-// then event-specific fields, then schema_version.
 func (e AuditEvent) MarshalJSON() ([]byte, error) { //nolint:gocritic // hugeParam: value receiver required so json.Marshal(event) invokes custom marshaler
 	var buf bytes.Buffer
 	buf.WriteByte('{')
 
 	writeJSONField(&buf, "event", e.Event, false)
 	writeJSONField(&buf, "execution_id", e.ExecutionID, true)
+	writeJSONField(&buf, "workflow_id", e.WorkflowID, true)
+	writeJSONField(&buf, "attempt_id", e.AttemptID, true)
+	if e.ParentAttemptID != "" {
+		writeJSONField(&buf, "parent_attempt_id", e.ParentAttemptID, true)
+	}
 	writeJSONField(&buf, "timestamp", e.Timestamp.Format("2006-01-02T15:04:05.000Z07:00"), true)
 	writeJSONField(&buf, "user", e.User, true)
 	writeJSONField(&buf, "workflow_name", e.WorkflowName, true)

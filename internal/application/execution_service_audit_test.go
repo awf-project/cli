@@ -168,6 +168,50 @@ func (*finalizationTestHistoryStore) Cleanup(context.Context, time.Duration) (in
 }
 func (*finalizationTestHistoryStore) Close() error { return nil }
 
+type replayForwardingHistoryStore struct {
+	mu      sync.Mutex
+	records []*workflow.ExecutionRecord
+	results []error
+}
+
+func (s *replayForwardingHistoryStore) Record(_ context.Context, record *workflow.ExecutionRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	copyRecord := *record
+	s.records = append(s.records, &copyRecord)
+	if len(s.results) == 0 {
+		return nil
+	}
+	result := s.results[0]
+	s.results = s.results[1:]
+	return result
+}
+
+func (*replayForwardingHistoryStore) List(context.Context, *workflow.HistoryFilter) ([]*workflow.ExecutionRecord, error) {
+	return []*workflow.ExecutionRecord{}, nil
+}
+
+func (*replayForwardingHistoryStore) GetStats(context.Context, *workflow.HistoryFilter) (*workflow.HistoryStats, error) {
+	return &workflow.HistoryStats{}, nil
+}
+
+func (*replayForwardingHistoryStore) Cleanup(context.Context, time.Duration) (int, error) {
+	return 0, nil
+}
+
+func (*replayForwardingHistoryStore) Close() error { return nil }
+
+func (s *replayForwardingHistoryStore) snapshot() []*workflow.ExecutionRecord {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	result := make([]*workflow.ExecutionRecord, len(s.records))
+	for index, record := range s.records {
+		copyRecord := *record
+		result[index] = &copyRecord
+	}
+	return result
+}
+
 type finalizationTestAuditWriter struct{ trace *finalizationTestTrace }
 
 func (w *finalizationTestAuditWriter) Write(ctx context.Context, event *workflow.AuditEvent) error {
@@ -278,7 +322,7 @@ type finalizationTestRig struct {
 	logger  *finalizationTestLogger
 }
 
-func newFinalizationTestRig(t *testing.T, wf *workflow.Workflow, resume bool) *finalizationTestRig {
+func newFinalizationTestRig(t *testing.T, wf *workflow.Workflow, resume bool, children ...*workflow.Workflow) *finalizationTestRig {
 	t.Helper()
 
 	trace := newFinalizationTestTrace()
@@ -287,6 +331,9 @@ func newFinalizationTestRig(t *testing.T, wf *workflow.Workflow, resume bool) *f
 	logger := &finalizationTestLogger{}
 	repository := testmocks.NewMockWorkflowRepository()
 	repository.AddWorkflow(wf.Name, wf)
+	for _, child := range children {
+		repository.AddWorkflow(child.Name, child)
+	}
 	wfSvc := NewWorkflowService(repository, store, executor, logger, testmocks.NewMockExpressionValidator())
 	historySvc := NewHistoryService(&finalizationTestHistoryStore{trace: trace}, logger)
 	service := NewExecutionService(
@@ -849,11 +896,86 @@ func TestExecutionService_ResumePreservesPendingAttemptHistory(t *testing.T) {
 	})
 }
 
-func TestExecutionService_ParentAndChildAttemptsKeepIndependentLineage(t *testing.T) {
-	trace := newFinalizationTestTrace()
-	store := &finalizationTestStore{trace: trace, states: make(map[string]*workflow.ExecutionContext)}
-	executor := &finalizationTestExecutor{trace: trace}
-	logger := &finalizationTestLogger{}
+func TestWorkflowAttemptRecordsRemainIdempotentWhenReplayed(t *testing.T) {
+	startedAt := time.Date(2026, time.December, 19, 10, 0, 0, 0, time.UTC)
+	root := &workflow.ExecutionRecord{
+		ID: "attempt-root", WorkflowID: "workflow-replay", WorkflowName: "replay-workflow",
+		Attempt: 1, Status: string(workflow.StatusFailed), StartedAt: startedAt, CompletedAt: startedAt.Add(time.Minute),
+		DurationMs: time.Minute.Milliseconds(), ExitCode: 7,
+	}
+	resume := &workflow.ExecutionRecord{
+		ID: "attempt-resume", WorkflowID: root.WorkflowID, WorkflowName: root.WorkflowName,
+		Attempt: 2, ResumedFromID: root.ID, Status: string(workflow.StatusCompleted),
+		StartedAt: startedAt.Add(2 * time.Minute), CompletedAt: startedAt.Add(3 * time.Minute), DurationMs: time.Minute.Milliseconds(),
+	}
+
+	t.Run("exact duplicate retains stored identity", func(t *testing.T) {
+		store := &replayForwardingHistoryStore{}
+		service := NewHistoryService(store, testmocks.NewMockLogger())
+
+		require.NoError(t, service.Record(context.Background(), root))
+		require.NoError(t, service.Record(context.Background(), root))
+
+		records := store.snapshot()
+		require.Len(t, records, 2)
+		assert.Equal(t, *root, *records[0])
+		assert.Equal(t, *root, *records[1])
+	})
+
+	t.Run("resume replay before root retains persisted lineage", func(t *testing.T) {
+		store := &replayForwardingHistoryStore{}
+		service := NewHistoryService(store, testmocks.NewMockLogger())
+
+		require.NoError(t, service.Record(context.Background(), resume))
+		require.NoError(t, service.Record(context.Background(), root))
+
+		records := store.snapshot()
+		require.Len(t, records, 2)
+		assert.Equal(t, *resume, *records[0])
+		assert.Equal(t, *root, *records[1])
+		assert.Equal(t, "attempt-resume", records[0].ID)
+		assert.Equal(t, "attempt-root", records[0].ResumedFromID)
+	})
+
+	for _, conflict := range []struct {
+		name   string
+		first  *workflow.ExecutionRecord
+		second *workflow.ExecutionRecord
+	}{
+		{
+			name:  "changed content under one record ID",
+			first: root,
+			second: &workflow.ExecutionRecord{
+				ID: root.ID, WorkflowID: root.WorkflowID, WorkflowName: root.WorkflowName,
+				Attempt: root.Attempt, Status: string(workflow.StatusCompleted), StartedAt: root.StartedAt,
+			},
+		},
+		{
+			name:  "second record ID for one workflow ordinal",
+			first: root,
+			second: &workflow.ExecutionRecord{
+				ID: "attempt-root-conflict", WorkflowID: root.WorkflowID, WorkflowName: root.WorkflowName,
+				Attempt: root.Attempt, Status: root.Status, StartedAt: root.StartedAt,
+			},
+		},
+	} {
+		t.Run(conflict.name, func(t *testing.T) {
+			store := &replayForwardingHistoryStore{results: []error{nil, ports.ErrHistoryRecordConflict}}
+			service := NewHistoryService(store, testmocks.NewMockLogger())
+
+			require.NoError(t, service.Record(context.Background(), conflict.first))
+			err := service.Record(context.Background(), conflict.second)
+
+			assert.ErrorIs(t, err, ports.ErrHistoryRecordConflict)
+			records := store.snapshot()
+			require.Len(t, records, 2)
+			assert.Equal(t, *conflict.first, *records[0])
+			assert.Equal(t, *conflict.second, *records[1])
+		})
+	}
+}
+
+func parentAndChildTestWorkflows() (*workflow.Workflow, *workflow.Workflow) {
 	child := finalizationTestWorkflow("child-command", workflow.TerminalSuccess, 0, "", "")
 	child.Name = "child-history-workflow"
 	parent := &workflow.Workflow{
@@ -866,18 +988,17 @@ func TestExecutionService_ParentAndChildAttemptsKeepIndependentLineage(t *testin
 			"done": {Name: "done", Type: workflow.StepTypeTerminal},
 		},
 	}
-	repository := testmocks.NewMockWorkflowRepository()
-	repository.AddWorkflow(parent.Name, parent)
-	repository.AddWorkflow(child.Name, child)
-	wfSvc := NewWorkflowService(repository, store, executor, logger, testmocks.NewMockExpressionValidator())
-	service := NewExecutionService(wfSvc, executor, nil, store, logger, interpolation.NewTemplateResolver(),
-		NewHistoryService(&finalizationTestHistoryStore{trace: trace}, logger))
+	return parent, child
+}
 
-	parentCtx, err := service.RunWithWorkflowAndRunID(context.Background(), parent, nil, "stable-parent-run")
+func TestExecutionService_ParentAndChildAttemptsKeepIndependentLineage(t *testing.T) {
+	parent, child := parentAndChildTestWorkflows()
+	rig := newFinalizationTestRig(t, parent, false, child)
+	parentCtx, err := rig.service.RunWithWorkflowAndRunID(context.Background(), parent, nil, "stable-parent-run")
 
 	require.NoError(t, err)
 	require.NotNil(t, parentCtx)
-	_, records, _ := trace.snapshot()
+	_, records, _ := rig.trace.snapshot()
 	require.Len(t, records, 2)
 	recordByName := make(map[string]*workflow.ExecutionRecord, 2)
 	for _, record := range records {
