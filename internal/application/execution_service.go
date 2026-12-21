@@ -1255,6 +1255,7 @@ func (s *ExecutionService) executeWithRetry(
 	ctx context.Context,
 	step *workflow.Step,
 	cmd *ports.Command,
+	occurrence stepOccurrenceCorrelation,
 ) (*ports.CommandResult, int, error) {
 	// Convert domain RetryConfig to retry.Config
 	retryCfg := retry.Config{
@@ -1274,7 +1275,7 @@ func (s *ExecutionService) executeWithRetry(
 	var execErr error
 
 	for attempt := 1; attempt <= retryCfg.MaxAttempts; attempt++ {
-		result, execErr = s.executor.Execute(ctx, cmd)
+		result, execErr = s.executeCommandAttempt(ctx, cmd, occurrence, attempt)
 
 		// Determine exit code
 		exitCode := 0
@@ -1307,6 +1308,12 @@ func (s *ExecutionService) executeWithRetry(
 			return result, attempt, execErr
 		}
 
+		// Wait before announcing the next attempt. Cancellation during backoff
+		// must not emit correlation for an invocation that never starts.
+		if err := retryer.Wait(ctx, attempt); err != nil {
+			return result, attempt, err
+		}
+
 		// Log retry
 		s.logger.Info(
 			"retrying step",
@@ -1315,16 +1322,10 @@ func (s *ExecutionService) executeWithRetry(
 			"exit_code", exitCode,
 			"max_attempts", retryCfg.MaxAttempts,
 		)
-		s.emitEvent(ctx, workflow.EventStepRetrying, map[string]string{
+		s.emitEvent(ctx, workflow.EventStepRetrying, mergeStepOccurrenceMetadata(map[string]string{
 			"step_name": step.Name,
 			"attempt":   fmt.Sprint(attempt),
-		})
-
-		// Wait before next attempt
-		if err := retryer.Wait(ctx, attempt); err != nil {
-			// Context cancelled during wait
-			return result, attempt, err
-		}
+		}, occurrence, attempt))
 	}
 
 	return result, retryCfg.MaxAttempts, execErr
@@ -1868,8 +1869,7 @@ func (s *ExecutionService) executeStepCommand(
 	step *workflow.Step,
 	cmd *ports.Command,
 ) (*ports.CommandResult, int, error) {
-	ctx, span := s.startSpan(ctx, "shell.execute")
-	defer span.End()
+	occurrence := newStepOccurrenceCorrelation()
 
 	// Handle nil executor for testing (temporary for T010 RED phase tests)
 	if s.executor == nil {
@@ -1877,11 +1877,31 @@ func (s *ExecutionService) executeStepCommand(
 	}
 
 	if step.Retry != nil && step.Retry.MaxAttempts > 1 {
-		return s.executeWithRetry(ctx, step, cmd)
+		return s.executeWithRetry(ctx, step, cmd, occurrence)
 	}
 
-	result, err := s.executor.Execute(ctx, cmd)
+	result, err := s.executeCommandAttempt(ctx, cmd, occurrence, 1)
 	return result, 1, err
+}
+
+func (s *ExecutionService) executeCommandAttempt(
+	ctx context.Context,
+	cmd *ports.Command,
+	occurrence stepOccurrenceCorrelation,
+	attemptOrdinal int,
+) (*ports.CommandResult, error) {
+	ctx, span := s.startSpan(ctx, "shell.execute")
+	defer span.End()
+	applyStepOccurrenceToSpan(span, occurrence, attemptOrdinal)
+
+	result, err := s.executor.Execute(ctx, cmd)
+	if result != nil {
+		span.SetAttribute("exit_code", result.ExitCode)
+	}
+	if err != nil {
+		span.RecordError(err)
+	}
+	return result, err
 }
 
 // recordStepResult builds a workflow.StepState from execution timing and command result.

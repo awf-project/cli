@@ -182,6 +182,7 @@ func TestHTTPServerNotifierWiringPropagatesDefaultsResultsAndFailures(t *testing
 
 	port := reserveTCPPort(t)
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	cmd := NewServeCommand()
 	cmd.SetContext(ctx)
 	var commandOutput bytes.Buffer
@@ -192,21 +193,23 @@ func TestHTTPServerNotifierWiringPropagatesDefaultsResultsAndFailures(t *testing
 	go func() { done <- cmd.Execute() }()
 
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
-	waitForHTTPServer(t, baseURL+"/docs")
+	// Keep pooled connections and pending dials out of the shutdown timing check.
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	waitForHTTPServer(t, client, baseURL+"/docs")
 	workflowName := strings.TrimSuffix(filepath.Base(workflowPath), filepath.Ext(workflowPath))
 	var captured bytes.Buffer
-	successExecutionID := runHTTPNotifierWorkflow(t, baseURL, workflowName, "completed", &captured,
+	successExecutionID := runHTTPNotifierWorkflow(t, client, baseURL, workflowName, "completed", &captured,
 		token, encodedInput, rawTransport)
 	for i := range routingFailures {
 		t.Run(routingFailures[i].name, func(t *testing.T) {
-			runHTTPNotifierWorkflow(t, baseURL, workflowName, "failed", &captured,
+			runHTTPNotifierWorkflow(t, client, baseURL, workflowName, "failed", &captured,
 				token, encodedInput, rawTransport)
 			assertRecordedDelegationBoundary(t, adapter, i+1, routingFailures[i])
 			assert.Equal(t, 1, selected.callCount(), "routing failure must stop before selecting the target provider")
 			assert.Zero(t, fallback.callCount(), "routing failure must not invoke fallback")
 		})
 	}
-	runHTTPNotifierWorkflow(t, baseURL, "notifier-explicit", "completed", &captured,
+	runHTTPNotifierWorkflow(t, client, baseURL, "notifier-explicit", "completed", &captured,
 		token, encodedInput, rawTransport)
 
 	calls := adapter.recordedCalls()
@@ -428,6 +431,7 @@ func notifierRoutingFailures(includeContextFailures bool) []notifierRoutingFailu
 
 func runHTTPNotifierWorkflow(
 	t *testing.T,
+	client *http.Client,
 	baseURL, workflowName, wantStatus string,
 	captured *bytes.Buffer,
 	privateCanaries ...string,
@@ -451,7 +455,7 @@ func runHTTPNotifierWorkflow(
 		query.Set("encoded_input", privateCanaries[1])
 		req.URL.RawQuery = query.Encode()
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	require.NoError(t, err)
 	responseBody, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
@@ -471,7 +475,7 @@ func runHTTPNotifierWorkflow(
 		if requestErr != nil {
 			return false
 		}
-		statusResp, requestErr := http.DefaultClient.Do(statusReq)
+		statusResp, requestErr := client.Do(statusReq)
 		if requestErr != nil {
 			return false
 		}
@@ -566,14 +570,14 @@ func reserveTCPPort(t *testing.T) int {
 	return port
 }
 
-func waitForHTTPServer(t *testing.T, url string) {
+func waitForHTTPServer(t *testing.T, client *http.Client, url string) {
 	t.Helper()
 	require.Eventually(t, func() bool {
 		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, url, http.NoBody)
 		if err != nil {
 			return false
 		}
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := client.Do(req)
 		if err != nil {
 			return false
 		}

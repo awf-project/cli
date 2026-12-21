@@ -126,3 +126,9 @@
 {"ts":1797829321,"op":"assert","clause":"trigger('wire_project_reference_through_all_execution_roots','',project)"}
 {"ts":1797829321,"op":"assert","clause":"rule('test_project_reference_telemetry_attribution',test,'Always test public telemetry attribution with identically named workflows from isolated project configurations, asserting each output retains the correct project reference.',high,'implement')"}
 {"ts":1797829321,"op":"assert","clause":"trigger('test_project_reference_telemetry_attribution','',project)"}
+{"ts":1797869409,"op":"assert","clause":"rule('centralize_command_attempt_execution_path',architecture,'Always route retrying and non-retrying command execution through one shared command-attempt helper so execution and telemetry correlation remain consistent.',high,'implement')"}
+{"ts":1797869409,"op":"assert","clause":"trigger('centralize_command_attempt_execution_path','',project)"}
+{"ts":1797869409,"op":"assert","clause":"rule('preserve_step_occurrence_across_retries',architecture,'Always allocate one private step-occurrence identity per logical command execution and preserve it across all retry attempts.',high,'implement')"}
+{"ts":1797869409,"op":"assert","clause":"trigger('preserve_step_occurrence_across_retries','',project)"}
+{"ts":1797869410,"op":"assert","clause":"rule('test_public_retry_telemetry_correlation',test,'Always test command-retry correlation through the public root command using real retrying shell workflows and verify matching audit, event, and OTLP identities.',high,'implement')"}
+{"ts":1797869410,"op":"assert","clause":"trigger('test_public_retry_telemetry_correlation','',project)"}

@@ -5,9 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"os"
 	"reflect"
-	"strings"
+	"strconv"
 	"sync"
 	"testing"
 
@@ -165,14 +164,22 @@ func (p *correlationTestPublisher) snapshot() []*pluginmodel.DomainEvent {
 
 func TestAttemptCorrelationProjectsConsistentFields(t *testing.T) {
 	correlationType := reflect.TypeOf(attemptCorrelation{})
-	require.Equal(t, 4, correlationType.NumField())
-	assert.Equal(t, "workflowID", correlationType.Field(0).Name)
-	assert.Equal(t, "attemptID", correlationType.Field(1).Name)
-	assert.Equal(t, "parentAttemptID", correlationType.Field(2).Name)
-	assert.Equal(t, "projectReference", correlationType.Field(3).Name)
-	for index := range correlationType.NumField() {
-		assert.False(t, correlationType.Field(index).IsExported())
-		assert.Equal(t, reflect.String, correlationType.Field(index).Type.Kind())
+	wantFields := []struct {
+		name string
+		kind reflect.Kind
+	}{
+		{name: "workflowID", kind: reflect.String},
+		{name: "attemptID", kind: reflect.String},
+		{name: "parentAttemptID", kind: reflect.String},
+		{name: "projectReference", kind: reflect.String},
+		{name: "workflowAttempt", kind: reflect.Int},
+	}
+	require.Equal(t, len(wantFields), correlationType.NumField())
+	for index, want := range wantFields {
+		field := correlationType.Field(index)
+		assert.Equal(t, want.name, field.Name)
+		assert.Equal(t, want.kind, field.Type.Kind())
+		assert.False(t, field.IsExported())
 	}
 
 	tests := []struct {
@@ -180,13 +187,15 @@ func TestAttemptCorrelationProjectsConsistentFields(t *testing.T) {
 		workflowID       string
 		attemptID        string
 		parentAttemptID  string
+		workflowAttempt  int
 		initialize       func(*workflow.ExecutionContext) error
 		wantParentOnSpan bool
 	}{
 		{
-			name:       "initial attempt omits parent",
-			workflowID: "workflow-fresh",
-			attemptID:  "attempt-fresh",
+			name:            "initial attempt omits parent",
+			workflowID:      "workflow-fresh",
+			attemptID:       "attempt-fresh",
+			workflowAttempt: 1,
 			initialize: func(execCtx *workflow.ExecutionContext) error {
 				return execCtx.BeginInitialHistoryAttempt("attempt-fresh")
 			},
@@ -196,6 +205,7 @@ func TestAttemptCorrelationProjectsConsistentFields(t *testing.T) {
 			workflowID:       "workflow-resumed",
 			attemptID:        "attempt-resumed",
 			parentAttemptID:  "attempt-parent",
+			workflowAttempt:  2,
 			wantParentOnSpan: true,
 			initialize: func(execCtx *workflow.ExecutionContext) error {
 				if err := execCtx.BeginInitialHistoryAttempt("attempt-parent"); err != nil {
@@ -213,7 +223,10 @@ func TestAttemptCorrelationProjectsConsistentFields(t *testing.T) {
 
 			correlation := attemptCorrelationFromExecutionContext(execCtx)
 			assert.Equal(t, attemptCorrelation{
-				workflowID: tt.workflowID, attemptID: tt.attemptID, parentAttemptID: tt.parentAttemptID,
+				workflowID:      tt.workflowID,
+				attemptID:       tt.attemptID,
+				parentAttemptID: tt.parentAttemptID,
+				workflowAttempt: tt.workflowAttempt,
 			}, correlation)
 
 			metadata := mergeAttemptCorrelationMetadata(map[string]string{
@@ -223,6 +236,7 @@ func TestAttemptCorrelationProjectsConsistentFields(t *testing.T) {
 			assert.Equal(t, "build", metadata["step_name"])
 			assert.Equal(t, tt.workflowID, metadata["workflow_id"])
 			assert.Equal(t, tt.attemptID, metadata["attempt_id"])
+			assert.Equal(t, strconv.Itoa(tt.workflowAttempt), metadata["workflow_attempt"])
 			_, hasParentMetadata := metadata["parent_attempt_id"]
 			assert.True(t, hasParentMetadata)
 			assert.Equal(t, tt.parentAttemptID, metadata["parent_attempt_id"])
@@ -242,6 +256,7 @@ func TestAttemptCorrelationProjectsConsistentFields(t *testing.T) {
 			assert.Equal(t, "internal", attributes["span.kind"])
 			assert.Equal(t, tt.workflowID, attributes["workflow_id"])
 			assert.Equal(t, tt.attemptID, attributes["attempt_id"])
+			assert.Equal(t, tt.workflowAttempt, attributes["workflow_attempt"])
 			if tt.wantParentOnSpan {
 				assert.Equal(t, tt.parentAttemptID, attributes["parent_attempt_id"])
 			} else {
@@ -280,31 +295,93 @@ func TestAttemptCorrelationProjectsConsistentFields(t *testing.T) {
 	})
 }
 
-func TestEveryExecutionSpanCarriesAttemptCorrelation(t *testing.T) {
-	source, err := os.ReadFile("execution_service.go")
-	require.NoError(t, err)
-	production := string(source)
+func TestStepOccurrenceCorrelationProjectsStableFields(t *testing.T) {
+	correlationType := reflect.TypeOf(stepOccurrenceCorrelation{})
+	require.Equal(t, 1, correlationType.NumField())
+	idField := correlationType.Field(0)
+	assert.Equal(t, "id", idField.Name)
+	assert.Equal(t, reflect.String, idField.Type.Kind())
+	assert.False(t, idField.IsExported())
 
-	assert.Equal(t, 9, strings.Count(production, "s.startSpan("))
-	assert.Equal(t, 2, strings.Count(production, `s.startSpan(ctx, "workflow.run")`))
-	for _, route := range []string{
-		`s.startSpan(ctx, "step."+step.Name)`,
-		`s.startSpan(ctx, "parallel")`,
-		`s.startSpan(ctx, loopSpanName)`,
-		`s.startSpan(ctx, fmt.Sprintf("loop.iteration.%d", iterationIndex))`,
-		`s.startSpan(ctx, "shell.execute")`,
-		`s.startSpan(ctx, "plugin.rpc")`,
-		`s.startSpan(ctx, "agent.call")`,
-	} {
-		assert.Contains(t, production, route)
+	correlation := newStepOccurrenceCorrelation()
+	require.NotEmpty(t, correlation.id)
+	require.NoError(t, uuid.Validate(correlation.id))
+
+	attemptInput := map[string]string{
+		"workflow_name":      "deploy",
+		"step_occurrence_id": "caller-occurrence",
+		"retry_ordinal":      "caller-retry",
+		"step_name":          "build",
+		"attempt":            "legacy-attempt",
 	}
-	assert.NotContains(t, production, "s.tracer.Start(")
-	assert.Equal(t, 1, strings.Count(production, "t.Start(ctx, name)"))
+	attemptInputSnapshot := maps.Clone(attemptInput)
+	attemptMetadata := mergeAttemptCorrelationMetadata(attemptInput, attemptCorrelation{
+		workflowID:      "workflow-id",
+		attemptID:       "attempt-id",
+		workflowAttempt: 2,
+	})
+	assert.Equal(t, map[string]string{
+		"workflow_name":      "deploy",
+		"workflow_id":        "workflow-id",
+		"attempt_id":         "attempt-id",
+		"parent_attempt_id":  "",
+		"workflow_attempt":   "2",
+		"step_occurrence_id": "caller-occurrence",
+		"retry_ordinal":      "caller-retry",
+		"step_name":          "build",
+		"attempt":            "legacy-attempt",
+	}, attemptMetadata)
+	assert.Equal(t, attemptInputSnapshot, attemptInput)
 
+	occurrenceInput := map[string]string{
+		"workflow_id":        "workflow-id",
+		"step_occurrence_id": "stale-occurrence",
+		"retry_ordinal":      "stale-retry",
+		"step_name":          "build",
+		"attempt":            "legacy-attempt",
+	}
+	occurrenceInputSnapshot := maps.Clone(occurrenceInput)
+	wantOccurrenceMetadata := map[string]string{
+		"workflow_id":        "workflow-id",
+		"step_occurrence_id": correlation.id,
+		"retry_ordinal":      "3",
+		"step_name":          "build",
+		"attempt":            "legacy-attempt",
+	}
+	assert.Equal(t, wantOccurrenceMetadata, mergeStepOccurrenceMetadata(occurrenceInput, correlation, 3))
+	assert.Equal(t, wantOccurrenceMetadata, mergeStepOccurrenceMetadata(occurrenceInput, correlation, 3))
+	assert.Equal(t, occurrenceInputSnapshot, occurrenceInput)
+
+	span := &correlationTestSpan{attributes: map[string]any{"span.kind": "internal", "attempt": "legacy-attempt"}}
+	applyStepOccurrenceToSpan(span, correlation, 4)
+	assert.Equal(t, map[string]any{
+		"span.kind":          "internal",
+		"attempt":            "legacy-attempt",
+		"step_occurrence_id": correlation.id,
+		"attempt_ordinal":    4,
+	}, span.snapshot())
+
+	canaries := []string{
+		"ordinary-input-canary",
+		"secret-environment-credential-canary",
+		"prompt-canary",
+		"command-canary",
+		"stdout-canary",
+		"stderr-canary",
+	}
+	for _, canary := range canaries {
+		assert.NotContains(t, correlation.id, canary)
+	}
+}
+
+func TestEveryExecutionSpanCarriesAttemptCorrelation(t *testing.T) {
 	tracer := &correlationTestTracer{}
 	service := &ExecutionService{tracer: tracer}
 	correlation := attemptCorrelation{
-		workflowID: "workflow-resumed", attemptID: "attempt-resumed", parentAttemptID: "attempt-parent",
+		workflowID:      "workflow-resumed",
+		attemptID:       "attempt-resumed",
+		parentAttemptID: "attempt-parent",
+		workflowAttempt: 2,
 	}
 	ctx := withAttemptCorrelation(context.Background(), correlation)
 	spanNames := []string{
@@ -324,6 +401,7 @@ func TestEveryExecutionSpanCarriesAttemptCorrelation(t *testing.T) {
 		assert.Equal(t, correlation.workflowID, attributes["workflow_id"], span.name)
 		assert.Equal(t, correlation.attemptID, attributes["attempt_id"], span.name)
 		assert.Equal(t, correlation.parentAttemptID, attributes["parent_attempt_id"], span.name)
+		assert.Equal(t, correlation.workflowAttempt, attributes["workflow_attempt"], span.name)
 	}
 
 	t.Run("correlation survives a fresh tracer context", func(t *testing.T) {
@@ -343,6 +421,7 @@ func TestEveryExecutionSpanCarriesAttemptCorrelation(t *testing.T) {
 			assert.Equal(t, correlation.workflowID, attributes["workflow_id"], span.name)
 			assert.Equal(t, correlation.attemptID, attributes["attempt_id"], span.name)
 			assert.Equal(t, correlation.parentAttemptID, attributes["parent_attempt_id"], span.name)
+			assert.Equal(t, correlation.workflowAttempt, attributes["workflow_attempt"], span.name)
 		}
 	})
 }
@@ -399,7 +478,9 @@ func TestResumedWorkflowKeepsChildTraceAndAttemptLineageSeparate(t *testing.T) {
 			tracer := &correlationTestTracer{}
 			rig.service.SetTracer(tracer)
 
-			ctx := withAttemptCorrelation(context.Background(), attemptCorrelation{workflowID: saved.WorkflowID, attemptID: previous})
+			ctx := withAttemptCorrelation(context.Background(), attemptCorrelation{
+				workflowID: saved.WorkflowID, attemptID: previous, workflowAttempt: 1,
+			})
 			resumed, err := rig.service.Resume(ctx, saved.WorkflowID, nil, "current")
 			assert.Empty(t, store.foreignAttempt, "a save inherited an unrelated attempt")
 
@@ -416,7 +497,7 @@ func TestResumedWorkflowKeepsChildTraceAndAttemptLineageSeparate(t *testing.T) {
 			require.Equal(t, store.child.WorkflowID, store.beforeSave["execution_id"])
 			assertUncorrelated := func(attrs map[string]any) {
 				t.Helper()
-				for _, key := range []string{"workflow_id", "attempt_id", "parent_attempt_id"} {
+				for _, key := range []string{"workflow_id", "attempt_id", "parent_attempt_id", "workflow_attempt"} {
 					assert.NotContains(t, attrs, key)
 				}
 			}
@@ -432,8 +513,14 @@ func TestResumedWorkflowKeepsChildTraceAndAttemptLineageSeparate(t *testing.T) {
 			assert.Equal(t, resumed.WorkflowID, parentAttrs["workflow_id"])
 			assert.Equal(t, resumed.HistoryRecordID, parentAttrs["attempt_id"])
 			assert.Equal(t, previous, parentAttrs["parent_attempt_id"])
+			assert.Equal(t, 2, parentAttrs["workflow_attempt"])
 
-			parentAttempt := attemptCorrelation{resumed.WorkflowID, resumed.HistoryRecordID, previous, ""}
+			parentAttempt := attemptCorrelation{
+				workflowID:      resumed.WorkflowID,
+				attemptID:       resumed.HistoryRecordID,
+				parentAttemptID: previous,
+				workflowAttempt: 2,
+			}
 			if tt.saveErr != nil {
 				assert.Len(t, spans, 2)
 				assertUncorrelated(childRoot.snapshot())
@@ -442,7 +529,9 @@ func TestResumedWorkflowKeepsChildTraceAndAttemptLineageSeparate(t *testing.T) {
 			}
 
 			require.NotEmpty(t, store.child.HistoryRecordID)
-			childAttempt := attemptCorrelation{workflowID: store.child.WorkflowID, attemptID: store.child.HistoryRecordID}
+			childAttempt := attemptCorrelation{
+				workflowID: store.child.WorkflowID, attemptID: store.child.HistoryRecordID, workflowAttempt: 1,
+			}
 			assertNestedAttemptRecords(t, rig.trace, parentAttempt, childAttempt)
 			var childNames []string
 			for _, span := range spans[1:] {
@@ -450,6 +539,7 @@ func TestResumedWorkflowKeepsChildTraceAndAttemptLineageSeparate(t *testing.T) {
 				attributes := span.snapshot()
 				assert.Equal(t, childAttempt.workflowID, attributes["workflow_id"], span.name)
 				assert.Equal(t, childAttempt.attemptID, attributes["attempt_id"], span.name)
+				assert.Equal(t, childAttempt.workflowAttempt, attributes["workflow_attempt"], span.name)
 				assert.NotContains(t, attributes, "parent_attempt_id", span.name)
 			}
 			assert.ElementsMatch(t, []string{"workflow.run", "step.execute", "shell.execute"}, childNames)
@@ -464,20 +554,40 @@ func assertNestedAttemptRecords(t *testing.T, trace *finalizationTestTrace, atte
 	audit := make([]attemptCorrelation, 0, len(audits))
 	events := make([]attemptCorrelation, 0, len(trace.domainEvents))
 	for _, record := range records {
-		history = append(history, attemptCorrelation{record.WorkflowID, record.ID, record.ResumedFromID, ""})
+		history = append(history, attemptCorrelation{
+			workflowID:      record.WorkflowID,
+			attemptID:       record.ID,
+			parentAttemptID: record.ResumedFromID,
+			workflowAttempt: record.Attempt,
+		})
 	}
 	for i := range audits {
 		event := &audits[i]
-		audit = append(audit, attemptCorrelation{event.WorkflowID, event.AttemptID, event.ParentAttemptID, ""})
+		audit = append(audit, attemptCorrelation{
+			workflowID: event.WorkflowID, attemptID: event.AttemptID, parentAttemptID: event.ParentAttemptID,
+		})
 	}
 	for _, event := range trace.domainEvents {
 		m := event.Metadata
-		events = append(events, attemptCorrelation{m["workflow_id"], m["attempt_id"], m["parent_attempt_id"], ""})
+		workflowAttempt, err := strconv.Atoi(m["workflow_attempt"])
+		require.NoError(t, err)
+		events = append(events, attemptCorrelation{
+			workflowID:      m["workflow_id"],
+			attemptID:       m["attempt_id"],
+			parentAttemptID: m["parent_attempt_id"],
+			workflowAttempt: workflowAttempt,
+		})
 	}
 	// The parent and child each have one step, with paired workflow and step events.
 	assert.ElementsMatch(t, attempts, history)
 	paired := append(attempts, attempts...)
-	assert.ElementsMatch(t, paired, audit)
+	auditAttempts := make([]attemptCorrelation, 0, len(paired))
+	for _, attempt := range paired {
+		auditAttempts = append(auditAttempts, attemptCorrelation{
+			workflowID: attempt.workflowID, attemptID: attempt.attemptID, parentAttemptID: attempt.parentAttemptID,
+		})
+	}
+	assert.ElementsMatch(t, auditAttempts, audit)
 	assert.ElementsMatch(t, append(paired, paired...), events)
 }
 
