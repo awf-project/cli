@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	collectorpb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
+	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 )
 
 const correlationWorkflowSource = `name: telemetry-correlation
@@ -75,11 +76,17 @@ type pluginEventRecord struct {
 }
 
 type exportedSpan struct {
-	name         string
-	attributes   map[string]string
-	traceID      []byte
-	spanID       []byte
-	parentSpanID []byte
+	name              string
+	attributes        map[string]string
+	integerAttributes map[string]int64
+	traceID           []byte
+	spanID            []byte
+	parentSpanID      []byte
+}
+
+func (span exportedSpan) integerAttribute(name string) (int64, bool) {
+	value, ok := span.integerAttributes[name]
+	return value, ok
 }
 
 type runResumeEvidence struct {
@@ -401,7 +408,7 @@ states:
 	assert.Equal(t, parentSpan.spanID, childSpan.parentSpanID)
 }
 
-func assertRunJSON(t *testing.T, output, workflowID, status string) {
+func assertRunJSON(t *testing.T, output, workflowID, status string) string {
 	t.Helper()
 	var result struct {
 		WorkflowID string `json:"workflow_id"`
@@ -419,6 +426,7 @@ func assertRunJSON(t *testing.T, output, workflowID, status string) {
 	} else {
 		assert.Empty(t, result.Error)
 	}
+	return result.Error
 }
 
 func TestRepeatedResumesFormAuditAttemptAncestry(t *testing.T) {
@@ -516,15 +524,170 @@ func TestReplayedTelemetryRecordsDoNotCreateAdditionalAttempts(t *testing.T) {
 	assert.Contains(t, reconciled, originals[1].ID)
 }
 
+func TestRunCorrelatesRetriesAcrossConcurrentWorkflows(t *testing.T) {
+	const executionCount = 2
+	collector, endpoint := newTelemetryCollector(t)
+	root := t.TempDir()
+	fixtures := [executionCount]telemetryCorrelationFixture{
+		newTelemetryCorrelationFixtureAt(t, filepath.Join(root, "first"), filepath.Join(root, "first-audit.jsonl")),
+		newTelemetryCorrelationFixtureAt(t, filepath.Join(root, "second"), filepath.Join(root, "second-audit.jsonl")),
+	}
+	counters := [executionCount]string{}
+	markers := [executionCount]string{}
+	for i := range fixtures {
+		counters[i] = filepath.Join(root, fmt.Sprintf("attempt-counter-%d", i))
+		markers[i] = filepath.Join(root, fmt.Sprintf("success-marker-%d", i))
+		fixtures[i].writeTelemetryConfig(t, endpoint)
+		fixtures[i].writeWorkflow(t, "retry-correlation", successfulAfterRetriesWorkflowSource(counters[i], markers[i]))
+	}
+
+	binary := buildTelemetryCorrelationAWF(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	commands := [executionCount]*exec.Cmd{}
+	for i := range fixtures {
+		commands[i] = fixtures[i].binaryCommand(ctx, binary, "--format=json", "run", "retry-correlation")
+	}
+
+	outputs := [executionCount][]byte{}
+	errs := [executionCount]error{}
+	start := make(chan struct{})
+	var workers sync.WaitGroup
+	workers.Add(executionCount)
+	for i := range commands {
+		go func(index int) {
+			defer workers.Done()
+			<-start
+			outputs[index], errs[index] = commands[index].CombinedOutput()
+		}(i)
+	}
+	close(start)
+	spans := append(receiveExportedSpans(t, collector), receiveExportedSpans(t, collector)...)
+	workers.Wait()
+
+	require.Len(t, shellExecutionSpans(spans), 6)
+	seenOccurrences := make(map[string]struct{}, executionCount)
+	for i := range fixtures {
+		require.NoError(t, errs[i], string(outputs[i]))
+		assert.Equal(t, "3", readTrimmedFile(t, counters[i]))
+		assert.FileExists(t, markers[i])
+		checkpoint := fixtures[i].loadOnlyCheckpoint(t)
+		require.Equal(t, workflow.StatusCompleted, checkpoint.Status)
+		assert.Zero(t, checkpoint.ExitCode)
+		assertRunJSON(t, string(outputs[i]), checkpoint.WorkflowID, "completed")
+		history := fixtures[i].readHistory(t, checkpoint.WorkflowID)
+		require.Len(t, history, 1)
+		assert.Equal(t, "completed", history[0].Status)
+		assert.Zero(t, history[0].ExitCode)
+
+		tuple := correlationTuple{workflowID: checkpoint.WorkflowID, attemptID: checkpoint.HistoryRecordID}
+		runSpans := spansForAttempt(spans, tuple.attemptID)
+		occurrence := assertCommandAttemptSpans(t, runSpans, tuple, []int64{1, 2, 3})
+		assert.NotContains(t, seenOccurrences, occurrence, "step occurrence crossed workflow runs")
+		seenOccurrences[occurrence] = struct{}{}
+		events := fixtures[i].readPluginEvents(t, 6)
+		assertRetryEvents(t, retryEvents(events), tuple, occurrence, []string{"1", "2"})
+	}
+	assert.Len(t, seenOccurrences, executionCount)
+}
+
+func TestRunExposesOrderedCommandAttempts(t *testing.T) {
+	tests := []struct {
+		name              string
+		workflowSource    func(string, string) string
+		wantStatus        workflow.ExecutionStatus
+		wantHistory       string
+		wantExitCode      int
+		wantAttempts      []int64
+		wantRetryOrdinals []string
+		wantError         string
+		wantPluginEvents  int
+	}{
+		{
+			name: "first attempt succeeds", workflowSource: firstAttemptSuccessWorkflowSource,
+			wantStatus: workflow.StatusCompleted, wantHistory: "completed", wantAttempts: []int64{1},
+			wantPluginEvents: 4,
+		},
+		{
+			name: "retry exhaustion fails", workflowSource: exhaustedRetryWorkflowSource,
+			wantStatus: workflow.StatusFailed, wantHistory: "failed", wantExitCode: 1,
+			wantAttempts: []int64{1, 2, 3}, wantRetryOrdinals: []string{"1", "2"},
+			wantError: "step work: exit code 1", wantPluginEvents: 6,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			collector, endpoint := newTelemetryCollector(t)
+			fixture := newTelemetryCorrelationFixture(t)
+			fixture.writeTelemetryConfig(t, endpoint)
+			counter := filepath.Join(t.TempDir(), "attempt-counter")
+			marker := filepath.Join(t.TempDir(), "completion-marker")
+			fixture.writeWorkflow(t, "ordered-attempts", tt.workflowSource(counter, marker))
+
+			output, commandErr := fixture.execute(t, "--format=json", "run", "ordered-attempts")
+			if tt.wantError == "" {
+				require.NoError(t, commandErr, output)
+			} else {
+				require.EqualError(t, commandErr, tt.wantError)
+				var exitErr interface{ ExitCode() int }
+				require.ErrorAs(t, commandErr, &exitErr)
+				assert.Equal(t, cli.ExitExecution, exitErr.ExitCode())
+			}
+
+			checkpoint := fixture.loadOnlyCheckpoint(t)
+			assert.Equal(t, tt.wantStatus, checkpoint.Status)
+			assert.Equal(t, tt.wantExitCode, checkpoint.ExitCode)
+			assert.Equal(t, tt.wantError, assertRunJSON(t, output, checkpoint.WorkflowID, tt.wantHistory))
+			history := fixture.readHistory(t, checkpoint.WorkflowID)
+			require.Len(t, history, 1)
+			assert.Equal(t, tt.wantHistory, history[0].Status)
+			assert.Equal(t, tt.wantExitCode, history[0].ExitCode)
+			assert.Equal(t, fmt.Sprint(len(tt.wantAttempts)), readTrimmedFile(t, counter))
+			if tt.wantStatus == workflow.StatusCompleted {
+				assert.FileExists(t, marker)
+			} else {
+				assert.NoFileExists(t, marker)
+			}
+
+			tuple := correlationTuple{workflowID: checkpoint.WorkflowID, attemptID: checkpoint.HistoryRecordID}
+			spans := receiveExportedSpans(t, collector)
+			occurrence := assertCommandAttemptSpans(t, spans, tuple, tt.wantAttempts)
+			events := fixture.readPluginEvents(t, tt.wantPluginEvents)
+			assertRetryEvents(t, retryEvents(events), tuple, occurrence, tt.wantRetryOrdinals)
+		})
+	}
+}
+
 func TestUnavailableTelemetryExporterPreservesLocalCorrelationRecords(t *testing.T) {
-	runScenario := func(t *testing.T, endpoint string, collector *telemetryCollector) {
+	const inputCanary = "unavailable-exporter-input-canary"
+	type localEvidence struct {
+		historyStatus      string
+		historyExit        int
+		auditCorrelations  []string
+		pluginCorrelations []string
+		retryOrdinals      []string
+	}
+	runScenario := func(t *testing.T, endpoint string, collector *telemetryCollector) localEvidence {
 		t.Helper()
 		fixture := newTelemetryCorrelationFixture(t)
 		fixture.writeTelemetryConfig(t, endpoint)
-		fixture.writeWorkflow(t, "telemetry-success", successfulCorrelationWorkflowSource())
+		counter := filepath.Join(t.TempDir(), "attempt-counter")
+		marker := filepath.Join(t.TempDir(), "completion-marker")
+		source := strings.Replace(successfulAfterRetriesWorkflowSource(counter, marker), "name: retry-correlation", "name: telemetry-correlation", 1)
+		source = strings.Replace(source, "states:\n", `inputs:
+  - name: ordinary
+    type: string
+    required: true
+states:
+`, 1)
+		fixture.writeWorkflow(t, "telemetry-success", source)
 
-		output, err := fixture.execute(t, "--format=json", "run", "telemetry-success")
+		output, err := fixture.execute(t, "--format=json", "run", "telemetry-success", "--input=ordinary="+inputCanary)
 		require.NoError(t, err, output)
+		assert.NotContains(t, output, inputCanary)
+		assert.Equal(t, "3", readTrimmedFile(t, counter))
+		assert.FileExists(t, marker)
 
 		checkpoint := fixture.loadOnlyCheckpoint(t)
 		require.Equal(t, workflow.StatusCompleted, checkpoint.Status)
@@ -537,72 +700,134 @@ func TestUnavailableTelemetryExporterPreservesLocalCorrelationRecords(t *testing
 		assert.Zero(t, history[0].ExitCode)
 		assert.Empty(t, history[0].ErrorMessage)
 		tuple := correlationTuple{workflowID: checkpoint.WorkflowID, attemptID: checkpoint.HistoryRecordID}
-		assertAuditCorrelation(t, fixture.readAudits(t), tuple)
-		assertPluginCorrelation(t, fixture.readPluginEvents(t, 3), tuple)
+		audits := fixture.readAudits(t)
+		assertAuditCorrelation(t, audits, tuple)
+		plugins := fixture.readPluginEvents(t, 6)
+		assertPluginCorrelation(t, plugins, tuple)
+		pluginLog, readErr := os.ReadFile(fixture.pluginLog)
+		require.NoError(t, readErr)
+		assert.NotContains(t, string(pluginLog), inputCanary)
 		assertRecordTuple(t, history[0], tuple, 1)
 		if collector != nil {
-			assertSpanCorrelation(t, receiveExportedSpans(t, collector), tuple, "step.work")
+			spans := receiveExportedSpans(t, collector)
+			assertSpanCorrelation(t, spans, tuple, "step.work")
+			assertCommandAttemptSpans(t, spans, tuple, []int64{1, 2, 3})
 		}
+		retries := retryEvents(plugins)
+		require.Len(t, retries, 2)
+		result := localEvidence{historyStatus: history[0].Status, historyExit: history[0].ExitCode}
+		for i := range audits {
+			result.auditCorrelations = append(result.auditCorrelations, fmt.Sprintf("%s|%t|%t|%t",
+				audits[i].Event, audits[i].WorkflowID != "", audits[i].AttemptID != "", audits[i].ParentAttemptID != ""))
+		}
+		for _, event := range plugins {
+			result.pluginCorrelations = append(result.pluginCorrelations, fmt.Sprintf("%s|%t|%t|%t|%s|%s",
+				event.eventType, event.metadata["workflow_id"] != "", event.metadata["attempt_id"] != "",
+				event.metadata["step_occurrence_id"] != "", event.metadata["workflow_attempt"], event.metadata["retry_ordinal"]))
+		}
+		for _, event := range retries {
+			result.retryOrdinals = append(result.retryOrdinals, event.metadata["retry_ordinal"])
+		}
+		return result
 	}
 
+	collector, endpoint := newTelemetryCollector(t)
+	var reachable localEvidence
 	t.Run("reachable collector baseline", func(t *testing.T) {
-		collector, endpoint := newTelemetryCollector(t)
-		runScenario(t, endpoint, collector)
+		reachable = runScenario(t, endpoint, collector)
 	})
 
+	var unavailable localEvidence
 	t.Run("known closed receiver", func(t *testing.T) {
 		var config net.ListenConfig
 		listener, err := config.Listen(t.Context(), "tcp", "127.0.0.1:0")
 		require.NoError(t, err)
 		endpoint := listener.Addr().String()
 		require.NoError(t, listener.Close())
-		runScenario(t, endpoint, nil)
+		unavailable = runScenario(t, endpoint, nil)
 	})
+	assert.Equal(t, reachable, unavailable)
 }
 
 func TestCorrelationIdentifiersExcludeSensitiveValues(t *testing.T) {
-	const (
-		ordinaryCanary = "ordinary-input-correlation-canary"
-		secretCanary   = "secret-input-correlation-canary"
-		promptCanary   = "prompt-correlation-canary"
-	)
 	fixture := newTelemetryCorrelationFixture(t)
 	collector, endpoint := newTelemetryCollector(t)
 	fixture.writeTelemetryConfig(t, endpoint)
+	counter := filepath.Join(t.TempDir(), "attempt-counter")
+	canaries := runConfidentialityWorkflow(t, fixture, counter)
+	checkpoint := fixture.loadOnlyCheckpoint(t)
+	history := fixture.readHistory(t, checkpoint.WorkflowID)
+	plugins := fixture.readPluginEvents(t, 6)
+	audits := fixture.readAudits(t)
+	spans := receiveExportedSpans(t, collector)
+
+	assertOpaqueIdentifiers(t, checkpoint, history, plugins, audits, spans, canaries)
+	assertCorrelationOrdinalsAndCanaries(t, plugins, spans, canaries)
+}
+
+func runConfidentialityWorkflow(t *testing.T, fixture telemetryCorrelationFixture, counter string) map[string]string {
+	t.Helper()
+	const (
+		ordinaryCanary   = "ordinary-input-correlation-canary"
+		credentialCanary = "credential-correlation-canary"
+		promptCanary     = "prompt-correlation-canary"
+		commandCanary    = "command-text-correlation-canary"
+		stdoutCanary     = "stdout-correlation-canary"
+		stderrCanary     = "stderr-correlation-canary"
+	)
+	canaries := map[string]string{
+		"ordinary input": ordinaryCanary, "credential": credentialCanary, "prompt": promptCanary,
+		"command text": commandCanary, "stdout": stdoutCanary, "stderr": stderrCanary,
+	}
+	t.Setenv("API_KEY", credentialCanary)
 	fixture.writeWorkflow(t, "telemetry-confidentiality", fmt.Sprintf(`name: telemetry-confidentiality
 version: "1.0.0"
 inputs:
   - name: ordinary
     type: string
     required: true
-  - name: SECRET_TOKEN
-    type: string
-    required: true
 states:
   initial: work
   work:
     type: step
-    command: "printf '%%s%%s' '{{inputs.ordinary}}' '{{inputs.SECRET_TOKEN}}' >/dev/null"
+    command: >-
+      count=0;
+      [ ! -f %s ] || count=$(cat %s);
+      count=$((count + 1));
+      printf '%%s' "$count" > %s;
+      printf '%%s' %s;
+      printf '%%s' %s >&2;
+      printf '%%s%%s' '{{inputs.ordinary}}' "$API_KEY" >/dev/null;
+      : %s;
+      [ "$count" -ge 3 ]
     prompt: %s
+    retry:
+      max_attempts: 3
+      initial_delay: 10ms
+      max_delay: 10ms
+      backoff: constant
+      retryable_exit_codes: [1]
     on_success: done
   done:
     type: terminal
-`, promptCanary))
+`, interpolation.ShellEscape(counter), interpolation.ShellEscape(counter), interpolation.ShellEscape(counter),
+		interpolation.ShellEscape(stdoutCanary), interpolation.ShellEscape(stderrCanary),
+		interpolation.ShellEscape(commandCanary), promptCanary))
 
 	_, runErr := fixture.execute(t,
 		"run", "telemetry-confidentiality",
 		"--input=ordinary="+ordinaryCanary,
-		"--input=SECRET_TOKEN="+secretCanary,
 	)
 	if runErr != nil {
 		t.Fatalf("public command failed with %T", runErr)
 	}
-	checkpoint := fixture.loadOnlyCheckpoint(t)
-	history := fixture.readHistory(t, checkpoint.WorkflowID)
-	plugins := fixture.readPluginEvents(t, 3)
-	audits := fixture.readAudits(t)
-	spans := receiveExportedSpans(t, collector)
+	return canaries
+}
 
+func assertOpaqueIdentifiers(t *testing.T, checkpoint *workflow.ExecutionContext, history []*workflow.ExecutionRecord,
+	plugins []pluginEventRecord, audits []workflow.AuditEvent, spans []exportedSpan, canaries map[string]string,
+) {
+	t.Helper()
 	type identifier struct {
 		channel string
 		field   string
@@ -614,6 +839,9 @@ states:
 			identifier{channel: "plugin", field: "workflow_id", value: event.metadata["workflow_id"]},
 			identifier{channel: "plugin", field: "attempt_id", value: event.metadata["attempt_id"]},
 		)
+		if occurrence := event.metadata["step_occurrence_id"]; occurrence != "" {
+			identifiers = append(identifiers, identifier{channel: "plugin", field: "step_occurrence_id", value: occurrence})
+		}
 		if parent := event.metadata["parent_attempt_id"]; parent != "" {
 			identifiers = append(identifiers, identifier{channel: "plugin", field: "parent_attempt_id", value: parent})
 		}
@@ -628,7 +856,7 @@ states:
 		}
 	}
 	for _, span := range spans {
-		for _, field := range []string{"workflow_id", "attempt_id", "parent_attempt_id"} {
+		for _, field := range []string{"workflow_id", "attempt_id", "parent_attempt_id", "step_occurrence_id"} {
 			if value := span.attributes[field]; value != "" {
 				identifiers = append(identifiers, identifier{channel: "otlp", field: field, value: value})
 			}
@@ -656,10 +884,32 @@ states:
 		if _, err := uuid.Parse(id.value); err != nil {
 			t.Errorf("%s %s is not a UUID", id.channel, id.field)
 		}
-		for _, canary := range []string{ordinaryCanary, secretCanary, promptCanary} {
-			if id.value == canary || strings.Contains(id.value, canary) {
-				t.Errorf("%s %s contains sensitive input", id.channel, id.field)
+		for category, canary := range canaries {
+			if strings.Contains(id.value, canary) {
+				t.Errorf("%s %s contains %s canary", id.channel, id.field, category)
 			}
+		}
+	}
+}
+
+func assertCorrelationOrdinalsAndCanaries(t *testing.T, plugins []pluginEventRecord, spans []exportedSpan, canaries map[string]string) {
+	t.Helper()
+	require.Len(t, retryEvents(plugins), 2)
+	for _, event := range plugins {
+		assertCorrelationFieldsExcludeCanaries(t, "event metadata", event.metadata, canaries)
+		if ordinal := event.metadata["retry_ordinal"]; ordinal != "" {
+			assert.Contains(t, []string{"1", "2"}, ordinal)
+		}
+	}
+	for _, span := range spans {
+		assertCorrelationFieldsExcludeCanaries(t, "span attributes", span.attributes, canaries)
+		workflowAttempt, ok := span.integerAttribute("workflow_attempt")
+		require.True(t, ok, span.name)
+		assert.Equal(t, int64(1), workflowAttempt, span.name)
+		if span.name == "shell.execute" {
+			attemptOrdinal, found := span.integerAttribute("attempt_ordinal")
+			require.True(t, found, span.name)
+			assert.Contains(t, []int64{1, 2, 3}, attemptOrdinal)
 		}
 	}
 }
@@ -935,11 +1185,17 @@ func receiveExportedSpans(t *testing.T, collector *telemetryCollector) []exporte
 		for _, scope := range resource.ScopeSpans {
 			for _, span := range scope.Spans {
 				attributes := make(map[string]string, len(span.Attributes))
+				integerAttributes := make(map[string]int64, len(span.Attributes))
 				for _, attribute := range span.Attributes {
-					attributes[attribute.Key] = attribute.Value.GetStringValue()
+					switch value := attribute.Value.Value.(type) {
+					case *commonpb.AnyValue_StringValue:
+						attributes[attribute.Key] = value.StringValue
+					case *commonpb.AnyValue_IntValue:
+						integerAttributes[attribute.Key] = value.IntValue
+					}
 				}
 				spans = append(spans, exportedSpan{
-					name: span.Name, attributes: attributes,
+					name: span.Name, attributes: attributes, integerAttributes: integerAttributes,
 					traceID: span.TraceId, spanID: span.SpanId, parentSpanID: span.ParentSpanId,
 				})
 			}
@@ -1141,6 +1397,145 @@ states:
   done:
     type: terminal
 `
+}
+
+func successfulAfterRetriesWorkflowSource(counterPath, markerPath string) string {
+	return retryWorkflowSource(counterPath, markerPath, `if [ "$count" -lt 3 ]; then exit 1; fi; touch %s; exit 0`)
+}
+
+func firstAttemptSuccessWorkflowSource(counterPath, markerPath string) string {
+	return retryWorkflowSource(counterPath, markerPath, `touch %s; exit 0`)
+}
+
+func exhaustedRetryWorkflowSource(counterPath, markerPath string) string {
+	return retryWorkflowSource(counterPath, markerPath, `if [ "$count" -gt 3 ]; then touch %s; fi; exit 1`)
+}
+
+func retryWorkflowSource(counterPath, markerPath, outcome string) string {
+	return fmt.Sprintf(`name: retry-correlation
+version: "1.0.0"
+states:
+  initial: work
+  work:
+    type: step
+    command: >-
+      count=0;
+      [ ! -f %s ] || count=$(cat %s);
+      count=$((count + 1));
+      printf '%%s' "$count" > %s;
+      %s
+    retry:
+      max_attempts: 3
+      initial_delay: 10ms
+      max_delay: 10ms
+      backoff: constant
+      retryable_exit_codes: [1]
+    on_success: done
+  done:
+    type: terminal
+`, interpolation.ShellEscape(counterPath), interpolation.ShellEscape(counterPath), interpolation.ShellEscape(counterPath),
+		fmt.Sprintf(outcome, interpolation.ShellEscape(markerPath)))
+}
+
+func readTrimmedFile(t *testing.T, path string) string {
+	t.Helper()
+	contents, err := os.ReadFile(path)
+	require.NoError(t, err)
+	return strings.TrimSpace(string(contents))
+}
+
+func shellExecutionSpans(spans []exportedSpan) []exportedSpan {
+	result := make([]exportedSpan, 0, len(spans))
+	for _, span := range spans {
+		if span.name == "shell.execute" {
+			result = append(result, span)
+		}
+	}
+	return result
+}
+
+func spansForAttempt(spans []exportedSpan, attemptID string) []exportedSpan {
+	result := make([]exportedSpan, 0, len(spans))
+	for _, span := range spans {
+		if span.attributes["attempt_id"] == attemptID {
+			result = append(result, span)
+		}
+	}
+	return result
+}
+
+func assertCommandAttemptSpans(
+	t *testing.T,
+	spans []exportedSpan,
+	tuple correlationTuple,
+	wantOrdinals []int64,
+) string {
+	t.Helper()
+	attempts := shellExecutionSpans(spans)
+	require.Len(t, attempts, len(wantOrdinals))
+	var occurrence string
+	for index, span := range attempts {
+		assert.Equal(t, tuple.workflowID, span.attributes["workflow_id"])
+		assert.Equal(t, tuple.attemptID, span.attributes["attempt_id"])
+		workflowAttempt, ok := span.integerAttribute("workflow_attempt")
+		require.True(t, ok, span.name)
+		assert.Equal(t, int64(1), workflowAttempt)
+		attemptOrdinal, ok := span.integerAttribute("attempt_ordinal")
+		require.True(t, ok, span.name)
+		assert.Equal(t, wantOrdinals[index], attemptOrdinal)
+		if occurrence == "" {
+			occurrence = span.attributes["step_occurrence_id"]
+			require.NoError(t, uuid.Validate(occurrence))
+		} else {
+			assert.Equal(t, occurrence, span.attributes["step_occurrence_id"])
+		}
+	}
+	return occurrence
+}
+
+func retryEvents(events []pluginEventRecord) []pluginEventRecord {
+	result := make([]pluginEventRecord, 0, len(events))
+	for _, event := range events {
+		if event.eventType == workflow.EventStepRetrying {
+			result = append(result, event)
+		}
+	}
+	return result
+}
+
+func assertRetryEvents(
+	t *testing.T,
+	events []pluginEventRecord,
+	tuple correlationTuple,
+	occurrence string,
+	wantOrdinals []string,
+) {
+	t.Helper()
+	require.Len(t, events, len(wantOrdinals))
+	for index, event := range events {
+		assert.Equal(t, tuple.workflowID, event.metadata["workflow_id"])
+		assert.Equal(t, tuple.attemptID, event.metadata["attempt_id"])
+		assert.Equal(t, "1", event.metadata["workflow_attempt"])
+		assert.Equal(t, "work", event.metadata["step_name"])
+		assert.Equal(t, occurrence, event.metadata["step_occurrence_id"])
+		assert.Equal(t, wantOrdinals[index], event.metadata["retry_ordinal"])
+	}
+}
+
+func assertCorrelationFieldsExcludeCanaries(
+	t *testing.T,
+	channel string,
+	fields map[string]string,
+	canaries map[string]string,
+) {
+	t.Helper()
+	for field, value := range fields {
+		for category, canary := range canaries {
+			if strings.Contains(value, canary) {
+				t.Errorf("%s %s contains %s canary", channel, field, category)
+			}
+		}
+	}
 }
 
 func stringPointer(value string) *string {
