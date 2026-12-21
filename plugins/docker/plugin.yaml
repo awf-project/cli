@@ -1,0 +1,25 @@
+name: docker
+version: 1.0.0
+awf_version: ">=0.13.0"
+capabilities:
+  - operations
+  - step_types
+config:
+  docker_host:
+    type: string
+    required: false
+  default_registry:
+    type: string
+    required: false
+  timeout:
+    type: integer
+    required: false
+    description: Default run timeout in seconds
+  default_timeout:
+    type: integer
+    required: false
+    default: 300
+  allowed_bind_roots:
+    type: string
+    required: false
+    default: "[]"

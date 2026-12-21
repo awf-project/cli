@@ -60,6 +60,7 @@ type ExecutionService struct {
 	hookExecutor           *HookExecutor
 	loopExecutor           *LoopExecutor
 	stdoutWriter           io.Writer
+	stepOutputFactory      StepOutputFactory
 	stderrWriter           io.Writer
 	displayRendererFactory func(stepID string) display.EventRenderer
 	historySvc             *HistoryService
@@ -2618,6 +2619,8 @@ func (s *ExecutionService) executeCustomStepType(
 
 	stepCtx, cancel, _ := deriveExecutionContext(ctx, step.Timeout)
 	defer cancel()
+	stepCtx, publishOutput := s.stepOutputContext(stepCtx)
+	defer publishOutput()
 
 	intCtx := s.buildInterpolationContext(execCtx)
 	if err := s.hookExecutor.ExecuteHooks(stepCtx, step.Hooks.Pre, intCtx, false); err != nil {
@@ -2760,6 +2763,8 @@ func (s *ExecutionService) executePluginOperation(
 
 	stepCtx, cancel, _ := deriveExecutionContext(ctx, step.Timeout)
 	defer cancel()
+	stepCtx, publishOutput := s.stepOutputContext(stepCtx)
+	defer publishOutput()
 
 	// Build interpolation context
 	intCtx := s.buildInterpolationContext(execCtx)

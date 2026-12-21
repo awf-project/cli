@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sync"
 
 	pluginv1 "github.com/awf-project/cli/proto/plugin/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // StepTypeInfo describes a custom step type registered by a plugin.
@@ -107,4 +110,100 @@ func (s *stepTypeServiceServer) ExecuteStep(ctx context.Context, req *pluginv1.E
 		Data:     dataBytes,
 		ExitCode: result.ExitCode,
 	}, nil
+}
+
+func (s *stepTypeServiceServer) ExecuteStepStream(req *pluginv1.ExecuteStepRequest, stream pluginv1.ExecutionStreamService_ExecuteStepStreamServer) (returnErr error) {
+	handler, ok := s.impl.(StreamingStepTypeHandler)
+	if !ok {
+		return fmt.Errorf("execute step stream: %w", status.Error(codes.Unimplemented, "plugin does not implement streaming step types"))
+	}
+	var sendMu sync.Mutex
+	var sendErr error
+	send := func(response *pluginv1.ExecuteStepStreamResponse) error {
+		sendMu.Lock()
+		defer sendMu.Unlock()
+		if sendErr == nil {
+			if err := stream.Send(response); err != nil {
+				sendErr = fmt.Errorf("send stream response: %w", err)
+			}
+		}
+		return sendErr
+	}
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			response := &pluginv1.ExecuteStepResponse{Output: fmt.Sprintf("plugin panic: %v", recovered), ExitCode: 1}
+			if err := send(&pluginv1.ExecuteStepStreamResponse{Payload: &pluginv1.ExecuteStepStreamResponse_Result{Result: response}}); err != nil {
+				returnErr = fmt.Errorf("send execution result: %w", err)
+			}
+		}
+	}()
+	decoded, err := decodeStepExecuteRequest(req)
+	if err != nil {
+		return err
+	}
+	write := func(output ExecutionOutput) {
+		for offset := 0; offset < len(output.Data); offset += MaxExecutionOutputChunkSize {
+			end := min(offset+MaxExecutionOutputChunkSize, len(output.Data))
+			if outputErr := send(&pluginv1.ExecuteStepStreamResponse{Payload: &pluginv1.ExecuteStepStreamResponse_Output{Output: encodeExecutionOutput(output.Stream, output.Data[offset:end])}}); outputErr != nil {
+				return
+			}
+		}
+	}
+	result, executeErr := handler.ExecuteStepStream(stream.Context(), decoded, write)
+	sendMu.Lock()
+	outputErr := sendErr
+	sendMu.Unlock()
+	if outputErr != nil {
+		return fmt.Errorf("send execution output: %w", outputErr)
+	}
+	if executeErr != nil {
+		if status.Code(executeErr) == codes.Unimplemented {
+			protocolErr := status.Error(codes.Unknown, executeErr.Error())
+			return fmt.Errorf("streaming step handler returned Unimplemented after dispatch: %w", protocolErr)
+		}
+		return fmt.Errorf("execute step: %w", executeErr)
+	}
+	response, err := encodeStepExecuteResult(result)
+	if err != nil {
+		return err
+	}
+	if err := send(&pluginv1.ExecuteStepStreamResponse{Payload: &pluginv1.ExecuteStepStreamResponse_Result{Result: response}}); err != nil {
+		return fmt.Errorf("send execution result: %w", err)
+	}
+	return nil
+}
+
+func decodeStepExecuteRequest(req *pluginv1.ExecuteStepRequest) (StepExecuteRequest, error) {
+	var config, inputs map[string]any
+	if len(req.Config) > 0 {
+		if err := json.Unmarshal(req.Config, &config); err != nil {
+			return StepExecuteRequest{}, fmt.Errorf("unmarshal config: %w", err)
+		}
+	}
+	if len(req.Inputs) > 0 {
+		if err := json.Unmarshal(req.Inputs, &inputs); err != nil {
+			return StepExecuteRequest{}, fmt.Errorf("unmarshal inputs: %w", err)
+		}
+	}
+	return StepExecuteRequest{StepName: req.StepName, StepType: req.StepType, Config: config, Inputs: inputs}, nil
+}
+
+func encodeStepExecuteResult(result StepExecuteResult) (*pluginv1.ExecuteStepResponse, error) {
+	var data []byte
+	if result.Data != nil {
+		encoded, err := json.Marshal(result.Data)
+		if err != nil {
+			return nil, fmt.Errorf("marshal result data: %w", err)
+		}
+		data = encoded
+	}
+	return &pluginv1.ExecuteStepResponse{Output: result.Output, Data: data, ExitCode: result.ExitCode}, nil
+}
+
+func encodeExecutionOutput(stream ExecutionOutputStream, data []byte) *pluginv1.ExecutionOutputChunk {
+	protoStream := pluginv1.ExecutionOutputStream_EXECUTION_OUTPUT_STREAM_STDOUT
+	if stream == ExecutionOutputStreamStderr {
+		protoStream = pluginv1.ExecutionOutputStream_EXECUTION_OUTPUT_STREAM_STDERR
+	}
+	return &pluginv1.ExecutionOutputChunk{Stream: protoStream, Data: data}
 }

@@ -757,6 +757,157 @@ var StepTypeService_ServiceDesc = grpc.ServiceDesc{
 }
 
 const (
+	ExecutionStreamService_ExecuteStream_FullMethodName     = "/plugin.v1.ExecutionStreamService/ExecuteStream"
+	ExecutionStreamService_ExecuteStepStream_FullMethodName = "/plugin.v1.ExecutionStreamService/ExecuteStepStream"
+)
+
+// ExecutionStreamServiceClient is the client API for ExecutionStreamService service.
+//
+// For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
+//
+// Optional live output, separate from the legacy unary services.
+type ExecutionStreamServiceClient interface {
+	ExecuteStream(ctx context.Context, in *ExecuteRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ExecuteStreamResponse], error)
+	ExecuteStepStream(ctx context.Context, in *ExecuteStepRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ExecuteStepStreamResponse], error)
+}
+
+type executionStreamServiceClient struct {
+	cc grpc.ClientConnInterface
+}
+
+func NewExecutionStreamServiceClient(cc grpc.ClientConnInterface) ExecutionStreamServiceClient {
+	return &executionStreamServiceClient{cc}
+}
+
+func (c *executionStreamServiceClient) ExecuteStream(ctx context.Context, in *ExecuteRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ExecuteStreamResponse], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &ExecutionStreamService_ServiceDesc.Streams[0], ExecutionStreamService_ExecuteStream_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[ExecuteRequest, ExecuteStreamResponse]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type ExecutionStreamService_ExecuteStreamClient = grpc.ServerStreamingClient[ExecuteStreamResponse]
+
+func (c *executionStreamServiceClient) ExecuteStepStream(ctx context.Context, in *ExecuteStepRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ExecuteStepStreamResponse], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &ExecutionStreamService_ServiceDesc.Streams[1], ExecutionStreamService_ExecuteStepStream_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[ExecuteStepRequest, ExecuteStepStreamResponse]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type ExecutionStreamService_ExecuteStepStreamClient = grpc.ServerStreamingClient[ExecuteStepStreamResponse]
+
+// ExecutionStreamServiceServer is the server API for ExecutionStreamService service.
+// All implementations must embed UnimplementedExecutionStreamServiceServer
+// for forward compatibility.
+//
+// Optional live output, separate from the legacy unary services.
+type ExecutionStreamServiceServer interface {
+	ExecuteStream(*ExecuteRequest, grpc.ServerStreamingServer[ExecuteStreamResponse]) error
+	ExecuteStepStream(*ExecuteStepRequest, grpc.ServerStreamingServer[ExecuteStepStreamResponse]) error
+	mustEmbedUnimplementedExecutionStreamServiceServer()
+}
+
+// UnimplementedExecutionStreamServiceServer must be embedded to have
+// forward compatible implementations.
+//
+// NOTE: this should be embedded by value instead of pointer to avoid a nil
+// pointer dereference when methods are called.
+type UnimplementedExecutionStreamServiceServer struct{}
+
+func (UnimplementedExecutionStreamServiceServer) ExecuteStream(*ExecuteRequest, grpc.ServerStreamingServer[ExecuteStreamResponse]) error {
+	return status.Error(codes.Unimplemented, "method ExecuteStream not implemented")
+}
+func (UnimplementedExecutionStreamServiceServer) ExecuteStepStream(*ExecuteStepRequest, grpc.ServerStreamingServer[ExecuteStepStreamResponse]) error {
+	return status.Error(codes.Unimplemented, "method ExecuteStepStream not implemented")
+}
+func (UnimplementedExecutionStreamServiceServer) mustEmbedUnimplementedExecutionStreamServiceServer() {
+}
+func (UnimplementedExecutionStreamServiceServer) testEmbeddedByValue() {}
+
+// UnsafeExecutionStreamServiceServer may be embedded to opt out of forward compatibility for this service.
+// Use of this interface is not recommended, as added methods to ExecutionStreamServiceServer will
+// result in compilation errors.
+type UnsafeExecutionStreamServiceServer interface {
+	mustEmbedUnimplementedExecutionStreamServiceServer()
+}
+
+func RegisterExecutionStreamServiceServer(s grpc.ServiceRegistrar, srv ExecutionStreamServiceServer) {
+	// If the following call panics, it indicates UnimplementedExecutionStreamServiceServer was
+	// embedded by pointer and is nil.  This will cause panics if an
+	// unimplemented method is ever invoked, so we test this at initialization
+	// time to prevent it from happening at runtime later due to I/O.
+	if t, ok := srv.(interface{ testEmbeddedByValue() }); ok {
+		t.testEmbeddedByValue()
+	}
+	s.RegisterService(&ExecutionStreamService_ServiceDesc, srv)
+}
+
+func _ExecutionStreamService_ExecuteStream_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(ExecuteRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(ExecutionStreamServiceServer).ExecuteStream(m, &grpc.GenericServerStream[ExecuteRequest, ExecuteStreamResponse]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type ExecutionStreamService_ExecuteStreamServer = grpc.ServerStreamingServer[ExecuteStreamResponse]
+
+func _ExecutionStreamService_ExecuteStepStream_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(ExecuteStepRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(ExecutionStreamServiceServer).ExecuteStepStream(m, &grpc.GenericServerStream[ExecuteStepRequest, ExecuteStepStreamResponse]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type ExecutionStreamService_ExecuteStepStreamServer = grpc.ServerStreamingServer[ExecuteStepStreamResponse]
+
+// ExecutionStreamService_ServiceDesc is the grpc.ServiceDesc for ExecutionStreamService service.
+// It's only intended for direct use with grpc.RegisterService,
+// and not to be introspected or modified (even as a copy)
+var ExecutionStreamService_ServiceDesc = grpc.ServiceDesc{
+	ServiceName: "plugin.v1.ExecutionStreamService",
+	HandlerType: (*ExecutionStreamServiceServer)(nil),
+	Methods:     []grpc.MethodDesc{},
+	Streams: []grpc.StreamDesc{
+		{
+			StreamName:    "ExecuteStream",
+			Handler:       _ExecutionStreamService_ExecuteStream_Handler,
+			ServerStreams: true,
+		},
+		{
+			StreamName:    "ExecuteStepStream",
+			Handler:       _ExecutionStreamService_ExecuteStepStream_Handler,
+			ServerStreams: true,
+		},
+	},
+	Metadata: "proto/plugin/v1/plugin.proto",
+}
+
+const (
 	EventService_HandleEvent_FullMethodName  = "/plugin.v1.EventService/HandleEvent"
 	EventService_StreamEvents_FullMethodName = "/plugin.v1.EventService/StreamEvents"
 )
