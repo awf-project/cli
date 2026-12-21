@@ -158,6 +158,7 @@ func buildBridge(ctx context.Context) (*Bridge, *TUIInputReader, func(), error) 
 	setupOpts := []application.SetupOption{
 		application.WithAgentAliases(agentAliases),
 		application.WithNotifyConfig(application.NotifyConfig{DefaultBackend: projectCfg.Notify.DefaultBackend}),
+		application.WithProjectReference(projectCfg.ProjectReference),
 		application.WithHistoryStore(historyStore),
 		application.WithTemplatePaths([]string{
 			".awf/templates",

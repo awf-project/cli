@@ -5,6 +5,8 @@ import "fmt"
 // ProjectConfig holds the project-level configuration loaded from .awf/config.yaml.
 // It provides default values that can be overridden by CLI flags.
 type ProjectConfig struct {
+	ProjectReference string `yaml:"project_reference"`
+
 	// Inputs contains pre-populated workflow input values.
 	// These are merged with CLI --input flags, with CLI taking precedence.
 	Inputs map[string]any `yaml:"inputs"`

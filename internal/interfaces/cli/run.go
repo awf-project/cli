@@ -458,6 +458,7 @@ func (s *runSetup) build(
 	opts := []application.SetupOption{
 		application.WithAgentAliases(agentAliases),
 		application.WithNotifyConfig(application.NotifyConfig{DefaultBackend: projectCfg.Notify.DefaultBackend}),
+		application.WithProjectReference(projectCfg.ProjectReference),
 		application.WithHistoryStore(s.historyStore),
 		application.WithTemplatePaths(s.templatePaths),
 		application.WithAgentRoleRepository(roles.NewFilesystemAgentRoleRepository(s.logger)),
@@ -657,6 +658,7 @@ func runInteractive(cmd *cobra.Command, cfg *Config, workflowName string, inputF
 	templateSvc := application.NewTemplateService(templateRepo, logger)
 	interactiveExec.SetTemplateService(templateSvc)
 	interactiveExec.SetAWFPaths(xdg.AWFPaths())
+	interactiveExec.SetProjectReference(projectCfg.ProjectReference)
 	if !skipPlugins {
 		// Share the command lifecycle between prerequisite checks and confirmed
 		// operations. Previewing a workflow without prerequisites starts nothing.

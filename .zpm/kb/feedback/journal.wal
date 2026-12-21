@@ -120,3 +120,9 @@
 {"ts":1797694330,"op":"assert","clause":"trigger('attach_correlation_after_durable_attempt_allocation','internal/application/*.go',file)"}
 {"ts":1797694330,"op":"assert","clause":"rule('wire_resume_tracing_through_execution_setup',architecture,'Always initialize configured OTLP tracing for resumed workflows through the existing tracer factory and inject it via ExecutionSetup, with tracing shutdown after execution cleanup.',high,'implement')"}
 {"ts":1797694330,"op":"assert","clause":"trigger('wire_resume_tracing_through_execution_setup','internal/interfaces/cli/resume.go',file)"}
+{"ts":1797829320,"op":"assert","clause":"rule('preserve_opaque_project_reference_across_execution_outputs',architecture,'Always preserve the optional opaque project reference unchanged from project configuration through execution context snapshots, audit events, and telemetry outputs.',high,'implement')"}
+{"ts":1797829320,"op":"assert","clause":"trigger('preserve_opaque_project_reference_across_execution_outputs','',project)"}
+{"ts":1797829320,"op":"assert","clause":"rule('wire_project_reference_through_all_execution_roots',architecture,'Always configure the project reference through centralized ExecutionSetup before execution starts for fresh, resumed, HTTP, ACP, and TUI execution roots.',high,'implement')"}
+{"ts":1797829321,"op":"assert","clause":"trigger('wire_project_reference_through_all_execution_roots','',project)"}
+{"ts":1797829321,"op":"assert","clause":"rule('test_project_reference_telemetry_attribution',test,'Always test public telemetry attribution with identically named workflows from isolated project configurations, asserting each output retains the correct project reference.',high,'implement')"}
+{"ts":1797829321,"op":"assert","clause":"trigger('test_project_reference_telemetry_attribution','',project)"}

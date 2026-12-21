@@ -2,13 +2,161 @@ package cli_test
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/awf-project/cli/internal/interfaces/cli"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestServeSetupPropagatesProjectReference(t *testing.T) {
+	const opaque = " org/β ? ../path "
+
+	tests := []struct {
+		name          string
+		configContent string
+		writeConfig   bool
+		want          string
+	}{
+		{name: "configured opaque value", configContent: "project_reference: \" org/β ? ../path \"\n", writeConfig: true, want: opaque},
+		{name: "missing configuration remains unset"},
+		{name: "malformed configuration is best effort", configContent: "project_reference: \" org/β ? ../path \"\nbroken: [\n", writeConfig: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := setupTestDir(t)
+			t.Setenv("XDG_DATA_HOME", filepath.Join(root, "xdg-data"))
+			t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "xdg-config"))
+			t.Setenv("XDG_STATE_HOME", filepath.Join(root, "xdg-state"))
+			t.Setenv("AWF_AUDIT_LOG", "off")
+			configPath := filepath.Join(root, "project-config.yaml")
+			if tt.writeConfig {
+				require.NoError(t, os.WriteFile(configPath, []byte(tt.configContent), 0o600))
+			}
+			t.Setenv("AWF_CONFIG_PATH", configPath)
+			createTestWorkflow(t, root, "serve-project-reference.yaml", `name: serve-project-reference
+version: "1.0.0"
+states:
+  initial: done
+  done:
+    type: terminal
+`)
+
+			port := reserveProjectReferencePort(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			cmd := cli.NewRootCommand()
+			cmd.SetContext(ctx)
+			output := new(bytes.Buffer)
+			cmd.SetOut(output)
+			cmd.SetErr(output)
+			cmd.SetArgs([]string{"serve", "--host", "127.0.0.1", "--port", fmt.Sprintf("%d", port)})
+			done := make(chan error, 1)
+			go func() { done <- cmd.Execute() }()
+			stopped := false
+			t.Cleanup(func() {
+				if stopped {
+					return
+				}
+				cancel()
+				select {
+				case <-done:
+				case <-time.After(3 * time.Second):
+				}
+			})
+
+			baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+			waitForProjectReferenceServer(t, baseURL+"/docs")
+			executionID := startProjectReferenceWorkflow(t, baseURL)
+			statePath := filepath.Join(os.Getenv("XDG_DATA_HOME"), "awf", "states", executionID+".json")
+			var state struct {
+				ProjectReference string
+				Status           string
+			}
+			require.Eventually(t, func() bool {
+				contents, err := os.ReadFile(statePath) //nolint:gosec // test-owned XDG root and server-issued execution ID.
+				if err != nil || json.Unmarshal(contents, &state) != nil {
+					return false
+				}
+				return state.Status == "completed"
+			}, 5*time.Second, 20*time.Millisecond)
+			assert.Equal(t, tt.want, state.ProjectReference)
+			assert.NotContains(t, output.String(), opaque)
+			if strings.Contains(tt.name, "malformed") {
+				assert.NotContains(t, output.String(), "config error:")
+			}
+
+			cancel()
+			select {
+			case err := <-done:
+				stopped = true
+				require.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("serve command did not stop after cancellation")
+			}
+		})
+	}
+}
+
+func reserveProjectReferencePort(t *testing.T) int {
+	t.Helper()
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := listener.Addr().(*net.TCPAddr).Port
+	require.NoError(t, listener.Close())
+	return port
+}
+
+func waitForProjectReferenceServer(t *testing.T, url string) {
+	t.Helper()
+	client := &http.Client{Timeout: 250 * time.Millisecond}
+	require.Eventually(t, func() bool {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, url, http.NoBody)
+		if err != nil {
+			return false
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return false
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode == http.StatusOK
+	}, 5*time.Second, 20*time.Millisecond)
+}
+
+func startProjectReferenceWorkflow(t *testing.T, baseURL string) string {
+	t.Helper()
+	req, err := http.NewRequestWithContext(
+		t.Context(), http.MethodPost, baseURL+"/api/workflows/local/serve-project-reference/run",
+		strings.NewReader(`{"inputs":{}}`),
+	)
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusAccepted, resp.StatusCode, string(body))
+	var accepted struct {
+		Body struct {
+			ExecutionID string `json:"execution_id"`
+		} `json:"body"`
+	}
+	require.NoError(t, json.Unmarshal(body, &accepted))
+	require.NotEmpty(t, accepted.Body.ExecutionID)
+	return accepted.Body.ExecutionID
+}
 
 func TestServeCommand_FlagDefaults_PortAndHost(t *testing.T) {
 	cmd := cli.NewServeCommand()

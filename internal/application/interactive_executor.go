@@ -32,6 +32,7 @@ type InteractiveExecutor struct {
 	stdoutWriter        io.Writer
 	stderrWriter        io.Writer
 	awfPaths            map[string]string
+	projectReference    string
 	process             processSnapshot // environment, working dir, user and hostname, read once
 	pluginLookupFactory func(context.Context) (ports.PluginVersionLookup, error)
 	operationMu         sync.Mutex
@@ -94,6 +95,12 @@ func (e *InteractiveExecutor) SetTemplateService(svc *TemplateService) {
 // Keys: prompts_dir, config_dir, data_dir, workflows_dir, plugins_dir, scripts_dir.
 func (e *InteractiveExecutor) SetAWFPaths(paths map[string]string) {
 	e.awfPaths = paths
+}
+
+// SetProjectReference configures the opaque project reference captured by new
+// interactive executions. Call it during setup, before Run or RunWithOptions.
+func (e *InteractiveExecutor) SetProjectReference(projectReference string) {
+	e.projectReference = projectReference
 }
 
 // SetBreakpoints sets specific steps to pause at.
@@ -163,6 +170,7 @@ func (e *InteractiveExecutor) RunWithOptions(
 
 	// Initialize execution context
 	execCtx := workflow.NewExecutionContext(uuid.New().String(), wf.Name)
+	execCtx.ProjectReference = e.projectReference
 	execCtx.Status = workflow.StatusRunning
 
 	// Apply default values for inputs not provided

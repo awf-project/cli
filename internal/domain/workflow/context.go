@@ -3,6 +3,7 @@ package workflow
 import (
 	"errors"
 	"maps"
+	"slices"
 	"sync"
 	"time"
 )
@@ -74,6 +75,7 @@ type ExecutionContext struct {
 	mu                      sync.RWMutex // protects concurrent map access
 	WorkflowID              string
 	WorkflowName            string
+	ProjectReference        string `json:",omitempty"`
 	PackName                string `json:",omitempty"` // pack the workflow was loaded from; empty for a local workflow
 	PackDir                 string `json:",omitempty"` // installation directory of PackName, so bare child calls stay in it
 	ParentRunID             string // non-empty when this run was spawned by a call_workflow step
@@ -345,12 +347,13 @@ func (c *ExecutionContext) PersistenceSnapshot() *ExecutionContext {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	snapshot := &ExecutionContext{
-		WorkflowID: c.WorkflowID, WorkflowName: c.WorkflowName, PackName: c.PackName, PackDir: c.PackDir, ParentRunID: c.ParentRunID,
+		WorkflowID: c.WorkflowID, WorkflowName: c.WorkflowName, ProjectReference: c.ProjectReference,
+		PackName: c.PackName, PackDir: c.PackDir, ParentRunID: c.ParentRunID,
 		Status: c.Status, CurrentStep: c.CurrentStep, ExitCode: c.ExitCode,
 		Inputs: maps.Clone(c.Inputs), Env: maps.Clone(c.Env), States: make(map[string]StepState, len(c.States)),
 		CurrentLoop: c.CurrentLoop,
 		StartedAt:   c.StartedAt, UpdatedAt: c.UpdatedAt, CompletedAt: c.CompletedAt,
-		CallStack:       append([]string(nil), c.CallStack...),
+		CallStack:       slices.Clone(c.CallStack),
 		HistoryRecordID: c.HistoryRecordID, HistoryAttempt: c.HistoryAttempt,
 		PreviousHistoryRecordID: c.PreviousHistoryRecordID, HistoryRecorded: c.HistoryRecorded,
 	}

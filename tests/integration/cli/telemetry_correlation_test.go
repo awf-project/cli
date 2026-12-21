@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,6 +22,7 @@ import (
 	"github.com/awf-project/cli/internal/infrastructure/pluginmgr"
 	"github.com/awf-project/cli/internal/infrastructure/store"
 	"github.com/awf-project/cli/internal/interfaces/cli"
+	"github.com/awf-project/cli/pkg/interpolation"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -49,11 +52,15 @@ states:
 `
 
 type telemetryCorrelationFixture struct {
-	projectDir string
-	storageDir string
-	configPath string
-	auditPath  string
-	pluginLog  string
+	projectDir    string
+	storageDir    string
+	configPath    string
+	auditPath     string
+	pluginLog     string
+	workflowsDir  string
+	pluginsDir    string
+	xdgDataHome   string
+	xdgConfigHome string
 }
 
 type correlationTuple struct {
@@ -86,10 +93,13 @@ type runResumeEvidence struct {
 }
 
 func TestRunAndResumeCorrelateAttemptsAcrossTelemetryChannels(t *testing.T) {
+	const projectReference = " ../projects/duplicate ../projects/duplicate "
 	fixture := newTelemetryCorrelationFixture(t)
 	collector, endpoint := newTelemetryCollector(t)
-	fixture.writeTelemetryConfig(t, endpoint)
-	evidence := fixture.runFailedThenResume(t, collector)
+	fixture.writeTelemetryConfigWithProjectReference(t, endpoint, projectReference)
+	evidence := fixture.runFailedThenResumeWithConfigMutation(t, collector, func() {
+		fixture.writeTelemetryConfigWithProjectReference(t, endpoint, "replacement-current-project")
+	})
 
 	root := correlationTuple{workflowID: evidence.rootState.WorkflowID, attemptID: evidence.rootState.HistoryRecordID}
 	resumed := correlationTuple{
@@ -100,12 +110,237 @@ func TestRunAndResumeCorrelateAttemptsAcrossTelemetryChannels(t *testing.T) {
 	require.NotEqual(t, root.attemptID, resumed.attemptID)
 	assert.Equal(t, root.workflowID, resumed.workflowID)
 	assert.Equal(t, root.attemptID, resumed.parentAttemptID)
+	assert.Equal(t, projectReference, evidence.rootState.ProjectReference)
+	assert.Equal(t, projectReference, evidence.resumeState.ProjectReference)
 
 	assertAuditCorrelation(t, evidence.audits, root, resumed)
 	assertPluginCorrelation(t, evidence.plugins, root, resumed)
 	assertSpanCorrelation(t, evidence.rootSpans, root, "step.work")
 	assertSpanCorrelation(t, evidence.resumeSpans, resumed, "step.work")
 	assertHistoryCorrelation(t, evidence.history, root, resumed)
+	assertProjectReferenceAcrossOutputs(t, projectReference, evidence.audits, evidence.plugins,
+		append(evidence.rootSpans, evidence.resumeSpans...))
+}
+
+func TestSharedAuditJournalDistinguishesConfiguredProjectsAcrossOutputs(t *testing.T) {
+	root := t.TempDir()
+	sharedAudit := filepath.Join(root, "shared-audit.jsonl")
+	collector, endpoint := newTelemetryCollector(t)
+	references := []string{" tenant/α ../one ", " tenant/β ../two "}
+	fixtures := []telemetryCorrelationFixture{
+		newTelemetryCorrelationFixtureAt(t, filepath.Join(root, "first"), sharedAudit),
+		newTelemetryCorrelationFixtureAt(t, filepath.Join(root, "second"), sharedAudit),
+	}
+
+	type projectEvidence struct {
+		reference string
+		tuple     correlationTuple
+		plugins   []pluginEventRecord
+		spans     []exportedSpan
+	}
+	evidence := make([]projectEvidence, 0, len(fixtures))
+	for i := range fixtures {
+		fixture := fixtures[i]
+		fixture.writeTelemetryConfigWithProjectReference(t, endpoint, references[i])
+		fixture.writeWorkflow(t, "shared-attribution", successfulCorrelationWorkflowSource())
+		output, err := fixture.execute(t, "--format=json", "run", "shared-attribution")
+		require.NoError(t, err, output)
+		checkpoint := fixture.loadOnlyCheckpoint(t)
+		assertRunJSON(t, output, checkpoint.WorkflowID, "completed")
+		tuple := correlationTuple{workflowID: checkpoint.WorkflowID, attemptID: checkpoint.HistoryRecordID}
+		plugins := fixture.readPluginEvents(t, 3)
+		spans := receiveExportedSpans(t, collector)
+		assertPluginCorrelation(t, plugins, tuple)
+		assertSpanCorrelation(t, spans, tuple, "step.work")
+		assertProjectReferenceAcrossOutputs(t, references[i], nil, plugins, spans)
+		evidence = append(evidence, projectEvidence{reference: references[i], tuple: tuple, plugins: plugins, spans: spans})
+	}
+
+	audits := fixtures[0].readAudits(t)
+	require.Len(t, audits, 4)
+	wantByAttempt := map[string]string{
+		evidence[0].tuple.attemptID: evidence[0].reference,
+		evidence[1].tuple.attemptID: evidence[1].reference,
+	}
+	seen := make(map[string]int, len(wantByAttempt))
+	for i := range audits {
+		want, ok := wantByAttempt[audits[i].AttemptID]
+		require.True(t, ok, "unexpected audit attempt %q", audits[i].AttemptID)
+		assert.Equal(t, want, audits[i].ProjectReference)
+		seen[audits[i].AttemptID]++
+	}
+	for attemptID := range wantByAttempt {
+		assert.Equal(t, 2, seen[attemptID])
+	}
+}
+
+func TestConcurrentPublicExecutionsKeepOriginatingProjectReferences(t *testing.T) {
+	const executionCount = 2
+	root := t.TempDir()
+	sharedAudit := filepath.Join(root, "shared-audit.jsonl")
+	collector, endpoint := newTelemetryCollector(t)
+	references := [executionCount]string{
+		" concurrent/project-one/β ",
+		" ../concurrent/project-two?role=admin ",
+	}
+	markers := [executionCount]string{
+		filepath.Join(root, "first-ready"),
+		filepath.Join(root, "second-ready"),
+	}
+	fixtures := [executionCount]telemetryCorrelationFixture{
+		newTelemetryCorrelationFixtureAt(t, filepath.Join(root, "first"), sharedAudit),
+		newTelemetryCorrelationFixtureAt(t, filepath.Join(root, "second"), sharedAudit),
+	}
+
+	for i := range fixtures {
+		fixtures[i].writeTelemetryConfigWithProjectReference(t, endpoint, references[i])
+		fixtures[i].writeWorkflow(t, "concurrent-attribution", fmt.Sprintf(`name: telemetry-correlation
+version: "1.0.0"
+states:
+  initial: work
+  work:
+    type: step
+    command: touch %s; while [ ! -f %s ]; do sleep 0.01; done
+    on_success: done
+  done:
+    type: terminal
+`, interpolation.ShellEscape(markers[i]), interpolation.ShellEscape(markers[1-i])))
+	}
+
+	binary := buildTelemetryCorrelationAWF(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	commands := [executionCount]*exec.Cmd{}
+	for i := range fixtures {
+		commands[i] = fixtures[i].binaryCommand(ctx, binary, "--format=json", "run", "concurrent-attribution")
+	}
+
+	outputs := [executionCount][]byte{}
+	errs := [executionCount]error{}
+	start := make(chan struct{})
+	var workers sync.WaitGroup
+	workers.Add(executionCount)
+	for i := range commands {
+		go func(index int) {
+			defer workers.Done()
+			<-start
+			outputs[index], errs[index] = commands[index].CombinedOutput()
+		}(i)
+	}
+	close(start)
+	spans := append(receiveExportedSpans(t, collector), receiveExportedSpans(t, collector)...)
+	workers.Wait()
+
+	wantByAttempt := make(map[string]string, executionCount)
+	for i := range fixtures {
+		require.NoError(t, errs[i], string(outputs[i]))
+		checkpoint := fixtures[i].loadOnlyCheckpoint(t)
+		assertRunJSON(t, string(outputs[i]), checkpoint.WorkflowID, "completed")
+		assert.Equal(t, references[i], checkpoint.ProjectReference)
+		wantByAttempt[checkpoint.HistoryRecordID] = references[i]
+
+		plugins := fixtures[i].readPluginEvents(t, 3)
+		for _, event := range plugins {
+			assert.Equal(t, checkpoint.HistoryRecordID, event.metadata["attempt_id"], event.eventType)
+			assert.Equal(t, references[i], event.metadata["project_reference"], event.eventType)
+		}
+	}
+
+	seenAudits := make(map[string]int, executionCount)
+	for _, event := range fixtures[0].readAudits(t) {
+		want, ok := wantByAttempt[event.AttemptID]
+		require.True(t, ok, "unexpected audit attempt %q", event.AttemptID)
+		assert.Equal(t, want, event.ProjectReference)
+		seenAudits[event.AttemptID]++
+	}
+	seenSpans := make(map[string]int, executionCount)
+	for _, span := range spans {
+		attemptID := span.attributes["attempt_id"]
+		want, ok := wantByAttempt[attemptID]
+		require.True(t, ok, "unexpected span attempt %q", attemptID)
+		assert.Equal(t, want, span.attributes["project_reference"], span.name)
+		seenSpans[attemptID]++
+	}
+	for attemptID := range wantByAttempt {
+		assert.Equal(t, 2, seenAudits[attemptID])
+		assert.Positive(t, seenSpans[attemptID])
+	}
+}
+
+func TestProjectReferenceDoesNotAffectPublicExecutionAuthorization(t *testing.T) {
+	fixture := newTelemetryCorrelationFixture(t)
+	fixture.writeWorkflow(t, "metadata-only-reference", successfulCorrelationWorkflowSource())
+	tests := []struct {
+		name             string
+		projectReference *string
+	}{
+		{name: "absent"},
+		{name: "duplicate first", projectReference: stringPointer("duplicate-project")},
+		{name: "duplicate second", projectReference: stringPointer("duplicate-project")},
+		{name: "path like", projectReference: stringPointer("../../root/.config/awf")},
+		{name: "privilege like", projectReference: stringPointer("role=admin;allow=*")},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fixture.writeTelemetryConfigWithOptionalProjectReference(t, "", tt.projectReference)
+			output, err := fixture.execute(t, "--format=json", "run", "metadata-only-reference")
+			require.NoError(t, err, output)
+
+			var result struct {
+				WorkflowID string `json:"workflow_id"`
+				Status     string `json:"status"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(output), &result), output)
+			assert.Equal(t, "completed", result.Status)
+			execution := fixture.loadCheckpoint(t, result.WorkflowID)
+			want := ""
+			if tt.projectReference != nil {
+				want = *tt.projectReference
+			}
+			assert.Equal(t, want, execution.ProjectReference)
+			assert.NotContains(t, execution.Env, "project_reference")
+		})
+	}
+}
+
+func TestUnconfiguredProjectOmitsProjectReferenceAcrossOutputs(t *testing.T) {
+	fixture := newTelemetryCorrelationFixture(t)
+	collector, endpoint := newTelemetryCollector(t)
+	fixture.writeTelemetryConfig(t, endpoint)
+	fixture.writeWorkflow(t, "unconfigured-attribution", successfulCorrelationWorkflowSource())
+
+	output, err := fixture.execute(t, "--format=json", "run", "unconfigured-attribution")
+	require.NoError(t, err, output)
+	checkpoint := fixture.loadOnlyCheckpoint(t)
+	assertRunJSON(t, output, checkpoint.WorkflowID, "completed")
+	tuple := correlationTuple{workflowID: checkpoint.WorkflowID, attemptID: checkpoint.HistoryRecordID}
+	audits := fixture.readAudits(t)
+	auditMaps := fixture.readAuditMaps(t)
+	plugins := fixture.readPluginEvents(t, 3)
+	spans := receiveExportedSpans(t, collector)
+	assertAuditCorrelation(t, audits, tuple)
+	assertPluginCorrelation(t, plugins, tuple)
+	assertSpanCorrelation(t, spans, tuple, "step.work")
+
+	for i := range audits {
+		assert.Empty(t, audits[i].ProjectReference)
+		assert.NotContains(t, auditMaps[i], "project_reference")
+	}
+	for _, event := range plugins {
+		assert.NotContains(t, event.metadata, "project_reference", event.eventType)
+		for _, value := range event.metadata {
+			assert.NotEqual(t, fixture.projectDir, value)
+		}
+	}
+	for _, span := range spans {
+		assert.NotContains(t, span.attributes, "project_reference", span.name)
+		for _, value := range span.attributes {
+			assert.NotEqual(t, fixture.projectDir, value)
+		}
+	}
+	assert.Empty(t, checkpoint.ProjectReference)
+	assert.NotContains(t, output, fixture.projectDir)
 }
 
 func TestResumedWorkflowKeepsChildTraceAndIndependentAttempt(t *testing.T) {
@@ -432,6 +667,24 @@ states:
 func newTelemetryCorrelationFixture(t *testing.T) telemetryCorrelationFixture {
 	t.Helper()
 	root := t.TempDir()
+	return newTelemetryCorrelationFixtureAt(t, root, filepath.Join(root, "audit.jsonl"))
+}
+
+func buildTelemetryCorrelationAWF(t *testing.T) string {
+	t.Helper()
+	workingDirectory, err := os.Getwd()
+	require.NoError(t, err)
+	repositoryRoot := filepath.Clean(filepath.Join(workingDirectory, "..", "..", ".."))
+	binary := filepath.Join(t.TempDir(), "awf")
+	command := exec.CommandContext(t.Context(), "go", "build", "-buildvcs=false", "-o", binary, "./cmd/awf") //nolint:gosec // Fixed Go tool and test-owned output path.
+	command.Dir = repositoryRoot
+	output, err := command.CombinedOutput()
+	require.NoError(t, err, string(output))
+	return binary
+}
+
+func newTelemetryCorrelationFixtureAt(t *testing.T, root, auditPath string) telemetryCorrelationFixture {
+	t.Helper()
 	projectDir := filepath.Join(root, "project")
 	pluginsDir := filepath.Join(root, "plugins")
 	storageDir := filepath.Join(root, "storage")
@@ -440,7 +693,7 @@ func newTelemetryCorrelationFixture(t *testing.T) telemetryCorrelationFixture {
 
 	originalDir, err := os.Getwd()
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, os.Chdir(originalDir)) })
+	defer func() { require.NoError(t, os.Chdir(originalDir)) }()
 	// buildPlugin resolves example sources relative to tests/integration.
 	require.NoError(t, os.Chdir(filepath.Dir(originalDir)))
 	buildPlugin(t, pluginsDir, "awf-plugin-event-logger", "awf-plugin-event-logger")
@@ -452,34 +705,53 @@ func newTelemetryCorrelationFixture(t *testing.T) telemetryCorrelationFixture {
 	require.NoError(t, pluginState.SetEnabled(context.Background(), "event-logger", true))
 	require.NoError(t, pluginState.Save(context.Background()))
 
-	require.NoError(t, os.Chdir(projectDir))
-
 	fixture := telemetryCorrelationFixture{
-		projectDir: projectDir,
-		storageDir: storageDir,
-		configPath: filepath.Join(projectDir, ".awf", "config.yaml"),
-		auditPath:  filepath.Join(root, "audit.jsonl"),
-		pluginLog:  filepath.Join(projectDir, ".awf", "logs", "event-logger.log"),
+		projectDir:    projectDir,
+		storageDir:    storageDir,
+		configPath:    filepath.Join(projectDir, ".awf", "config.yaml"),
+		auditPath:     auditPath,
+		pluginLog:     filepath.Join(projectDir, ".awf", "logs", "event-logger.log"),
+		workflowsDir:  workflowsDir,
+		pluginsDir:    pluginsDir,
+		xdgDataHome:   filepath.Join(root, "xdg-data"),
+		xdgConfigHome: filepath.Join(root, "xdg-config"),
 	}
-	t.Setenv("XDG_DATA_HOME", filepath.Join(root, "xdg-data"))
-	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "xdg-config"))
-	t.Setenv("AWF_CONFIG_PATH", fixture.configPath)
-	t.Setenv("AWF_WORKFLOWS_PATH", workflowsDir)
-	t.Setenv("AWF_PLUGINS_PATH", pluginsDir)
-	t.Setenv("AWF_AUDIT_LOG", fixture.auditPath)
-	t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "")
-	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
-	t.Setenv("OTEL_SERVICE_NAME", "")
 	return fixture
 }
 
 func (f telemetryCorrelationFixture) writeTelemetryConfig(t *testing.T, endpoint string) {
 	t.Helper()
-	content := "{}\n"
-	if endpoint != "" {
-		content = fmt.Sprintf("telemetry:\n  exporter: %q\n  service_name: telemetry-correlation-test\n", endpoint)
+	f.writeTelemetryConfigWithOptionalProjectReference(t, endpoint, nil)
+}
+
+func (f telemetryCorrelationFixture) writeTelemetryConfigWithProjectReference(
+	t *testing.T,
+	endpoint string,
+	projectReference string,
+) {
+	t.Helper()
+	f.writeTelemetryConfigWithOptionalProjectReference(t, endpoint, &projectReference)
+}
+
+func (f telemetryCorrelationFixture) writeTelemetryConfigWithOptionalProjectReference(
+	t *testing.T,
+	endpoint string,
+	projectReference *string,
+) {
+	t.Helper()
+	var content strings.Builder
+	if projectReference != nil {
+		encoded, err := json.Marshal(projectReference)
+		require.NoError(t, err)
+		fmt.Fprintf(&content, "project_reference: %s\n", encoded)
 	}
-	require.NoError(t, os.WriteFile(f.configPath, []byte(content), 0o600))
+	if endpoint != "" {
+		fmt.Fprintf(&content, "telemetry:\n  exporter: %q\n  service_name: telemetry-correlation-test\n", endpoint)
+	}
+	if content.Len() == 0 {
+		content.WriteString("{}\n")
+	}
+	require.NoError(t, os.WriteFile(f.configPath, []byte(content.String()), 0o600))
 }
 
 func (f telemetryCorrelationFixture) writeWorkflow(t *testing.T, name, source string) {
@@ -490,6 +762,19 @@ func (f telemetryCorrelationFixture) writeWorkflow(t *testing.T, name, source st
 
 func (f telemetryCorrelationFixture) execute(t *testing.T, args ...string) (string, error) {
 	t.Helper()
+	originalDir, err := os.Getwd()
+	require.NoError(t, err)
+	require.NoError(t, os.Chdir(f.projectDir))
+	defer func() { require.NoError(t, os.Chdir(originalDir)) }()
+	t.Setenv("XDG_DATA_HOME", f.xdgDataHome)
+	t.Setenv("XDG_CONFIG_HOME", f.xdgConfigHome)
+	t.Setenv("AWF_CONFIG_PATH", f.configPath)
+	t.Setenv("AWF_WORKFLOWS_PATH", f.workflowsDir)
+	t.Setenv("AWF_PLUGINS_PATH", f.pluginsDir)
+	t.Setenv("AWF_AUDIT_LOG", f.auditPath)
+	t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "")
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+	t.Setenv("OTEL_SERVICE_NAME", "")
 	cmd := cli.NewRootCommand()
 	var output strings.Builder
 	cmd.SetOut(&output)
@@ -497,11 +782,38 @@ func (f telemetryCorrelationFixture) execute(t *testing.T, args ...string) (stri
 	cmd.SetArgs(append([]string{"--storage", f.storageDir, "--no-color"}, args...))
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	err := cmd.ExecuteContext(ctx)
-	return output.String(), err
+	executeErr := cmd.ExecuteContext(ctx)
+	return output.String(), executeErr
+}
+
+func (f telemetryCorrelationFixture) binaryCommand(ctx context.Context, binary string, args ...string) *exec.Cmd {
+	commandArgs := append([]string{"--storage", f.storageDir, "--no-color"}, args...)
+	command := exec.CommandContext(ctx, binary, commandArgs...) //nolint:gosec // Binary and arguments are test-owned values.
+	command.Dir = f.projectDir
+	command.Env = append(os.Environ(),
+		"XDG_DATA_HOME="+f.xdgDataHome,
+		"XDG_CONFIG_HOME="+f.xdgConfigHome,
+		"AWF_CONFIG_PATH="+f.configPath,
+		"AWF_WORKFLOWS_PATH="+f.workflowsDir,
+		"AWF_PLUGINS_PATH="+f.pluginsDir,
+		"AWF_AUDIT_LOG="+f.auditPath,
+		"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=",
+		"OTEL_EXPORTER_OTLP_ENDPOINT=",
+		"OTEL_SERVICE_NAME=",
+	)
+	return command
 }
 
 func (f telemetryCorrelationFixture) runFailedThenResume(t *testing.T, collector *telemetryCollector) runResumeEvidence {
+	t.Helper()
+	return f.runFailedThenResumeWithConfigMutation(t, collector, nil)
+}
+
+func (f telemetryCorrelationFixture) runFailedThenResumeWithConfigMutation(
+	t *testing.T,
+	collector *telemetryCollector,
+	mutateConfig func(),
+) runResumeEvidence {
 	t.Helper()
 	f.writeWorkflow(t, "telemetry-correlation", correlationWorkflowSource)
 	_, runErr := f.execute(t, "run", "telemetry-correlation", "--input=behavior=fail")
@@ -509,6 +821,9 @@ func (f telemetryCorrelationFixture) runFailedThenResume(t *testing.T, collector
 	rootState := f.loadOnlyCheckpoint(t)
 	rootSpans := receiveExportedSpans(t, collector)
 	require.Len(t, f.readAudits(t), 2)
+	if mutateConfig != nil {
+		mutateConfig()
+	}
 
 	resumeOutput, resumeErr := f.execute(t, "--format=json", "resume", rootState.WorkflowID, "--input=behavior=success")
 	require.NoError(t, resumeErr, resumeOutput)
@@ -717,6 +1032,25 @@ func assertSpanCorrelation(t *testing.T, spans []exportedSpan, tuple correlation
 	return root
 }
 
+func assertProjectReferenceAcrossOutputs(
+	t *testing.T,
+	want string,
+	audits []workflow.AuditEvent,
+	plugins []pluginEventRecord,
+	spans []exportedSpan,
+) {
+	t.Helper()
+	for i := range audits {
+		assert.Equal(t, want, audits[i].ProjectReference, audits[i].Event)
+	}
+	for _, event := range plugins {
+		assert.Equal(t, want, event.metadata["project_reference"], event.eventType)
+	}
+	for _, span := range spans {
+		assert.Equal(t, want, span.attributes["project_reference"], span.name)
+	}
+}
+
 func reconcileTelemetryAttempts(t *testing.T, evidence runResumeEvidence) map[string]correlationTuple {
 	t.Helper()
 	type observedTuple struct {
@@ -807,4 +1141,8 @@ states:
   done:
     type: terminal
 `
+}
+
+func stringPointer(value string) *string {
+	return &value
 }

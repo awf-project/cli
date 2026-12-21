@@ -27,6 +27,7 @@ notify:
 func TestProjectConfig_DefaultValues(t *testing.T) {
 	cfg := &ProjectConfig{}
 
+	assert.Empty(t, cfg.ProjectReference)
 	if cfg.Inputs != nil {
 		t.Errorf("Inputs = %v, want nil for zero value", cfg.Inputs)
 	}

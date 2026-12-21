@@ -632,3 +632,130 @@ func TestAuditEvent_UserField(t *testing.T) {
 	// User should be set (implementation determines empty behavior)
 	assert.NotNil(t, event.User)
 }
+
+func TestAuditEventPreservesOpaqueProjectReference(t *testing.T) {
+	const projectReference = " org/β ? ../path "
+
+	startedAt := time.Date(2026, 12, 21, 10, 11, 12, 123000000, time.UTC)
+	execCtx := &workflow.ExecutionContext{
+		WorkflowID:       "workflow-1",
+		WorkflowName:     "workflow",
+		ProjectReference: projectReference,
+		StartedAt:        startedAt,
+		CompletedAt:      startedAt.Add(2 * time.Second),
+		Inputs:           map[string]any{"secret": "raw-secret"},
+		Env:              map[string]string{"PROJECT_REFERENCE": "env-value"},
+	}
+	require.NoError(t, execCtx.BeginInitialHistoryAttempt("attempt-1"))
+
+	tests := []struct {
+		name  string
+		event workflow.AuditEvent
+		want  string
+	}{
+		{
+			name:  "started event",
+			event: workflow.NewStartedEvent(execCtx, map[string]any{"secret": "***"}, "user"),
+			want:  `{"event":"workflow.started","execution_id":"attempt-1","workflow_id":"workflow-1","attempt_id":"attempt-1","project_reference":" org/β ? ../path ","timestamp":"2026-12-21T10:11:12.123Z","user":"user","workflow_name":"workflow","inputs":{"secret":"***"},"schema_version":1}`,
+		},
+		{
+			name:  "completed event",
+			event: workflow.NewCompletedEvent(execCtx, "user", "completion failed"),
+			want:  `{"event":"workflow.completed","execution_id":"attempt-1","workflow_id":"workflow-1","attempt_id":"attempt-1","project_reference":" org/β ? ../path ","timestamp":"2026-12-21T10:11:14.123Z","user":"user","workflow_name":"workflow","status":"success","exit_code":0,"duration_ms":2000,"error":"completion failed","schema_version":1}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, projectReference, tt.event.ProjectReference)
+			data, err := json.Marshal(tt.event)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, string(data))
+			assert.NotContains(t, string(data), "raw-secret")
+			assert.NotContains(t, string(data), "env-value")
+		})
+	}
+
+	configured, err := json.Marshal(tests[0].event)
+	require.NoError(t, err)
+	withoutReference := tests[0].event
+	withoutReference.ProjectReference = ""
+	unset, err := json.Marshal(withoutReference)
+	require.NoError(t, err)
+	encodedReference, err := json.Marshal(projectReference)
+	require.NoError(t, err)
+	assert.Len(t, configured, len(unset)+len(`,"project_reference":`)+len(encodedReference))
+}
+
+func TestAuditEventOmitsUnsetProjectReference(t *testing.T) {
+	startedAt := time.Date(2026, 12, 21, 10, 11, 12, 123000000, time.UTC)
+	execCtx := &workflow.ExecutionContext{
+		WorkflowID:   "workflow-1",
+		WorkflowName: "workflow",
+		StartedAt:    startedAt,
+		CompletedAt:  startedAt.Add(time.Second),
+	}
+	require.NoError(t, execCtx.BeginInitialHistoryAttempt("attempt-1"))
+
+	events := []workflow.AuditEvent{
+		workflow.NewStartedEvent(execCtx, nil, "user"),
+		workflow.NewCompletedEvent(execCtx, "user", ""),
+	}
+	for _, event := range events {
+		data, err := json.Marshal(event)
+		require.NoError(t, err)
+		assert.NotContains(t, string(data), "project_reference")
+	}
+
+	const legacyJSON = `{"event":"workflow.started","execution_id":"legacy-attempt","workflow_id":"legacy-workflow","attempt_id":"legacy-attempt","timestamp":"2026-12-21T10:11:12.123Z","user":"user","workflow_name":"workflow","schema_version":1}`
+	var legacy workflow.AuditEvent
+	require.NoError(t, json.Unmarshal([]byte(legacyJSON), &legacy))
+	assert.Empty(t, legacy.ProjectReference)
+	legacyRoundTrip, err := json.Marshal(legacy)
+	require.NoError(t, err)
+	assert.NotContains(t, string(legacyRoundTrip), "project_reference")
+}
+
+func BenchmarkAuditEventMarshalJSONProjectReference(b *testing.B) {
+	const projectReference = " org/β ? ../path "
+
+	event := workflow.AuditEvent{
+		SchemaVersion: 1,
+		Event:         workflow.EventWorkflowStarted,
+		Timestamp:     time.Date(2026, 12, 21, 10, 11, 12, 123000000, time.UTC),
+		ExecutionID:   "attempt-1",
+		WorkflowID:    "workflow-1",
+		AttemptID:     "attempt-1",
+		User:          "user",
+		WorkflowName:  "workflow",
+	}
+	configured := event
+	configured.ProjectReference = projectReference
+
+	configuredJSON, err := json.Marshal(configured)
+	require.NoError(b, err)
+	unsetJSON, err := json.Marshal(event)
+	require.NoError(b, err)
+	encodedReference, err := json.Marshal(projectReference)
+	require.NoError(b, err)
+	require.Len(b, configuredJSON, len(unsetJSON)+len(`,"project_reference":`)+len(encodedReference))
+
+	benchmarks := []struct {
+		name  string
+		event workflow.AuditEvent
+	}{
+		{name: "configured", event: configured},
+		{name: "unset", event: event},
+	}
+	for i := range benchmarks {
+		benchmark := &benchmarks[i]
+		b.Run(benchmark.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for range b.N {
+				if _, marshalErr := json.Marshal(benchmark.event); marshalErr != nil {
+					b.Fatal(marshalErr)
+				}
+			}
+		})
+	}
+}

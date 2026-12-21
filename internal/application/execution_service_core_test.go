@@ -1074,6 +1074,8 @@ func TestExecutionService_Run_InputValidation_OptionalWithValidation(t *testing.
 }
 
 func TestExecutionService_Resume_Success(t *testing.T) {
+	const projectReference = " org/β ? ../path "
+
 	// Setup: Create a workflow with 3 steps, interrupt after step1, resume from step2
 	wf := &workflow.Workflow{
 		Name:    "resume-test",
@@ -1088,11 +1090,12 @@ func TestExecutionService_Resume_Success(t *testing.T) {
 
 	// Pre-populate store with interrupted state (step1 completed, paused at step2)
 	interruptedState := &workflow.ExecutionContext{
-		WorkflowID:   "test-id-123",
-		WorkflowName: "resume-test",
-		Status:       workflow.StatusRunning,
-		CurrentStep:  "step2",
-		Inputs:       map[string]any{"key": "value"},
+		WorkflowID:       "test-id-123",
+		WorkflowName:     "resume-test",
+		ProjectReference: projectReference,
+		Status:           workflow.StatusRunning,
+		CurrentStep:      "step2",
+		Inputs:           map[string]any{"key": "value"},
 		States: map[string]workflow.StepState{
 			"step1": {
 				Name:      "step1",
@@ -1120,6 +1123,7 @@ func TestExecutionService_Resume_Success(t *testing.T) {
 	require.NoError(t, err, "resume should succeed")
 	assert.Equal(t, workflow.StatusCompleted, ctx.Status, "workflow should be completed")
 	assert.Equal(t, "done", ctx.CurrentStep, "should end at terminal state")
+	assert.Equal(t, projectReference, ctx.ProjectReference, "resume should preserve the persisted project reference")
 
 	// Verify step1 was NOT re-executed (output preserved from before)
 	state1, ok := ctx.GetStepState("step1")

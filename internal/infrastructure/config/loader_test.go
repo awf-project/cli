@@ -5,6 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const fixturesPath = "../../../tests/fixtures/config"
@@ -77,6 +80,55 @@ func TestYAMLConfigLoader_Load_ValidConfig(t *testing.T) {
 	// Check bool input
 	if enabled, ok := cfg.Inputs["enabled"].(bool); !ok || !enabled {
 		t.Errorf("Inputs[enabled] = %v, want %v", cfg.Inputs["enabled"], true)
+	}
+}
+
+func TestYAMLConfigLoaderLoadsOpaqueProjectReference(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		want    string
+	}{
+		{
+			name:    "absent",
+			content: "inputs: {}\n",
+		},
+		{
+			name:    "empty",
+			content: "project_reference: \"\"\n",
+		},
+		{
+			name:    "whitespace only",
+			content: "project_reference: \"     \"\n",
+			want:    "     ",
+		},
+		{
+			name:    "unicode and punctuation",
+			content: "project_reference: \"équipe/β?! #42\"\n",
+			want:    "équipe/β?! #42",
+		},
+		{
+			name:    "path like",
+			content: "project_reference: \" org/β ? ../path \"\n",
+			want:    " org/β ? ../path ",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(tt.content), 0o600))
+
+			var warnings []string
+			loader := NewYAMLConfigLoader(path).WithWarningFunc(func(format string, args ...any) {
+				warnings = append(warnings, format)
+			})
+
+			cfg, err := loader.Load()
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, cfg.ProjectReference)
+			assert.Empty(t, warnings)
+		})
 	}
 }
 

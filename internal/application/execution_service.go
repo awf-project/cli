@@ -83,6 +83,7 @@ type ExecutionService struct {
 	recorderFactory        ports.RecorderFactory
 	transcriptDir          string
 	agentOutputNormalizer  ports.AgentOutputNormalizer
+	projectReference       string
 	resumeValidationMu     sync.Mutex
 }
 
@@ -498,6 +499,10 @@ func (s *ExecutionService) SetTracer(tracer ports.Tracer) {
 	s.tracer = tracer
 }
 
+func (s *ExecutionService) SetProjectReference(projectReference string) {
+	s.projectReference = projectReference
+}
+
 func (s *ExecutionService) startSpan(ctx context.Context, name string) (context.Context, ports.Span) {
 	t := s.tracer
 	if t == nil {
@@ -734,6 +739,7 @@ func (s *ExecutionService) prepareExecution(
 		resolvedRunID = uuid.New().String()
 	}
 	execCtx := workflow.NewExecutionContext(resolvedRunID, wf.Name)
+	execCtx.ProjectReference = s.projectReference
 	execCtx.ParentRunID = parentRunID
 	// Resume reloads the workflow from this pack: its name alone is not enough to find it.
 	execCtx.PackName = effectivePack
@@ -2320,6 +2326,7 @@ func cloneExecutionContext(execCtx *workflow.ExecutionContext) (*workflow.Execut
 	return &workflow.ExecutionContext{
 		WorkflowID:              execCtx.WorkflowID,
 		WorkflowName:            execCtx.WorkflowName,
+		ProjectReference:        execCtx.ProjectReference,
 		PackName:                execCtx.PackName,
 		PackDir:                 execCtx.PackDir,
 		ParentRunID:             execCtx.ParentRunID,
@@ -2712,6 +2719,10 @@ func (s *ExecutionService) executePluginOperation(
 
 	ctx, span := s.startSpan(ctx, "plugin.rpc")
 	defer span.End()
+	// Isolated operations have an execution snapshot but no durable attempt.
+	if _, ok := attemptCorrelationFromContext(ctx); !ok {
+		applyProjectReferenceToSpan(span, execCtx.ProjectReference)
+	}
 	span.SetAttribute("plugin.name", step.Operation)
 	s.emitTranscriptStep(ctx, execCtx, step, transcript.EventTypeStepStarted)
 	defer s.emitTranscriptStep(ctx, execCtx, step, transcript.EventTypeStepCompleted)

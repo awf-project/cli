@@ -2,6 +2,7 @@ package application_test
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"sync"
 	"testing"
@@ -324,6 +325,90 @@ func TestBuild_WithAllOptions(t *testing.T) {
 	assert.False(t, historyStore.IsClosed(), "store must not be closed before Cleanup()")
 	assert.NotPanics(t, result.Cleanup)
 	assert.True(t, historyStore.IsClosed(), "Cleanup() must close the HistoryStore")
+}
+
+func TestExecutionSetupPropagatesProjectReference(t *testing.T) {
+	const opaque = " org/β ? ../path "
+
+	tests := []struct {
+		name             string
+		options          []application.SetupOption
+		projectReference string
+	}{
+		{
+			name:             "configured value is preserved",
+			options:          []application.SetupOption{application.WithProjectReference(opaque)},
+			projectReference: opaque,
+		},
+		{name: "omitted value stays absent"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := testmocks.NewMockWorkflowRepository()
+			store := testmocks.NewMockStateStore()
+			executor := testmocks.NewMockCommandExecutor()
+			logger := testmocks.NewMockLogger()
+			auditWriter := testmocks.NewMockAuditTrailWriter()
+			eventPublisher := testmocks.NewMockEventPublisher()
+			tracer := testmocks.NewMockTracer()
+			wf := &workflow.Workflow{
+				Name:    "project-reference-workflow",
+				Initial: "done",
+				Steps: map[string]*workflow.Step{
+					"done": {Name: "done", Type: workflow.StepTypeTerminal},
+				},
+			}
+			repo.AddWorkflow(wf.Name, wf)
+
+			options := append([]application.SetupOption{
+				application.WithAuditWriter(auditWriter),
+				application.WithEventPublisher(eventPublisher),
+				application.WithTracer(tracer),
+			}, tt.options...)
+			result, err := application.NewExecutionSetup(repo, store, executor, logger, options...).Build(t.Context())
+
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			t.Cleanup(result.Cleanup)
+			assert.Empty(t, logger.GetMessages())
+
+			_, err = result.ExecService.RunWithWorkflowAndRunID(t.Context(), wf, nil, "project-reference-run")
+			require.NoError(t, err)
+
+			events := auditWriter.GetEvents()
+			require.NotEmpty(t, events)
+			for index := range events {
+				assert.Equal(t, tt.projectReference, events[index].ProjectReference)
+			}
+			if tt.projectReference == "" {
+				encoded, marshalErr := json.Marshal(events)
+				require.NoError(t, marshalErr)
+				assert.NotContains(t, string(encoded), "project_reference")
+			}
+
+			publishedEvents := eventPublisher.GetEvents()
+			require.NotEmpty(t, publishedEvents)
+			for _, event := range publishedEvents {
+				if tt.projectReference == "" {
+					assert.NotContains(t, event.Metadata, "project_reference")
+				} else {
+					assert.Equal(t, tt.projectReference, event.Metadata["project_reference"])
+				}
+			}
+
+			spans := tracer.GetSpans()
+			require.NotEmpty(t, spans)
+			for _, span := range spans {
+				attributes := span.Record().Attributes
+				if tt.projectReference == "" {
+					assert.NotContains(t, attributes, "project_reference")
+				} else {
+					assert.Equal(t, tt.projectReference, attributes["project_reference"])
+				}
+			}
+		})
+	}
 }
 
 func TestExecutionSetup_WithEventPublisher(t *testing.T) {
