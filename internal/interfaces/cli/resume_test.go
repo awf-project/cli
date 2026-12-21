@@ -18,10 +18,12 @@ import (
 	"github.com/awf-project/cli/internal/application"
 	"github.com/awf-project/cli/internal/domain/ports"
 	"github.com/awf-project/cli/internal/domain/workflow"
+	infraconfig "github.com/awf-project/cli/internal/infrastructure/config"
 	infraotel "github.com/awf-project/cli/internal/infrastructure/otel"
 	"github.com/awf-project/cli/internal/infrastructure/store"
 	infratranscript "github.com/awf-project/cli/internal/infrastructure/transcript"
 	"github.com/awf-project/cli/internal/interfaces/cli/ui"
+	testmocks "github.com/awf-project/cli/internal/testutil/mocks"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1503,6 +1505,165 @@ func TestResumeCommandWiresConfiguredTelemetry(t *testing.T) {
 			assert.Equal(t, tc.wantEvents, log.snapshot())
 		})
 	}
+}
+
+func TestResumeSetupPropagatesProjectReference(t *testing.T) {
+	t.Run("resume setup forwards configured and missing values to fresh executions", testResumeReferenceForwarding)
+	t.Run("persisted resume identity remains authoritative", testResumePersistedReference)
+	t.Run("malformed configuration fails before resume resources are allocated", testResumeMalformedConfig)
+}
+
+func testResumeReferenceForwarding(t *testing.T) {
+	tests := []struct {
+		name          string
+		runID         string
+		projectConfig string
+		want          string
+	}{
+		{
+			name:          "configured opaque value",
+			runID:         "resume-setup-configured",
+			projectConfig: "project_reference: \" org/β ? ../path \"\n",
+			want:          testProjectReference,
+		},
+		{name: "missing configuration remains unset", runID: "resume-setup-missing"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			storagePath := setupResumeTelemetryFixture(t, tt.runID, tt.projectConfig)
+			log := &resumeTelemetryEventLog{}
+			cfg, cmd, _, formatter, output := newResumeTelemetryDependencies(t, storagePath, nil, log)
+			auditWriter := testmocks.NewMockAuditTrailWriter()
+			cfg.ExecutionSetupOptions = append(cfg.ExecutionSetupOptions, application.WithAuditWriter(auditWriter))
+
+			facade, cleanup, err := buildResumeFacade(cmd, cfg, formatter)
+			require.NoError(t, err)
+			require.NotNil(t, facade)
+			require.NotNil(t, cleanup)
+			defer cleanup()
+
+			session, err := facade.Run(t.Context(), ports.RunRequest{Identifier: tt.runID + "-workflow"})
+			require.NoError(t, err)
+			require.NotNil(t, session)
+			for range session.Events() {
+			}
+			require.NoError(t, session.Err())
+
+			events := auditWriter.GetEvents()
+			require.NotEmpty(t, events)
+			for index := range events {
+				assert.Equal(t, tt.want, events[index].ProjectReference)
+			}
+			assert.NotContains(t, output.String(), testProjectReference)
+		})
+	}
+}
+
+func testResumePersistedReference(t *testing.T) {
+	tests := []struct {
+		name        string
+		runID       string
+		originating string
+	}{
+		{name: "originating value wins", runID: "resume-originating-reference", originating: "origin/project#7"},
+		{name: "empty legacy value stays empty", runID: "resume-empty-legacy-reference"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			storagePath := setupResumeTelemetryFixture(t, tt.runID, "project_reference: \""+testProjectReference+"\"\n")
+			stateStore := store.NewJSONStore(filepath.Join(storagePath, "states"))
+			persisted, err := stateStore.Load(t.Context(), tt.runID)
+			require.NoError(t, err)
+			persisted.ProjectReference = tt.originating
+			require.NoError(t, stateStore.Save(t.Context(), persisted))
+
+			log := &resumeTelemetryEventLog{}
+			cfg, cmd, writer, formatter, output := newResumeTelemetryDependencies(t, storagePath, nil, log)
+			auditWriter := testmocks.NewMockAuditTrailWriter()
+			cfg.ExecutionSetupOptions = append(cfg.ExecutionSetupOptions, application.WithAuditWriter(auditWriter))
+			facade, cleanup, err := buildResumeFacade(cmd, cfg, formatter)
+			require.NoError(t, err)
+			defer cleanup()
+			cfg.Facade = facade
+
+			require.NoError(t, runResumeViaFacade(cmd, cfg, writer, formatter, tt.runID, nil, ""))
+			persisted, err = stateStore.Load(t.Context(), tt.runID)
+			require.NoError(t, err)
+			assert.Equal(t, tt.originating, persisted.ProjectReference)
+			events := auditWriter.GetEvents()
+			require.NotEmpty(t, events)
+			for index := range events {
+				assert.Equal(t, tt.originating, events[index].ProjectReference)
+			}
+			assert.NotContains(t, output.String(), testProjectReference)
+		})
+	}
+}
+
+func testResumeMalformedConfig(t *testing.T) {
+	root := t.TempDir()
+	configPath := filepath.Join(root, "config.yaml")
+	require.NoError(t, os.WriteFile(configPath, []byte("project_reference: \""+testProjectReference+"\"\nbroken: [\n"), 0o600))
+	t.Setenv("AWF_CONFIG_PATH", configPath)
+	t.Setenv("AWF_WORKFLOWS_PATH", filepath.Join(root, "workflows"))
+
+	originalTracerFactory := newResumeTracer
+	originalAuditFactory := newResumeAuditWriter
+	t.Cleanup(func() {
+		newResumeTracer = originalTracerFactory
+		newResumeAuditWriter = originalAuditFactory
+	})
+	tracerCalls := 0
+	auditCalls := 0
+	pluginCalls := 0
+	newResumeTracer = func(context.Context, infraotel.TracerConfig) (ports.Tracer, func(), error) {
+		tracerCalls++
+		return ports.NopTracer{}, func() {}, nil
+	}
+	newResumeAuditWriter = func() (ports.AuditTrailWriter, func(), error) {
+		auditCalls++
+		return testmocks.NewMockAuditTrailWriter(), func() {}, nil
+	}
+
+	cfg := DefaultConfig()
+	cfg.StoragePath = filepath.Join(root, "storage")
+	cfg.pluginSystemInitializer = func(context.Context, *Config, ports.Logger) (*PluginSystemResult, error) {
+		pluginCalls++
+		return nil, errors.New("plugin initializer must not run")
+	}
+	output := new(bytes.Buffer)
+	cmd := &cobra.Command{}
+	cmd.SetContext(t.Context())
+	cmd.SetOut(output)
+	cmd.SetErr(output)
+	formatter := ui.NewFormatter(output, ui.FormatOptions{NoColor: true})
+
+	facade, cleanup, err := buildResumeFacade(cmd, cfg, formatter)
+	require.Error(t, err)
+	assert.Nil(t, facade)
+	assert.Nil(t, cleanup)
+	assert.True(t, strings.HasPrefix(err.Error(), "config error: "))
+	var configErr *infraconfig.ConfigError
+	require.ErrorAs(t, err, &configErr)
+	assert.Zero(t, tracerCalls)
+	assert.Zero(t, auditCalls)
+	assert.Zero(t, pluginCalls)
+
+	output.Reset()
+	err = runResume(cmd, cfg, "never-loaded", nil)
+	require.Error(t, err)
+	var commandErr *exitError
+	require.ErrorAs(t, err, &commandErr)
+	assert.True(t, commandErr.Handled())
+	assert.Equal(t, categorizeError(err), commandErr.ExitCode())
+	assert.ErrorAs(t, err, &configErr)
+	assert.Equal(t, 1, strings.Count(output.String(), "config error:"))
+	assert.NotContains(t, output.String(), testProjectReference)
+	assert.Zero(t, tracerCalls)
+	assert.Zero(t, auditCalls)
+	assert.Zero(t, pluginCalls)
 }
 
 func setupResumeTelemetryFixture(t *testing.T, runID, projectConfig string) string {

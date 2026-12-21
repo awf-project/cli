@@ -193,6 +193,7 @@ func (s *ExecutionService) executeSingleOperation(
 	result *SingleStepResult,
 ) (*SingleStepResult, error) {
 	execCtx := workflow.NewExecutionContext(intCtx.Workflow.ID, wf.Name)
+	execCtx.ProjectReference = s.projectReference
 	for key, value := range inputs {
 		execCtx.SetInput(key, value)
 	}
@@ -207,7 +208,7 @@ func (s *ExecutionService) executeSingleOperation(
 		})
 	}
 
-	_, execErr := s.executePluginOperation(ctx, step, execCtx)
+	_, execErr := s.executePluginOperation(withoutAttemptCorrelation(ctx), step, execCtx)
 	result.CompletedAt = time.Now()
 	if state, exists := execCtx.GetStepState(step.Name); exists {
 		result.Output = state.Output

@@ -1683,3 +1683,42 @@ func TestDeleteStepState_DeleteThenRecreate(t *testing.T) {
 	assert.Equal(t, workflow.StatusRunning, retrieved.Status)
 	assert.Equal(t, "recreated", retrieved.Output)
 }
+
+func TestExecutionContextPersistsProjectReference(t *testing.T) {
+	const projectReference = " org/β ? ../path "
+
+	live := workflow.NewExecutionContext("workflow-1", "workflow")
+	live.ProjectReference = projectReference
+	live.Inputs["input"] = "live-input"
+	live.Env["ENVIRONMENT"] = "live-env"
+	live.SetStepState("build", workflow.StepState{Name: "build", Output: "live-output"})
+	live.PushCallStack("workflow")
+
+	snapshot := live.PersistenceSnapshot()
+	require.NotSame(t, live, snapshot)
+	assert.Equal(t, projectReference, snapshot.ProjectReference)
+
+	snapshot.Inputs["input"] = "snapshot-input"
+	snapshot.Env["ENVIRONMENT"] = "snapshot-env"
+	snapshot.States["build"] = workflow.StepState{Name: "build", Output: "snapshot-output"}
+	snapshot.CallStack[0] = "snapshot-workflow"
+
+	input, ok := live.GetInput("input")
+	require.True(t, ok)
+	assert.Equal(t, "live-input", input)
+	assert.Equal(t, "live-env", live.Env["ENVIRONMENT"])
+	state, ok := live.GetStepState("build")
+	require.True(t, ok)
+	assert.Equal(t, "live-output", state.Output)
+	assert.True(t, live.IsInCallStack("workflow"))
+	assert.False(t, live.IsInCallStack("snapshot-workflow"))
+
+	var legacy workflow.ExecutionContext
+	require.NoError(t, json.Unmarshal([]byte(`{"WorkflowID":"legacy-workflow","Inputs":{},"States":{},"Env":{}}`), &legacy))
+	assert.Empty(t, legacy.ProjectReference)
+	legacySnapshot := legacy.PersistenceSnapshot()
+	assert.Empty(t, legacySnapshot.ProjectReference)
+	legacyJSON, err := json.Marshal(legacySnapshot)
+	require.NoError(t, err)
+	assert.NotContains(t, string(legacyJSON), "ProjectReference")
+}

@@ -9,13 +9,14 @@ import (
 // knownConfigKeys lists all valid top-level keys in config.yaml.
 // Any key not in this list triggers a warning.
 var knownConfigKeys = map[string]bool{
-	"inputs":        true,
-	"version":       true,
-	"log_level":     true,
-	"output_format": true,
-	"notify":        true,
-	"telemetry":     true,
-	"agents":        true,
+	"inputs":            true,
+	"version":           true,
+	"log_level":         true,
+	"output_format":     true,
+	"project_reference": true,
+	"notify":            true,
+	"telemetry":         true,
+	"agents":            true,
 }
 
 // WarningFunc is a callback for reporting non-fatal warnings during config loading.

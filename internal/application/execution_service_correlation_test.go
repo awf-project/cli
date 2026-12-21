@@ -3,6 +3,7 @@ package application
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"reflect"
@@ -13,6 +14,7 @@ import (
 	"github.com/awf-project/cli/internal/domain/pluginmodel"
 	"github.com/awf-project/cli/internal/domain/ports"
 	"github.com/awf-project/cli/internal/domain/workflow"
+	testmocks "github.com/awf-project/cli/internal/testutil/mocks"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -163,10 +165,11 @@ func (p *correlationTestPublisher) snapshot() []*pluginmodel.DomainEvent {
 
 func TestAttemptCorrelationProjectsConsistentFields(t *testing.T) {
 	correlationType := reflect.TypeOf(attemptCorrelation{})
-	require.Equal(t, 3, correlationType.NumField())
+	require.Equal(t, 4, correlationType.NumField())
 	assert.Equal(t, "workflowID", correlationType.Field(0).Name)
 	assert.Equal(t, "attemptID", correlationType.Field(1).Name)
 	assert.Equal(t, "parentAttemptID", correlationType.Field(2).Name)
+	assert.Equal(t, "projectReference", correlationType.Field(3).Name)
 	for index := range correlationType.NumField() {
 		assert.False(t, correlationType.Field(index).IsExported())
 		assert.Equal(t, reflect.String, correlationType.Field(index).Type.Kind())
@@ -348,10 +351,11 @@ func TestEveryExecutionSpanCarriesAttemptCorrelation(t *testing.T) {
 // Final attributes alone would miss inherited values overwritten on success.
 type childAllocationStore struct {
 	ports.StateStore
-	saveErr        error
-	child          *workflow.ExecutionContext
-	beforeSave     map[string]any
-	foreignAttempt string
+	saveErr           error
+	child             *workflow.ExecutionContext
+	beforeSave        map[string]any
+	foreignAttempt    string
+	onChildAllocation func()
 }
 
 func (s *childAllocationStore) Save(ctx context.Context, state *workflow.ExecutionContext) error {
@@ -365,6 +369,9 @@ func (s *childAllocationStore) Save(ctx context.Context, state *workflow.Executi
 		}
 		if s.saveErr != nil {
 			return s.saveErr
+		}
+		if s.onChildAllocation != nil {
+			s.onChildAllocation()
 		}
 	}
 	return s.StateStore.Save(ctx, state)
@@ -426,7 +433,7 @@ func TestResumedWorkflowKeepsChildTraceAndAttemptLineageSeparate(t *testing.T) {
 			assert.Equal(t, resumed.HistoryRecordID, parentAttrs["attempt_id"])
 			assert.Equal(t, previous, parentAttrs["parent_attempt_id"])
 
-			parentAttempt := attemptCorrelation{resumed.WorkflowID, resumed.HistoryRecordID, previous}
+			parentAttempt := attemptCorrelation{resumed.WorkflowID, resumed.HistoryRecordID, previous, ""}
 			if tt.saveErr != nil {
 				assert.Len(t, spans, 2)
 				assertUncorrelated(childRoot.snapshot())
@@ -457,15 +464,15 @@ func assertNestedAttemptRecords(t *testing.T, trace *finalizationTestTrace, atte
 	audit := make([]attemptCorrelation, 0, len(audits))
 	events := make([]attemptCorrelation, 0, len(trace.domainEvents))
 	for _, record := range records {
-		history = append(history, attemptCorrelation{record.WorkflowID, record.ID, record.ResumedFromID})
+		history = append(history, attemptCorrelation{record.WorkflowID, record.ID, record.ResumedFromID, ""})
 	}
 	for i := range audits {
 		event := &audits[i]
-		audit = append(audit, attemptCorrelation{event.WorkflowID, event.AttemptID, event.ParentAttemptID})
+		audit = append(audit, attemptCorrelation{event.WorkflowID, event.AttemptID, event.ParentAttemptID, ""})
 	}
 	for _, event := range trace.domainEvents {
 		m := event.Metadata
-		events = append(events, attemptCorrelation{m["workflow_id"], m["attempt_id"], m["parent_attempt_id"]})
+		events = append(events, attemptCorrelation{m["workflow_id"], m["attempt_id"], m["parent_attempt_id"], ""})
 	}
 	// The parent and child each have one step, with paired workflow and step events.
 	assert.ElementsMatch(t, attempts, history)
@@ -688,4 +695,241 @@ func fieldsToAnyMap(fields []any) map[string]any {
 		}
 	}
 	return result
+}
+
+type executionTelemetryProjectCase struct {
+	name             string
+	projectReference string
+	command          string
+	wantStatus       workflow.ExecutionStatus
+	wantErr          error
+	outputFailures   bool
+}
+
+func TestExecutionTelemetryProjectsOpaqueProjectReference(t *testing.T) {
+	const projectReference = " org/β ? ../path "
+	executionErr := errors.New("owned execution failure")
+
+	tests := []executionTelemetryProjectCase{
+		{name: "fresh success", projectReference: projectReference, command: "success", wantStatus: workflow.StatusCompleted},
+		{name: "fresh failure", projectReference: projectReference, command: "step-failure", wantStatus: workflow.StatusFailed, wantErr: executionErr},
+		{name: "empty value is omitted", command: "success", wantStatus: workflow.StatusCompleted},
+		{name: "output failures preserve success", projectReference: projectReference, command: "success", wantStatus: workflow.StatusCompleted, outputFailures: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assertExecutionTelemetryProjectCase(t, tt)
+		})
+	}
+
+	metadata := map[string]string{"existing": "preserved"}
+	merged := mergeAttemptCorrelationMetadata(metadata, attemptCorrelation{
+		workflowID: "workflow", attemptID: "attempt", projectReference: projectReference,
+	})
+	assert.Equal(t, "preserved", merged["existing"])
+	assert.Equal(t, projectReference, merged["project_reference"])
+	assert.Equal(t, map[string]string{"existing": "preserved"}, metadata)
+}
+
+func assertExecutionTelemetryProjectCase(t *testing.T, tt executionTelemetryProjectCase) {
+	t.Helper()
+	publishErr := errors.New("telemetry publisher unavailable")
+	auditErr := errors.New("audit writer unavailable")
+	wf := finalizationTestWorkflow(tt.command, workflow.TerminalSuccess, 0, "", "end-hook")
+	rig := newFinalizationTestRig(t, wf, false)
+	if tt.wantErr != nil {
+		rig.trace.stepFailureErr = tt.wantErr
+	}
+	publisher := &correlationTestPublisher{}
+	if tt.outputFailures {
+		publisher.err = publishErr
+		rig.trace.auditErr = auditErr
+	}
+	tracer := &correlationTestTracer{}
+	rig.service.SetProjectReference(tt.projectReference)
+	rig.service.SetEventPublisher(publisher)
+	rig.service.SetTracer(tracer)
+
+	execCtx, runErr := rig.service.RunWithWorkflowAndRunID(context.Background(), wf, nil, "project-reference-fresh")
+
+	require.NotNil(t, execCtx)
+	assert.Equal(t, tt.wantStatus, execCtx.Status)
+	assert.Equal(t, tt.projectReference, execCtx.ProjectReference)
+	if tt.wantErr == nil {
+		assert.NoError(t, runErr)
+	} else {
+		assert.ErrorIs(t, runErr, tt.wantErr)
+	}
+	if runErr != nil {
+		assert.NotContains(t, runErr.Error(), tt.projectReference)
+	}
+
+	rig.trace.mu.Lock()
+	audits := append([]workflow.AuditEvent(nil), rig.trace.auditEvents...)
+	rig.trace.mu.Unlock()
+	require.NotEmpty(t, audits)
+	for index := range audits {
+		event := &audits[index]
+		assert.Equal(t, tt.projectReference, event.ProjectReference)
+		if tt.projectReference != "" {
+			assert.NotContains(t, event.Error, tt.projectReference)
+		}
+	}
+
+	events := publisher.snapshot()
+	require.NotEmpty(t, events)
+	for _, event := range events {
+		assertProjectReferenceMetadata(t, tt.projectReference, event.Metadata)
+		assert.NotEmpty(t, event.Metadata["workflow_id"])
+		assert.NotEmpty(t, event.Metadata["attempt_id"])
+	}
+
+	spans := tracer.snapshot()
+	require.NotEmpty(t, spans)
+	for _, span := range spans {
+		assertProjectReferenceAttribute(t, tt.projectReference, span.snapshot())
+	}
+
+	_, logs := rig.logger.snapshot()
+	for _, entry := range logs {
+		if tt.projectReference != "" {
+			assert.NotContains(t, entry.message, tt.projectReference)
+			assert.NotContains(t, fmt.Sprintf("%#v", entry.fields), tt.projectReference)
+		}
+		if entry.message == "audit trail write failed" {
+			assert.Equal(t, "warn", entry.level)
+			assert.Equal(t, []any{"error", auditErr, "event", workflow.EventWorkflowCompleted}, entry.fields)
+		}
+		if entry.message == "event publish failed" {
+			assert.Equal(t, "warn", entry.level)
+			fields := fieldsToAnyMap(entry.fields)
+			assert.NotEmpty(t, fields["event"])
+			assert.ErrorIs(t, fields["error"].(error), publishErr)
+		}
+	}
+}
+
+func TestSingleOperationPreservesProjectReference(t *testing.T) {
+	for _, tt := range []struct{ name, reference string }{
+		{"configured", " org/β ? ../path "},
+		{"unset", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			wf := &workflow.Workflow{
+				Name: "isolated", Initial: "op",
+				Steps: map[string]*workflow.Step{
+					"op": {Name: "op", Type: workflow.StepTypeOperation, Operation: "sample.run"},
+				},
+			}
+			rig := newFinalizationTestRig(t, wf, false)
+			provider := testmocks.NewMockOperationProvider()
+			provider.AddOperation(&pluginmodel.OperationSchema{Name: "run", PluginName: "sample"})
+			rig.service.SetOperationProvider(provider)
+			rig.service.SetProjectReference(tt.reference)
+			tracer := &correlationTestTracer{}
+			rig.service.SetTracer(tracer)
+
+			ctx := withAttemptCorrelation(t.Context(), attemptCorrelation{attemptID: "caller", projectReference: "other"})
+			_, err := rig.service.ExecuteSingleStep(ctx, wf.Name, wf.Initial, nil, nil)
+			require.NoError(t, err)
+			require.Len(t, rig.store.states, 1)
+			for _, state := range rig.store.states {
+				assert.Equal(t, tt.reference, state.ProjectReference)
+			}
+			spans := tracer.snapshot()
+			require.Len(t, spans, 1)
+			assert.Equal(t, "plugin.rpc", spans[0].name)
+			attributes := spans[0].snapshot()
+			assertProjectReferenceAttribute(t, tt.reference, attributes)
+			assert.NotContains(t, attributes, "attempt_id")
+		})
+	}
+}
+
+func TestNestedExecutionProjectsOriginatingProjectReference(t *testing.T) {
+	const projectReference = " nested/β ? ../origin "
+	parent, child := parentAndChildTestWorkflows()
+	rig := newFinalizationTestRig(t, parent, false, child)
+	store := &childAllocationStore{StateStore: rig.store}
+	tracer := &correlationTestTracer{}
+	rig.service.store = store
+	rig.service.SetProjectReference(projectReference)
+	store.onChildAllocation = func() {
+		rig.service.SetProjectReference("mutated after child snapshot")
+	}
+	rig.service.SetTracer(tracer)
+
+	parentCtx, err := rig.service.RunWithWorkflowAndRunID(context.Background(), parent, nil, "parent-project-reference")
+
+	require.NoError(t, err)
+	require.NotNil(t, parentCtx)
+	require.NotNil(t, store.child)
+	childCtx := store.child
+	assert.Equal(t, projectReference, parentCtx.ProjectReference)
+	assert.Equal(t, projectReference, childCtx.ProjectReference)
+	assert.Equal(t, parentCtx.WorkflowID, childCtx.ParentRunID)
+	assert.NotEqual(t, parentCtx.WorkflowID, childCtx.WorkflowID)
+	assert.NotEqual(t, parentCtx.HistoryRecordID, childCtx.HistoryRecordID)
+
+	rig.trace.mu.Lock()
+	audits := append([]workflow.AuditEvent(nil), rig.trace.auditEvents...)
+	events := append([]*pluginmodel.DomainEvent(nil), rig.trace.domainEvents...)
+	rig.trace.mu.Unlock()
+	childAuditTypes := make(map[string]bool)
+	for _, event := range audits {
+		if event.WorkflowID != childCtx.WorkflowID {
+			continue
+		}
+		childAuditTypes[event.Event] = true
+		assert.Equal(t, childCtx.HistoryRecordID, event.AttemptID)
+		assert.Empty(t, event.ParentAttemptID)
+		assert.Equal(t, projectReference, event.ProjectReference)
+	}
+	assert.True(t, childAuditTypes[workflow.EventWorkflowStarted])
+	assert.True(t, childAuditTypes[workflow.EventWorkflowCompleted])
+
+	childEventTypes := make(map[string]bool)
+	for _, event := range events {
+		if event.Metadata["workflow_id"] != childCtx.WorkflowID {
+			continue
+		}
+		childEventTypes[event.Type] = true
+		assert.Equal(t, childCtx.HistoryRecordID, event.Metadata["attempt_id"])
+		assert.Empty(t, event.Metadata["parent_attempt_id"])
+		assert.Equal(t, projectReference, event.Metadata["project_reference"])
+	}
+	assert.True(t, childEventTypes[workflow.EventWorkflowStarted])
+	assert.True(t, childEventTypes[workflow.EventWorkflowCompleted])
+
+	childSpanCount := 0
+	for _, span := range tracer.snapshot() {
+		attributes := span.snapshot()
+		if attributes["workflow_id"] != childCtx.WorkflowID {
+			continue
+		}
+		childSpanCount++
+		assert.Equal(t, childCtx.HistoryRecordID, attributes["attempt_id"], span.name)
+		assert.NotContains(t, attributes, "parent_attempt_id", span.name)
+		assert.Equal(t, projectReference, attributes["project_reference"], span.name)
+	}
+	assert.Equal(t, 3, childSpanCount)
+}
+
+func assertProjectReferenceMetadata(t *testing.T, want string, metadata map[string]string) {
+	t.Helper()
+	if want == "" {
+		assert.NotContains(t, metadata, "project_reference")
+		return
+	}
+	assert.Equal(t, want, metadata["project_reference"])
+}
+
+func assertProjectReferenceAttribute(t *testing.T, want string, attributes map[string]any) {
+	t.Helper()
+	if want == "" {
+		assert.NotContains(t, attributes, "project_reference")
+		return
+	}
+	assert.Equal(t, want, attributes["project_reference"])
 }

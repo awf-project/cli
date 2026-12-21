@@ -103,6 +103,7 @@ type setupConfig struct {
 	recorder               ports.Recorder
 	recorderFactory        ports.RecorderFactory
 	transcriptDir          string
+	projectReference       string
 	packName               string
 	packResolver           PackWorkflowLoader
 	outputWriters          *OutputWriterPair
@@ -163,6 +164,10 @@ func WithRecorderFactory(f ports.RecorderFactory) SetupOption {
 // for F106 sub-workflow linkage. Paired with WithRecorderFactory.
 func WithTranscriptDir(dir string) SetupOption {
 	return func(c *setupConfig) { c.transcriptDir = dir }
+}
+
+func WithProjectReference(projectReference string) SetupOption {
+	return func(c *setupConfig) { c.projectReference = projectReference }
 }
 
 // WithPackContext sets the pack name and its associated workflow loader.
@@ -306,6 +311,7 @@ func (s *ExecutionSetup) Build(_ context.Context) (*SetupResult, error) {
 	execSvc := NewExecutionServiceWithEvaluator(
 		wfSvc, s.shellExecutor, parallelExec, s.stateStore, s.logger, resolver, historySvc, exprEvaluator,
 	)
+	execSvc.SetProjectReference(cfg.projectReference)
 
 	// Inject XDG paths: use pack-scoped paths when a pack is active.
 	if cfg.packName != "" {

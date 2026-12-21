@@ -20,21 +20,22 @@ const (
 // AuditEvent represents a single audit trail entry for a workflow execution.
 // Two events are emitted per execution: workflow.started and workflow.completed.
 type AuditEvent struct {
-	SchemaVersion   int            `json:"schema_version"`
-	Event           string         `json:"event"`
-	Timestamp       time.Time      `json:"timestamp"`
-	ExecutionID     string         `json:"execution_id"`
-	WorkflowID      string         `json:"workflow_id"`
-	AttemptID       string         `json:"attempt_id"`
-	ParentAttemptID string         `json:"parent_attempt_id,omitempty"`
-	User            string         `json:"user"`
-	WorkflowName    string         `json:"workflow_name"`
-	Inputs          map[string]any `json:"inputs,omitempty"`
-	InputsTruncated bool           `json:"inputs_truncated,omitempty"`
-	Status          string         `json:"status,omitempty"`
-	ExitCode        *int           `json:"exit_code,omitempty"`
-	DurationMs      *int64         `json:"duration_ms,omitempty"`
-	Error           string         `json:"error,omitempty"`
+	SchemaVersion    int            `json:"schema_version"`
+	Event            string         `json:"event"`
+	Timestamp        time.Time      `json:"timestamp"`
+	ExecutionID      string         `json:"execution_id"`
+	WorkflowID       string         `json:"workflow_id"`
+	AttemptID        string         `json:"attempt_id"`
+	ParentAttemptID  string         `json:"parent_attempt_id,omitempty"`
+	ProjectReference string         `json:"project_reference,omitempty"`
+	User             string         `json:"user"`
+	WorkflowName     string         `json:"workflow_name"`
+	Inputs           map[string]any `json:"inputs,omitempty"`
+	InputsTruncated  bool           `json:"inputs_truncated,omitempty"`
+	Status           string         `json:"status,omitempty"`
+	ExitCode         *int           `json:"exit_code,omitempty"`
+	DurationMs       *int64         `json:"duration_ms,omitempty"`
+	Error            string         `json:"error,omitempty"`
 }
 
 // NewStartedEvent creates an audit event for workflow start.
@@ -74,15 +75,16 @@ func newAuditEvent(execCtx *ExecutionContext, name string, timestamp time.Time, 
 		executionID = execCtx.WorkflowID
 	}
 	return AuditEvent{
-		SchemaVersion:   auditSchemaVersion,
-		Event:           name,
-		Timestamp:       timestamp,
-		ExecutionID:     executionID,
-		WorkflowID:      execCtx.WorkflowID,
-		AttemptID:       attemptID,
-		ParentAttemptID: parentID,
-		User:            user,
-		WorkflowName:    execCtx.WorkflowName,
+		SchemaVersion:    auditSchemaVersion,
+		Event:            name,
+		Timestamp:        timestamp,
+		ExecutionID:      executionID,
+		WorkflowID:       execCtx.WorkflowID,
+		AttemptID:        attemptID,
+		ParentAttemptID:  parentID,
+		ProjectReference: execCtx.ProjectReference,
+		User:             user,
+		WorkflowName:     execCtx.WorkflowName,
 	}
 }
 
@@ -97,6 +99,9 @@ func (e AuditEvent) MarshalJSON() ([]byte, error) { //nolint:gocritic // hugePar
 	writeJSONField(&buf, "attempt_id", e.AttemptID, true)
 	if e.ParentAttemptID != "" {
 		writeJSONField(&buf, "parent_attempt_id", e.ParentAttemptID, true)
+	}
+	if e.ProjectReference != "" {
+		writeJSONField(&buf, "project_reference", e.ProjectReference, true)
 	}
 	writeJSONField(&buf, "timestamp", e.Timestamp.Format("2006-01-02T15:04:05.000Z07:00"), true)
 	writeJSONField(&buf, "user", e.User, true)

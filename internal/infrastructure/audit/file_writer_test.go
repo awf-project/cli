@@ -690,6 +690,95 @@ func TestFileAuditTrailWriterConcurrentWritesRemainIndependentJSONLines(t *testi
 	}
 }
 
+func TestFileAuditTrailWriterPreservesOptionalProjectReference(t *testing.T) {
+	tests := []struct {
+		name             string
+		projectReference string
+		wantField        bool
+	}{
+		{name: "configured opaque reference", projectReference: " org/β ? ../path ", wantField: true},
+		{name: "unset reference", wantField: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "audit.jsonl")
+			writer, err := audit.NewFileAuditTrailWriter(path)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = writer.Close() })
+
+			event := newAuditEvent("project-reference-round-trip")
+			event.ProjectReference = tt.projectReference
+			require.NoError(t, writer.Write(context.Background(), &event))
+
+			data, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.LessOrEqual(t, len(data), 4096)
+			record := string(data)
+			assert.Equal(t, 1, strings.Count(record, "\n"))
+			require.True(t, strings.HasSuffix(record, "\n"))
+
+			var persisted workflow.AuditEvent
+			require.NoError(t, json.Unmarshal(data, &persisted))
+			assert.Equal(t, tt.projectReference, persisted.ProjectReference)
+
+			var raw map[string]any
+			require.NoError(t, json.Unmarshal(data, &raw))
+			if tt.wantField {
+				assert.Equal(t, tt.projectReference, raw["project_reference"])
+			} else {
+				assert.NotContains(t, raw, "project_reference")
+			}
+		})
+	}
+}
+
+func TestFileAuditTrailWriterEnforcesProjectReferenceRecordLimit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	writer, err := audit.NewFileAuditTrailWriter(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = writer.Close() })
+
+	exact := eventWithProjectReferenceSerializedSize(t, 4096)
+	exactReference := exact.ProjectReference
+	require.NoError(t, writer.Write(context.Background(), &exact))
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Len(t, data, 4096)
+	require.True(t, strings.HasSuffix(string(data), "\n"))
+	var persisted workflow.AuditEvent
+	require.NoError(t, json.Unmarshal(data, &persisted))
+	assert.Equal(t, exactReference, persisted.ProjectReference)
+
+	over := exact
+	over.ProjectReference += "x"
+	overReference := over.ProjectReference
+	err = writer.Write(context.Background(), &over)
+	require.ErrorIs(t, err, audit.ErrAuditRecordTooLarge)
+	assert.Equal(t, overReference, over.ProjectReference)
+	after, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, data, after)
+
+	truncatedPath := filepath.Join(t.TempDir(), "truncated-input.jsonl")
+	truncatedWriter, err := audit.NewFileAuditTrailWriter(truncatedPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = truncatedWriter.Close() })
+	withInput := newAuditEvent("project-reference-with-large-input")
+	withInput.ProjectReference = "β/opaque/" + strings.Repeat("r", 512)
+	withInput.Inputs = map[string]any{"large": strings.Repeat("secret", 1000)}
+	require.NoError(t, truncatedWriter.Write(context.Background(), &withInput))
+	truncatedData, err := os.ReadFile(truncatedPath)
+	require.NoError(t, err)
+	require.LessOrEqual(t, len(truncatedData), 4096)
+	var truncated workflow.AuditEvent
+	require.NoError(t, json.Unmarshal(truncatedData, &truncated))
+	assert.Equal(t, withInput.ProjectReference, truncated.ProjectReference)
+	assert.True(t, truncated.InputsTruncated)
+	assert.Equal(t, "…", truncated.Inputs["large"])
+	assert.Equal(t, strings.Repeat("secret", 1000), withInput.Inputs["large"])
+}
+
 func TestFileAuditTrailWriterTruncatesLargeTerminalErrors(t *testing.T) {
 	for _, text := range []string{strings.Repeat("failure ", 1000), strings.Repeat("界\n\"", 2000)} {
 		path := filepath.Join(t.TempDir(), "audit.jsonl")
@@ -995,6 +1084,21 @@ func eventWithSerializedSize(t *testing.T, size int) workflow.AuditEvent {
 	}
 	t.Fatalf("could not construct audit event with %d-byte JSONL payload", size)
 	return workflow.AuditEvent{}
+}
+
+func eventWithProjectReferenceSerializedSize(t *testing.T, size int) workflow.AuditEvent {
+	t.Helper()
+	event := newAuditEvent("project-reference-boundary")
+	event.ProjectReference = "β/"
+	data, err := event.MarshalJSON()
+	require.NoError(t, err)
+	padding := size - len(data) - 1
+	require.GreaterOrEqual(t, padding, 0)
+	event.ProjectReference += strings.Repeat("x", padding)
+	data, err = event.MarshalJSON()
+	require.NoError(t, err)
+	require.Equal(t, size, len(data)+1)
+	return event
 }
 
 // Helper: find index of field in JSON string

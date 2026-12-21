@@ -264,7 +264,7 @@ func buildResumeFacade(cmd *cobra.Command, cfg *Config, formatter *ui.Formatter)
 		return nil, cleanup, fmt.Errorf("config error: %w", err)
 	}
 
-	facade, err := resources.build(ctx, cfg, logger, tracer, agentAliases)
+	facade, err := resources.build(ctx, cfg, logger, tracer, agentAliases, projectCfg.ProjectReference)
 	if err != nil {
 		cleanup()
 	}
@@ -314,6 +314,7 @@ func (r *resumeResources) build(
 	logger ports.Logger,
 	tracer ports.Tracer,
 	aliases map[string]agents.Alias,
+	projectReference string,
 ) (ports.WorkflowFacade, error) {
 	historyStore, err := store.NewSQLiteHistoryStore(filepath.Join(cfg.StoragePath, "history.db"))
 	if err != nil {
@@ -335,6 +336,7 @@ func (r *resumeResources) build(
 
 	opts := []application.SetupOption{
 		application.WithAgentAliases(aliases),
+		application.WithProjectReference(projectReference),
 		application.WithHistoryStore(historyStore),
 		application.WithAgentRoleRepository(roles.NewFilesystemAgentRoleRepository(logger)),
 		application.WithUserInputReader(ui.NewStdinInputReader(os.Stdin, os.Stdout)),

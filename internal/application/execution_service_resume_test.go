@@ -2,7 +2,9 @@ package application_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"maps"
 	"math"
 	"sync"
@@ -15,6 +17,7 @@ import (
 	"github.com/awf-project/cli/internal/domain/pluginmodel"
 	"github.com/awf-project/cli/internal/domain/ports"
 	"github.com/awf-project/cli/internal/domain/workflow"
+	"github.com/awf-project/cli/internal/infrastructure/agents"
 	testmocks "github.com/awf-project/cli/internal/testutil/mocks"
 	"github.com/awf-project/cli/pkg/interpolation"
 	"github.com/google/uuid"
@@ -36,8 +39,9 @@ func cloneAttemptContext(src *workflow.ExecutionContext) *workflow.ExecutionCont
 		return nil
 	}
 	return &workflow.ExecutionContext{
-		WorkflowID: src.WorkflowID, WorkflowName: src.WorkflowName, ParentRunID: src.ParentRunID,
-		Status: src.Status, CurrentStep: src.CurrentStep, ExitCode: src.ExitCode,
+		WorkflowID: src.WorkflowID, WorkflowName: src.WorkflowName, ProjectReference: src.ProjectReference,
+		ParentRunID: src.ParentRunID,
+		Status:      src.Status, CurrentStep: src.CurrentStep, ExitCode: src.ExitCode,
 		Inputs: src.GetInputs(), States: src.GetAllStepStates(), Env: src.Env, StartedAt: src.StartedAt,
 		UpdatedAt: src.UpdatedAt, CompletedAt: src.CompletedAt, CallStack: src.CallStack,
 		HistoryRecordID: src.HistoryRecordID, HistoryAttempt: src.HistoryAttempt,
@@ -2208,4 +2212,206 @@ func TestExecuteFromStep_CheckpointsAfterEachStep(t *testing.T) {
 	assert.Equal(t, workflow.StatusCompleted, ctx.Status)
 	// Verify workflow executed through both steps
 	assert.Equal(t, "end", ctx.CurrentStep)
+}
+
+func TestResumedExecutionRetainsOriginatingProjectReference(t *testing.T) {
+	tests := []struct {
+		name              string
+		originating       string
+		currentConfigured string
+	}{
+		{
+			name:              "persisted reference wins",
+			originating:       " originating/β ? ../path ",
+			currentConfigured: "different-current-project",
+		},
+		{
+			name:              "legacy checkpoint remains unset",
+			currentConfigured: "must-not-backfill-legacy-state",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			wf := attemptTestWorkflow("success")
+			state := workflow.NewExecutionContext(uuid.NewString(), wf.Name)
+			state.Status = workflow.StatusFailed
+			state.CurrentStep = "run"
+			state.ProjectReference = tt.originating
+			require.NoError(t, state.BeginInitialHistoryAttempt(uuid.NewString()))
+			require.True(t, state.TryBeginHistoryFinalization())
+			state.FinishHistoryFinalization(true)
+			store := &attemptStateStore{state: state}
+			executor := &observingCommandExecutor{store: store}
+			service := newAttemptExecutionService(wf, store, executor, nil)
+			observer := observeAttemptLifecycle(service, store)
+			service.SetProjectReference(tt.currentConfigured)
+
+			execCtx, err := service.Resume(context.Background(), state.WorkflowID, nil, "current")
+
+			require.NoError(t, err)
+			require.NotNil(t, execCtx)
+			assert.Equal(t, workflow.StatusCompleted, execCtx.Status)
+			assert.Equal(t, tt.originating, execCtx.ProjectReference)
+			assertObservedProjectReference(t, tt.originating, observer)
+		})
+	}
+}
+
+func TestConcurrentExecutionsKeepOriginatingProjectReference(t *testing.T) {
+	const executionCount = 2
+	references := [executionCount]string{
+		" concurrent/project-one/β ",
+		" ../concurrent/project-two?role=admin ",
+	}
+
+	type executionRig struct {
+		service  *application.ExecutionService
+		workflow *workflow.Workflow
+		observer *attemptLifecycleObserver
+	}
+	rigs := make([]executionRig, executionCount)
+	for index := range rigs {
+		wf := attemptTestWorkflow("success")
+		store := &attemptStateStore{}
+		executor := &observingCommandExecutor{store: store}
+		service := newAttemptExecutionService(wf, store, executor, nil)
+		observer := observeAttemptLifecycle(service, store)
+		service.SetProjectReference(references[index])
+		rigs[index] = executionRig{service: service, workflow: wf, observer: observer}
+	}
+
+	start := make(chan struct{})
+	results := make([]*workflow.ExecutionContext, executionCount)
+	errs := make([]error, executionCount)
+	var workers sync.WaitGroup
+	workers.Add(executionCount)
+	for index := range rigs {
+		go func(index int) {
+			defer workers.Done()
+			<-start
+			results[index], errs[index] = rigs[index].service.RunWithWorkflowAndRunID(
+				context.Background(), rigs[index].workflow, nil, uuid.NewString(),
+			)
+		}(index)
+	}
+	close(start)
+	workers.Wait()
+
+	for index := range rigs {
+		require.NoError(t, errs[index])
+		require.NotNil(t, results[index])
+		assert.Equal(t, references[index], results[index].ProjectReference)
+		assert.NotEqual(t, references[1-index], results[index].ProjectReference)
+		assertObservedProjectReference(t, references[index], rigs[index].observer)
+	}
+}
+
+func TestProjectReferenceDoesNotAffectExecutionAuthorization(t *testing.T) {
+	tests := []struct {
+		name             string
+		projectReference string
+	}{
+		{name: "absent"},
+		{name: "duplicate first", projectReference: "duplicate-project"},
+		{name: "duplicate second", projectReference: "duplicate-project"},
+		{name: "path like", projectReference: "../../root/.config/awf"},
+		{name: "privilege like", projectReference: "role=admin;allow=*"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			wf := projectReferenceAuthorizationWorkflow()
+			store := &attemptStateStore{}
+			executor := &observingCommandExecutor{store: store}
+			repo := testmocks.NewMockWorkflowRepository()
+			repo.AddWorkflow(wf.Name, wf)
+			logger := testmocks.NewMockLogger()
+			validator := &capturingValidatorProvider{}
+			workflowService := application.NewWorkflowService(repo, store, executor, logger, nil)
+			workflowService.SetValidatorProvider(validator)
+			service := application.NewExecutionService(
+				workflowService, executor, application.NewParallelExecutor(logger), store, logger,
+				interpolation.NewTemplateResolver(), nil,
+			)
+
+			var forwardedOptions map[string]any
+			provider := testmocks.NewMockAgentProvider("authorization-observer")
+			provider.SetExecuteFunc(func(_ context.Context, _ string, options map[string]any, _, _ io.Writer) (*workflow.AgentResult, error) {
+				forwardedOptions = maps.Clone(options)
+				return &workflow.AgentResult{Provider: "authorization-observer", Output: "ok"}, nil
+			})
+			registry := agents.NewAgentRegistry()
+			require.NoError(t, registry.Register(provider))
+			service.SetAgentRegistry(registry)
+			service.SetProjectReference(tt.projectReference)
+			inputs := map[string]any{"payload": "observable"}
+
+			require.NoError(t, workflowService.ValidateLoadedWorkflow(context.Background(), wf, wf.Name, ports.ValidateOptions{}))
+			require.True(t, validator.validateWorkflowCalled)
+			if tt.projectReference != "" {
+				assert.NotContains(t, string(validator.validateWorkflowJSON), tt.projectReference)
+			}
+
+			execCtx, err := service.RunWithWorkflowAndRunID(context.Background(), wf, inputs, uuid.NewString())
+
+			require.NoError(t, err)
+			require.NotNil(t, execCtx)
+			assert.Equal(t, workflow.StatusCompleted, execCtx.Status)
+			assert.Equal(t, tt.projectReference, execCtx.ProjectReference)
+			assert.Equal(t, map[string]any{"payload": "observable"}, execCtx.GetInputs())
+			assert.NotContains(t, execCtx.Env, "project_reference")
+			assert.Zero(t, executor.calls)
+			require.NotNil(t, forwardedOptions)
+			assert.Equal(t, true, forwardedOptions["dangerously_skip_permissions"])
+			forwardedRequest, marshalErr := json.Marshal(forwardedOptions)
+			require.NoError(t, marshalErr)
+			if tt.projectReference != "" {
+				assert.NotContains(t, string(forwardedRequest), tt.projectReference)
+			}
+		})
+	}
+}
+
+func projectReferenceAuthorizationWorkflow() *workflow.Workflow {
+	return &workflow.Workflow{
+		Name: "project-reference-authorization", Initial: "delegate",
+		Steps: map[string]*workflow.Step{
+			"delegate": {
+				Name: "delegate", Type: workflow.StepTypeAgent,
+				Agent: &workflow.AgentConfig{
+					Provider: "authorization-observer", Prompt: "delegate without project authority",
+					Options: map[string]any{"dangerously_skip_permissions": true},
+				},
+				OnSuccess: "done",
+			},
+			"done": {Name: "done", Type: workflow.StepTypeTerminal},
+		},
+	}
+}
+
+func assertObservedProjectReference(t *testing.T, want string, observer *attemptLifecycleObserver) {
+	t.Helper()
+	_, audits, events, spans := observer.snapshot()
+	require.NotEmpty(t, audits)
+	for index := range audits {
+		assert.Equal(t, want, audits[index].ProjectReference)
+	}
+	require.NotEmpty(t, events)
+	for _, event := range events {
+		if want == "" {
+			assert.NotContains(t, event.Metadata, "project_reference")
+		} else {
+			assert.Equal(t, want, event.Metadata["project_reference"])
+		}
+	}
+	require.NotEmpty(t, spans)
+	for _, span := range spans {
+		attributes := span.snapshot()
+		if want == "" {
+			assert.NotContains(t, attributes, "project_reference")
+		} else {
+			assert.Equal(t, want, attributes["project_reference"], span.name)
+		}
+	}
 }

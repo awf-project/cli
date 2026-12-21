@@ -2,6 +2,9 @@ package cli
 
 import (
 	"bytes"
+	"context"
+	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -11,8 +14,12 @@ import (
 	"github.com/awf-project/cli/internal/application"
 	"github.com/awf-project/cli/internal/domain/ports"
 	"github.com/awf-project/cli/internal/domain/workflow"
+	infraconfig "github.com/awf-project/cli/internal/infrastructure/config"
 	"github.com/awf-project/cli/internal/infrastructure/repository"
+	"github.com/awf-project/cli/internal/infrastructure/store"
 	"github.com/awf-project/cli/internal/interfaces/cli/ui"
+	testmocks "github.com/awf-project/cli/internal/testutil/mocks"
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -32,6 +39,196 @@ func setupConfigTestDir(t *testing.T) string {
 	t.Setenv("AWF_CONFIG_PATH", filepath.Join(tmpDir, ".awf", "config.yaml"))
 
 	return tmpDir
+}
+
+const testProjectReference = " org/β ? ../path "
+
+func TestRunSetupPropagatesProjectReference(t *testing.T) {
+	t.Run("shared execution setup preserves configured and missing values", testRunReferenceForwarding)
+	t.Run("interactive execution persists configured value", testInteractiveReferencePersistence)
+	t.Run("malformed configuration preserves each run path error contract", testRunMalformedConfig)
+	t.Run("dry run remains free of execution output infrastructure", testDryRunOutputIsolation)
+}
+
+func testRunReferenceForwarding(t *testing.T) {
+	tests := []struct {
+		name          string
+		configContent string
+		writeConfig   bool
+		want          string
+	}{
+		{name: "configured opaque value", configContent: "project_reference: \" org/β ? ../path \"\n", writeConfig: true, want: testProjectReference},
+		{name: "missing configuration remains unset"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			configPath := filepath.Join(root, "config.yaml")
+			if tt.writeConfig {
+				require.NoError(t, os.WriteFile(configPath, []byte(tt.configContent), 0o600))
+			}
+			t.Setenv("AWF_CONFIG_PATH", configPath)
+
+			logger := testmocks.NewMockLogger()
+			projectCfg, err := loadProjectConfig(logger)
+			require.NoError(t, err)
+
+			cfg := DefaultConfig()
+			cfg.StoragePath = filepath.Join(root, "storage")
+			require.NoError(t, os.MkdirAll(cfg.StoragePath, 0o700))
+			setup, err := openRunSetup(t.Context(), cfg, logger, false)
+			require.NoError(t, err)
+			defer setup.cleanup()
+
+			repo := testmocks.NewMockWorkflowRepository()
+			wf := &workflow.Workflow{
+				Name:    "project-reference-run",
+				Initial: "done",
+				Steps: map[string]*workflow.Step{
+					"done": {Name: "done", Type: workflow.StepTypeTerminal},
+				},
+			}
+			repo.AddWorkflow(wf.Name, wf)
+			auditWriter := testmocks.NewMockAuditTrailWriter()
+			result, err := setup.build(
+				t.Context(), projectCfg, "", repo, testmocks.NewMockStateStore(),
+				testmocks.NewMockCommandExecutor(), application.WithAuditWriter(auditWriter),
+			)
+			require.NoError(t, err)
+			t.Cleanup(result.Cleanup)
+
+			_, err = result.ExecService.RunWithWorkflowAndRunID(t.Context(), wf, nil, "project-reference-run")
+			require.NoError(t, err)
+			events := auditWriter.GetEvents()
+			require.NotEmpty(t, events)
+			for index := range events {
+				assert.Equal(t, tt.want, events[index].ProjectReference)
+			}
+			assert.NotContains(t, fmt.Sprint(logger.GetMessages()), testProjectReference)
+		})
+	}
+}
+
+func testInteractiveReferencePersistence(t *testing.T) {
+	cfg, cmd, output := setupProjectReferencePreview(t)
+	require.NoError(t, runInteractive(cmd, cfg, "reference-preview", nil, nil, true))
+
+	stateStore := store.NewJSONStore(filepath.Join(cfg.StoragePath, "states"))
+	workflowIDs, err := stateStore.List(t.Context())
+	require.NoError(t, err)
+	require.Len(t, workflowIDs, 1)
+	persisted, err := stateStore.Load(t.Context(), workflowIDs[0])
+	require.NoError(t, err)
+	require.NotNil(t, persisted)
+	assert.Equal(t, testProjectReference, persisted.ProjectReference)
+	assert.NotContains(t, output.String(), testProjectReference)
+}
+
+func testRunMalformedConfig(t *testing.T) {
+	tests := []struct {
+		name        string
+		invoke      func(*cobra.Command, *Config) error
+		writesError bool
+	}{
+		{name: "fresh", invoke: func(cmd *cobra.Command, cfg *Config) error {
+			return runWorkflow(cmd, cfg, "never-loaded", nil, true, "")
+		}},
+		{name: "targeted single step", invoke: func(cmd *cobra.Command, cfg *Config) error {
+			return runSingleStep(cmd, cfg, "never-loaded", "work", nil, nil, true)
+		}},
+		{name: "dry run", invoke: func(cmd *cobra.Command, cfg *Config) error {
+			return runDryRun(cmd, cfg, "never-loaded", nil, true)
+		}},
+		{name: "interactive", writesError: true, invoke: func(cmd *cobra.Command, cfg *Config) error {
+			return runInteractive(cmd, cfg, "never-loaded", nil, nil, true)
+		}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			configPath := filepath.Join(root, "config.yaml")
+			require.NoError(t, os.WriteFile(configPath, []byte("project_reference: \""+testProjectReference+"\"\nbroken: [\n"), 0o600))
+			t.Setenv("AWF_CONFIG_PATH", configPath)
+			t.Setenv("AWF_WORKFLOWS_PATH", filepath.Join(root, "workflows"))
+
+			cfg := DefaultConfig()
+			cfg.StoragePath = filepath.Join(root, "storage")
+			commandExecutor := testmocks.NewMockCommandExecutor()
+			commandExecutor.SetCommandResult("", &ports.CommandResult{})
+			cfg.CommandExecutor = commandExecutor
+			stdout := new(bytes.Buffer)
+			stderr := new(bytes.Buffer)
+			cmd := &cobra.Command{}
+			cmd.SetContext(context.Background())
+			cmd.SetOut(stdout)
+			cmd.SetErr(stderr)
+
+			err := tt.invoke(cmd, cfg)
+			require.Error(t, err)
+			assert.True(t, strings.HasPrefix(err.Error(), "config error: "), err.Error())
+			var configErr *infraconfig.ConfigError
+			require.ErrorAs(t, err, &configErr)
+			assert.NotContains(t, stdout.String()+stderr.String(), testProjectReference)
+
+			if tt.writesError {
+				var commandErr *exitError
+				require.ErrorAs(t, err, &commandErr)
+				assert.True(t, commandErr.Handled())
+				assert.Equal(t, categorizeError(configErr), commandErr.ExitCode())
+				assert.Equal(t, ExitExecution, commandErr.ExitCode())
+				assert.Equal(t, 1, strings.Count(stderr.String(), "config error:"))
+				assert.ErrorIs(t, commandErr, configErr)
+			} else {
+				var commandErr *exitError
+				assert.False(t, errors.As(err, &commandErr))
+				assert.Empty(t, stderr.String())
+			}
+		})
+	}
+}
+
+func setupProjectReferencePreview(t *testing.T) (*Config, *cobra.Command, *bytes.Buffer) {
+	t.Helper()
+	root := t.TempDir()
+	workflowDir := filepath.Join(root, "workflows")
+	require.NoError(t, os.MkdirAll(workflowDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(workflowDir, "reference-preview.yaml"), []byte(`name: reference-preview
+version: "1.0.0"
+states:
+  initial: done
+  done:
+    type: terminal
+`), 0o600))
+	configPath := filepath.Join(root, "config.yaml")
+	require.NoError(t, os.WriteFile(configPath, []byte("project_reference: \""+testProjectReference+"\"\n"), 0o600))
+	t.Setenv("AWF_CONFIG_PATH", configPath)
+	t.Setenv("AWF_WORKFLOWS_PATH", workflowDir)
+
+	cfg := DefaultConfig()
+	cfg.StoragePath = filepath.Join(root, "storage")
+	output := new(bytes.Buffer)
+	cmd := &cobra.Command{}
+	cmd.SetContext(t.Context())
+	cmd.SetOut(output)
+	cmd.SetErr(output)
+
+	return cfg, cmd, output
+}
+
+func testDryRunOutputIsolation(t *testing.T) {
+	cfg, cmd, output := setupProjectReferencePreview(t)
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	t.Setenv("AWF_AUDIT_LOG", auditPath)
+	require.NoError(t, runDryRun(cmd, cfg, "reference-preview", nil, true))
+	assert.NotContains(t, output.String(), testProjectReference)
+	_, auditErr := os.Stat(auditPath)
+	assert.True(t, os.IsNotExist(auditErr), "dry run created audit output: %v", auditErr)
+	_, historyErr := os.Stat(filepath.Join(cfg.StoragePath, "history.db"))
+	assert.True(t, os.IsNotExist(historyErr), "dry run created execution history: %v", historyErr)
+	_, transcriptErr := os.Stat(filepath.Join(cfg.StoragePath, "transcripts"))
+	assert.True(t, os.IsNotExist(transcriptErr), "dry run created transcripts: %v", transcriptErr)
 }
 
 func TestCategorizeError(t *testing.T) {

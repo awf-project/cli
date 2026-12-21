@@ -9,9 +9,10 @@ import (
 )
 
 type attemptCorrelation struct {
-	workflowID      string
-	attemptID       string
-	parentAttemptID string
+	workflowID       string
+	attemptID        string
+	parentAttemptID  string
+	projectReference string
 }
 
 type attemptCorrelationContextKey struct{}
@@ -21,9 +22,10 @@ var newAttemptID = uuid.NewString
 func attemptCorrelationFromExecutionContext(execCtx *workflow.ExecutionContext) attemptCorrelation {
 	attemptID, _, parentAttemptID, _ := execCtx.GetHistoryAttempt()
 	return attemptCorrelation{
-		workflowID:      execCtx.WorkflowID,
-		attemptID:       attemptID,
-		parentAttemptID: parentAttemptID,
+		workflowID:       execCtx.WorkflowID,
+		attemptID:        attemptID,
+		parentAttemptID:  parentAttemptID,
+		projectReference: execCtx.ProjectReference,
 	}
 }
 
@@ -53,13 +55,16 @@ func attemptCorrelationForExecution(ctx context.Context, execCtx *workflow.Execu
 }
 
 func mergeAttemptCorrelationMetadata(metadata map[string]string, correlation attemptCorrelation) map[string]string {
-	merged := make(map[string]string, len(metadata)+3)
+	merged := make(map[string]string, len(metadata)+4)
 	for key, value := range metadata {
 		merged[key] = value
 	}
 	merged["workflow_id"] = correlation.workflowID
 	merged["attempt_id"] = correlation.attemptID
 	merged["parent_attempt_id"] = correlation.parentAttemptID
+	if correlation.projectReference != "" {
+		merged["project_reference"] = correlation.projectReference
+	}
 	return merged
 }
 
@@ -67,6 +72,7 @@ func mergeAttemptCorrelationAuditEvent(event *workflow.AuditEvent, correlation a
 	event.WorkflowID = correlation.workflowID
 	event.AttemptID = correlation.attemptID
 	event.ParentAttemptID = correlation.parentAttemptID
+	event.ProjectReference = correlation.projectReference
 }
 
 func applyAttemptCorrelationToSpan(span ports.Span, correlation attemptCorrelation) {
@@ -74,5 +80,12 @@ func applyAttemptCorrelationToSpan(span ports.Span, correlation attemptCorrelati
 	span.SetAttribute("attempt_id", correlation.attemptID)
 	if correlation.parentAttemptID != "" {
 		span.SetAttribute("parent_attempt_id", correlation.parentAttemptID)
+	}
+	applyProjectReferenceToSpan(span, correlation.projectReference)
+}
+
+func applyProjectReferenceToSpan(span ports.Span, reference string) {
+	if reference != "" {
+		span.SetAttribute("project_reference", reference)
 	}
 }

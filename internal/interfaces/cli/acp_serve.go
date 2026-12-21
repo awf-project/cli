@@ -99,12 +99,14 @@ func runACPServe(ctx context.Context, _ Deps, configPath string) error {
 	// Project config is best-effort for a long-running server (missing/invalid config must
 	// not prevent serving). Notification defaults remain empty when it cannot be loaded.
 	notifyBackend := ""
+	projectReference := ""
 	projectCfg, projErr := loadProjectConfig(logger)
 	if projErr != nil {
 		logger.Warn("acp-serve: project config not loaded, using defaults", "error", projErr)
 		projectCfg = nil
 	} else if projectCfg != nil {
 		notifyBackend = projectCfg.Notify.DefaultBackend
+		projectReference = projectCfg.ProjectReference
 	}
 	// Agent aliases are best-effort too: a broken alias file is reported and the server starts without aliases.
 	agentAliases, aliasErr := agents.LoadAliases(projectCfg)
@@ -137,6 +139,7 @@ func runACPServe(ctx context.Context, _ Deps, configPath string) error {
 	baseOpts := []application.SetupOption{
 		application.WithAgentAliases(agentAliases),
 		application.WithNotifyConfig(application.NotifyConfig{DefaultBackend: notifyBackend}),
+		application.WithProjectReference(projectReference),
 		application.WithTemplatePaths([]string{".awf/templates", filepath.Join(appCfg.StoragePath, "templates")}),
 		application.WithTracer(ports.NopTracer{}),
 		application.WithAgentRoleRepository(roles.NewFilesystemAgentRoleRepository(logger)),
