@@ -82,10 +82,7 @@ func (p *OpenCodeProvider) Execute(ctx context.Context, prompt string, options m
 	// leaving NDJSON in state.Output breaks any downstream JSON post-processing.
 	if extracted, found := p.extractOpenCodeAssistantText(rawOutput); found {
 		result.Output = extracted
-		if result.TokensEstimated {
-			tokens, _ := p.base.tokenizer.CountTokens(extracted) //nolint:errcheck // ApproximationTokenizer never errors with a valid ratio
-			result.Tokens = tokens
-		}
+		p.base.recountAgentTokenUsage(result, extracted)
 	}
 
 	userFormat, _ := getStringOption(options, "output_format")

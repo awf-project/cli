@@ -83,14 +83,36 @@ type chatChoice struct {
 }
 
 type chatUsage struct {
-	PromptTokens     int `json:"prompt_tokens"`
-	CompletionTokens int `json:"completion_tokens"`
-	TotalTokens      int `json:"total_tokens"`
+	PromptTokens        *int                     `json:"prompt_tokens"`
+	CompletionTokens    *int                     `json:"completion_tokens"`
+	TotalTokens         *int                     `json:"total_tokens"`
+	PromptTokensDetails *chatPromptTokensDetails `json:"prompt_tokens_details"`
+}
+
+type chatPromptTokensDetails struct {
+	CachedTokens *int `json:"cached_tokens"`
 }
 
 type chatCompletionsResponse struct {
 	Choices []chatChoice `json:"choices"`
-	Usage   chatUsage    `json:"usage"`
+	Usage   *chatUsage   `json:"usage"`
+	Model   string       `json:"model"`
+}
+
+func (r *chatCompletionsResponse) tokenUsage() workflow.TokenUsage {
+	if r.Usage == nil {
+		return workflow.TokenUsage{}
+	}
+
+	usage := workflow.TokenUsage{
+		Input:  r.Usage.PromptTokens,
+		Output: r.Usage.CompletionTokens,
+		Total:  r.Usage.TotalTokens,
+	}
+	if r.Usage.PromptTokensDetails != nil {
+		usage.CachedInput = r.Usage.PromptTokensDetails.CachedTokens
+	}
+	return usage
 }
 
 type parsedOptions struct {
@@ -223,8 +245,12 @@ func (p *OpenAICompatibleProvider) Execute(ctx context.Context, prompt string, o
 	}
 
 	result.Output = loopResult.output
-	result.Tokens = loopResult.totalTokens
-	result.TokensEstimated = false
+	result.Usage = loopResult.usage
+	result.Model = loopResult.model
+	if loopResult.usage.Total != nil {
+		result.Tokens = *loopResult.usage.Total
+	}
+	result.TokensEstimated = loopResult.usage.Estimated
 	result.CompletedAt = time.Now()
 
 	if outputFormat, ok := options["output_format"]; ok && outputFormat == "json" {
@@ -240,9 +266,10 @@ func (p *OpenAICompatibleProvider) Execute(ctx context.Context, prompt string, o
 // toolCallLoopResult holds the outcome of a runToolCallLoop execution.
 type toolCallLoopResult struct {
 	output       string
-	totalTokens  int
-	inputTokens  int // prompt tokens from the final (stop) response
-	outputTokens int // completion tokens from the final (stop) response
+	inputTokens  int // merged prompt tokens for the logical call
+	outputTokens int // merged completion tokens for the logical call
+	usage        workflow.TokenUsage
+	model        string
 }
 
 // runToolCallLoop executes the multi-turn POST → tool_calls → POST loop until
@@ -259,7 +286,8 @@ func (p *OpenAICompatibleProvider) runToolCallLoop(
 	toolChoice string,
 	stdout io.Writer,
 ) (toolCallLoopResult, error) {
-	var res toolCallLoopResult
+	res := toolCallLoopResult{model: opts.model}
+	var usageParts []workflow.TokenUsage
 
 	// Multi-turn loop: POST → handle tool_calls → POST again, up to maxToolCallIterations.
 	for iter := range maxToolCallIterations {
@@ -273,61 +301,44 @@ func (p *OpenAICompatibleProvider) runToolCallLoop(
 		}
 
 		choice := resp.Choices[0]
-		res.totalTokens += resp.Usage.TotalTokens
+		usageParts = append(usageParts, resp.tokenUsage())
+		res.usage = workflow.MergeTokenUsage(usageParts...)
+		if resp.Model != "" {
+			res.model = resp.Model
+		}
+		if res.usage.Input != nil {
+			res.inputTokens = *res.usage.Input
+		}
+		if res.usage.Output != nil {
+			res.outputTokens = *res.usage.Output
+		}
 
-		switch choice.FinishReason {
-		case "stop", "":
-			// Normal completion — return the assistant content.
+		if choice.FinishReason != "tool_calls" {
 			res.output = choice.Message.Content
-			res.inputTokens = resp.Usage.PromptTokens
-			res.outputTokens = resp.Usage.CompletionTokens
 			p.writeDisplayOutput(stdout, res.output)
 			return res, nil
+		}
 
-		case "tool_calls":
-			// Infinite-loop guard: finish_reason is tool_calls but no tool calls emitted.
-			if len(choice.Message.ToolCalls) == 0 {
-				return res, domerrors.NewUserError(
-					domerrors.ErrorCodeUserMCPProxyInfiniteLoopGuard,
-					"openai_compatible: finish_reason=tool_calls but no tool_calls in response (infinite loop guard)",
-					map[string]any{"iteration": iter},
-					nil,
-				)
+		if len(choice.Message.ToolCalls) == 0 {
+			return res, domerrors.NewUserError(
+				domerrors.ErrorCodeUserMCPProxyInfiniteLoopGuard,
+				"openai_compatible: finish_reason=tool_calls but no tool_calls in response (infinite loop guard)",
+				map[string]any{"iteration": iter},
+				nil,
+			)
+		}
+
+		messages = append(messages, choice.Message)
+		for _, tc := range choice.Message.ToolCalls {
+			toolResult, callToolErr := p.dispatchToolCall(ctx, tc)
+			messages = append(messages, chatMessage{
+				Role:       "tool",
+				Content:    toolResult,
+				ToolCallID: tc.ID,
+			})
+			if callToolErr != nil {
+				_ = callToolErr //nolint:errcheck // tool error is surfaced to the model via the tool result message
 			}
-
-			// Append the assistant turn (with tool_calls) to the message history.
-			messages = append(messages, choice.Message)
-
-			// Dispatch each tool call and append the tool result message.
-			for _, tc := range choice.Message.ToolCalls {
-				toolResult, callToolErr := p.dispatchToolCall(ctx, tc)
-				messages = append(messages, chatMessage{
-					Role:       "tool",
-					Content:    toolResult,
-					ToolCallID: tc.ID,
-				})
-				if callToolErr != nil {
-					// Log but continue — tool error is conveyed via content.
-					_ = callToolErr //nolint:errcheck // tool error is surfaced to the model via the tool result message
-				}
-			}
-			// Loop: POST with updated history.
-
-		case "length":
-			// Context-length truncation — return what we have with a note.
-			res.output = choice.Message.Content
-			res.inputTokens = resp.Usage.PromptTokens
-			res.outputTokens = resp.Usage.CompletionTokens
-			p.writeDisplayOutput(stdout, res.output)
-			return res, nil
-
-		default:
-			// Unknown finish_reason — treat as completion.
-			res.output = choice.Message.Content
-			res.inputTokens = resp.Usage.PromptTokens
-			res.outputTokens = resp.Usage.CompletionTokens
-			p.writeDisplayOutput(stdout, res.output)
-			return res, nil
 		}
 	}
 
@@ -537,10 +548,18 @@ func (p *OpenAICompatibleProvider) ExecuteConversation(ctx context.Context, stat
 
 	result.Output = loopResult.output
 	result.State = newState
-	result.TokensInput = loopResult.inputTokens
-	result.TokensOutput = loopResult.outputTokens
-	result.TokensTotal = loopResult.totalTokens
-	result.TokensEstimated = false
+	result.Usage = loopResult.usage
+	result.Model = loopResult.model
+	if loopResult.usage.Input != nil {
+		result.TokensInput = *loopResult.usage.Input
+	}
+	if loopResult.usage.Output != nil {
+		result.TokensOutput = *loopResult.usage.Output
+	}
+	if loopResult.usage.Total != nil {
+		result.TokensTotal = *loopResult.usage.Total
+	}
+	result.TokensEstimated = loopResult.usage.Estimated
 	result.CompletedAt = time.Now()
 
 	return result, nil

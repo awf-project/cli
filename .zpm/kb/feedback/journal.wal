@@ -134,3 +134,11 @@
 {"ts":1797869410,"op":"assert","clause":"trigger('test_public_retry_telemetry_correlation','',project)"}
 {"ts":1797907551,"op":"assert","clause":"rule('avoid_copying_workflow_errors_into_otel_status',pitfall,'Never copy workflow error text into OpenTelemetry span status descriptions; translate domain failure status to codes.Error while preserving error details through the established audit and workflow channels.',high,'implement')"}
 {"ts":1797907551,"op":"assert","clause":"trigger('avoid_copying_workflow_errors_into_otel_status','',project)"}
+{"ts":1797966544,"op":"assert","clause":"rule('preserve_token_usage_presence_semantics',pitfall,'Always distinguish missing, explicit-zero, and positive token usage fields; merge only fields known to be present.',high,'implement')"}
+{"ts":1797966544,"op":"assert","clause":"trigger('preserve_token_usage_presence_semantics','',project)"}
+{"ts":1797966544,"op":"assert","clause":"rule('preserve_detailed_usage_through_agent_results',architecture,'Always carry canonical detailed token usage through ordinary and conversation agent results while retaining the legacy aggregate total.',high,'implement')"}
+{"ts":1797966544,"op":"assert","clause":"trigger('preserve_detailed_usage_through_agent_results','',project)"}
+{"ts":1797966545,"op":"assert","clause":"rule('mark_estimated_cli_token_usage',pitfall,'Always mark CLI-provider tokenizer-derived usage as estimated and synchronize the estimate across ordinary results, conversation results, and telemetry.',high,'implement')"}
+{"ts":1797966545,"op":"assert","clause":"trigger('mark_estimated_cli_token_usage','',project)"}
+{"ts":1797966545,"op":"assert","clause":"rule('project_agent_usage_telemetry_consistently',architecture,'Always project step identity, effective model, detailed token counts, estimation status, and known-total compatibility together in agent call telemetry.',high,'implement')"}
+{"ts":1797966545,"op":"assert","clause":"trigger('project_agent_usage_telemetry_consistently','',project)"}

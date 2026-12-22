@@ -79,10 +79,7 @@ func (p *CodexProvider) Execute(ctx context.Context, prompt string, options map[
 				result.Response = jsonResp
 			}
 		}
-		if result.TokensEstimated {
-			tokens, _ := p.base.tokenizer.CountTokens(extracted) //nolint:errcheck // ApproximationTokenizer never errors with a valid ratio
-			result.Tokens = tokens
-		}
+		p.base.recountAgentTokenUsage(result, extracted)
 	}
 
 	return result, err
@@ -101,11 +98,7 @@ func (p *CodexProvider) ExecuteConversation(ctx context.Context, state *workflow
 		// an empty assistant_message leaves inflated TokensOutput/TokensTotal and a turn whose
 		// Content still holds the raw NDJSON, violating the turn.Content == Output invariant.
 		result.Output = text
-		if result.TokensEstimated {
-			tokens, _ := p.base.tokenizer.CountTokens(text) //nolint:errcheck // ApproximationTokenizer never errors with a valid ratio
-			result.TokensOutput = tokens
-			result.TokensTotal = result.TokensInput + tokens
-		}
+		p.base.recountConversationTokenUsage(result, text)
 		if result.State != nil {
 			if n := len(result.State.Turns); n > 0 {
 				if last := &result.State.Turns[n-1]; last.Role == workflow.TurnRoleAssistant {

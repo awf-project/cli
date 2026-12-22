@@ -126,6 +126,7 @@ type AgentResult struct {
 	Response        map[string]any // parsed JSON response (if applicable)
 	Tokens          int            // token usage (if reported by provider)
 	TokensEstimated bool           // true if Tokens is an estimation, false if actual count
+	Usage           TokenUsage     // detailed token usage; nil counts are absent and explicit zero counts remain present
 	CostUSD         *float64       // what the provider charged for this execution, in USD (nil when unreported)
 	Model           string         // model the provider ran the execution with (empty when unreported)
 	Error           error          // execution error, if any

@@ -248,11 +248,7 @@ func (b *baseCLIProvider) applyStreamFilter(ctx context.Context, stdout io.Write
 
 func (b *baseCLIProvider) applyConversationAssistantOutput(result *workflow.ConversationResult, output string) {
 	result.Output = output
-	if result.TokensEstimated {
-		tokens, _ := b.tokenizer.CountTokens(output) //nolint:errcheck // ApproximationTokenizer never errors with a valid ratio
-		result.TokensOutput = tokens
-		result.TokensTotal = result.TokensInput + tokens
-	}
+	tokensUpdated := b.recountConversationTokenUsage(result, output)
 	if result.State == nil || len(result.State.Turns) == 0 {
 		return
 	}
@@ -261,8 +257,61 @@ func (b *baseCLIProvider) applyConversationAssistantOutput(result *workflow.Conv
 		return
 	}
 	lastTurn.Content = output
-	if result.TokensEstimated {
+	if tokensUpdated {
 		lastTurn.Tokens = result.TokensOutput
+	}
+}
+
+func (b *baseCLIProvider) recountAgentTokenUsage(result *workflow.AgentResult, output string) {
+	if !result.TokensEstimated {
+		return
+	}
+
+	tokens, err := b.tokenizer.CountTokens(output)
+	if err != nil {
+		result.Usage = workflow.TokenUsage{}
+		result.TokensEstimated = false
+		return
+	}
+	syncAgentTokenUsage(result, tokens, result.TokensEstimated)
+}
+
+func (b *baseCLIProvider) recountConversationTokenUsage(result *workflow.ConversationResult, output string) bool {
+	if !result.TokensEstimated || result.Usage.Input == nil {
+		return false
+	}
+
+	tokens, err := b.tokenizer.CountTokens(output)
+	if err != nil {
+		result.Usage = workflow.TokenUsage{}
+		result.TokensEstimated = false
+		return false
+	}
+	syncConversationTokenUsage(result, *result.Usage.Input, tokens, result.TokensEstimated)
+	return true
+}
+
+func syncAgentTokenUsage(result *workflow.AgentResult, outputTokens int, estimated bool) {
+	result.Tokens = outputTokens
+	result.TokensEstimated = estimated
+	result.Usage = workflow.TokenUsage{
+		Output:    &outputTokens,
+		Total:     &outputTokens,
+		Estimated: estimated,
+	}
+}
+
+func syncConversationTokenUsage(result *workflow.ConversationResult, inputTokens, outputTokens int, estimated bool) {
+	totalTokens := inputTokens + outputTokens
+	result.TokensInput = inputTokens
+	result.TokensOutput = outputTokens
+	result.TokensTotal = totalTokens
+	result.TokensEstimated = estimated
+	result.Usage = workflow.TokenUsage{
+		Input:     &inputTokens,
+		Output:    &outputTokens,
+		Total:     &totalTokens,
+		Estimated: estimated,
 	}
 }
 
@@ -354,21 +403,24 @@ func (b *baseCLIProvider) execute(ctx context.Context, prompt string, options ma
 			shouldEstimate = false
 		}
 	}
+	var tokenCountErr error
 	if shouldEstimate {
-		outputTokens, _ = b.tokenizer.CountTokens(outputStr) //nolint:errcheck // ApproximationTokenizer never errors with a valid ratio
+		outputTokens, tokenCountErr = b.tokenizer.CountTokens(outputStr)
 	}
 
 	result := &workflow.AgentResult{
-		Provider:        b.name,
-		Output:          outputStr,
-		RawOutput:       rawOutput,
-		DisplayOutput:   displayOutput,
-		StartedAt:       startedAt,
-		CompletedAt:     completedAt,
-		Tokens:          outputTokens,
-		TokensEstimated: shouldEstimate && b.tokenizer.IsEstimate(),
-		CostUSD:         costUSD,
-		Model:           model,
+		Provider:      b.name,
+		Output:        outputStr,
+		RawOutput:     rawOutput,
+		DisplayOutput: displayOutput,
+		StartedAt:     startedAt,
+		CompletedAt:   completedAt,
+		Tokens:        outputTokens,
+		CostUSD:       costUSD,
+		Model:         model,
+	}
+	if shouldEstimate && tokenCountErr == nil {
+		syncAgentTokenUsage(result, outputTokens, b.tokenizer.IsEstimate())
 	}
 
 	if commandErr != nil {
@@ -488,8 +540,9 @@ func (b *baseCLIProvider) executeConversation(ctx context.Context, state *workfl
 			shouldEstimate = false
 		}
 	}
+	var assistantTokenErr error
 	if shouldEstimate {
-		assistantTokens, _ = b.tokenizer.CountTokens(outputStr) //nolint:errcheck // ApproximationTokenizer never errors with a valid ratio
+		assistantTokens, assistantTokenErr = b.tokenizer.CountTokens(outputStr)
 	}
 	assistantTurn.Tokens = assistantTokens
 
@@ -503,13 +556,14 @@ func (b *baseCLIProvider) executeConversation(ctx context.Context, state *workfl
 	}
 	workingState.SessionID = sessionID
 
+	var inputTokenErr error
 	if shouldEstimate {
 		limit := len(workingState.Turns) - 1
 		turnContents := make([]string, 0, limit)
 		for _, t := range workingState.Turns[0:limit] {
 			turnContents = append(turnContents, t.Content)
 		}
-		inputTokens, _ = b.tokenizer.CountTurnsTokens(turnContents) //nolint:errcheck // ApproximationTokenizer never errors with a valid ratio
+		inputTokens, inputTokenErr = b.tokenizer.CountTurnsTokens(turnContents)
 	}
 
 	var displayOutput string
@@ -518,19 +572,21 @@ func (b *baseCLIProvider) executeConversation(ctx context.Context, state *workfl
 	}
 
 	result := &workflow.ConversationResult{
-		Provider:        b.name,
-		State:           workingState,
-		Output:          outputStr,
-		RawOutput:       rawOutput,
-		DisplayOutput:   displayOutput,
-		TokensInput:     inputTokens,
-		TokensOutput:    assistantTurn.Tokens,
-		TokensTotal:     inputTokens + assistantTurn.Tokens,
-		TokensEstimated: shouldEstimate && b.tokenizer.IsEstimate(),
-		CostUSD:         costUSD,
-		Model:           model,
-		StartedAt:       startedAt,
-		CompletedAt:     completedAt,
+		Provider:      b.name,
+		State:         workingState,
+		Output:        outputStr,
+		RawOutput:     rawOutput,
+		DisplayOutput: displayOutput,
+		TokensInput:   inputTokens,
+		TokensOutput:  assistantTurn.Tokens,
+		TokensTotal:   inputTokens + assistantTurn.Tokens,
+		CostUSD:       costUSD,
+		Model:         model,
+		StartedAt:     startedAt,
+		CompletedAt:   completedAt,
+	}
+	if shouldEstimate && assistantTokenErr == nil && inputTokenErr == nil {
+		syncConversationTokenUsage(result, inputTokens, assistantTurn.Tokens, b.tokenizer.IsEstimate())
 	}
 
 	if commandErr != nil {

@@ -73,10 +73,7 @@ func (p *MistralVibeProvider) Execute(ctx context.Context, prompt string, option
 	} else {
 		output = extractMistralVibeTextContent(rawOutput)
 	}
-	if result.TokensEstimated {
-		tokens, _ := p.base.tokenizer.CountTokens(output) //nolint:errcheck // ApproximationTokenizer never errors with a valid ratio
-		result.Tokens = tokens
-	}
+	p.base.recountAgentTokenUsage(result, output)
 
 	result.Output = strings.TrimSpace(output)
 	return result, err
@@ -100,11 +97,8 @@ func (p *MistralVibeProvider) ExecuteConversation(ctx context.Context, state *wo
 	}
 
 	lastTurn.Content = output
-	if result.TokensEstimated {
-		tokens, _ := p.base.tokenizer.CountTokens(output) //nolint:errcheck // ApproximationTokenizer never errors with a valid ratio
-		lastTurn.Tokens = tokens
-		result.TokensOutput = tokens
-		result.TokensTotal = result.TokensInput + tokens
+	if p.base.recountConversationTokenUsage(result, output) {
+		lastTurn.Tokens = result.TokensOutput
 	}
 	return result, err
 }
