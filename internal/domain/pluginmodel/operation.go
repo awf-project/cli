@@ -28,6 +28,7 @@ var ValidValidationRules = []string{
 	"url",
 	"email",
 	"nonblank",
+	"delegation-target",
 }
 
 var (

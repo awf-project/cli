@@ -11,7 +11,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
+	"mime/multipart"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,6 +30,8 @@ import (
 	"github.com/awf-project/cli/internal/infrastructure/store"
 	"github.com/awf-project/cli/internal/interfaces/cli"
 	"github.com/awf-project/cli/pkg/plugin/sdk"
+	notifierdiscord "github.com/awf-project/cli/plugins/notifier-discord"
+	notifierslack "github.com/awf-project/cli/plugins/notifier-slack"
 	pluginv1 "github.com/awf-project/cli/proto/plugin/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -42,6 +49,8 @@ const (
 	delegationFixtureRoleObserver delegationFixtureRole = "observer"
 	delegationFixtureRoleLegacy   delegationFixtureRole = "legacy"
 	delegationFixtureRoleSchema   delegationFixtureRole = "schema-metadata"
+	delegationFixtureRoleSlack    delegationFixtureRole = "notifier-slack"
+	delegationFixtureRoleDiscord  delegationFixtureRole = "notifier-discord"
 )
 
 const (
@@ -222,14 +231,17 @@ func (c *delegationFixtureCoordinator) close() {
 }
 
 type delegationFixturePaths struct {
-	Root       string
-	Storage    string
-	Workflows  string
-	Plugins    string
-	XDGData    string
-	XDGConfig  string
-	XDGState   string
-	SocketPath string
+	Root               string
+	Storage            string
+	Workflows          string
+	Plugins            string
+	XDGData            string
+	XDGConfig          string
+	XDGState           string
+	AuditLog           string
+	SlackObserverURL   string
+	DiscordObserverURL string
+	SocketPath         string
 }
 
 type delegationFixture struct {
@@ -257,6 +269,212 @@ type delegationCommandResult struct {
 	Err        error
 	FinishedAt time.Time
 	Records    []delegationFixtureRecord
+}
+
+type slackObservedRequest struct {
+	Method string
+	Host   string
+	Path   string
+	Query  string
+	Body   string
+}
+
+type slackForwardingDoer struct{}
+
+type discordForwardingDoer struct{}
+
+func (discordForwardingDoer) Do(request *http.Request) (*http.Response, error) {
+	if request.URL.Hostname() != "discord.com" && request.URL.Hostname() != "discord.test" {
+		return nil, fmt.Errorf("Discord fixture rejected unexpected destination")
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	if transportError, readErr := os.ReadFile(executable + ".discord-transport-error"); readErr == nil {
+		return nil, errors.New(strings.TrimSpace(string(transportError)))
+	} else if !os.IsNotExist(readErr) {
+		return nil, fmt.Errorf("read Discord transport-error sidecar: %w", readErr)
+	}
+	observerURL, err := os.ReadFile(executable + ".discord-observer-url")
+	if err != nil {
+		return nil, fmt.Errorf("read Discord observer sidecar: %w", err)
+	}
+	destination, err := url.Parse(strings.TrimSpace(string(observerURL)))
+	if err != nil {
+		return nil, fmt.Errorf("parse Discord observer sidecar: %w", err)
+	}
+	if err := validateDiscordObserverDestination(request.Context(), destination); err != nil {
+		return nil, err
+	}
+	forwarded := request.Clone(request.Context())
+	forwarded.URL.Scheme = destination.Scheme
+	forwarded.URL.Host = destination.Host
+	forwarded.Host = request.URL.Host
+	forwarded.Header.Set("X-AWF-Original-Host", request.URL.Host)
+	return (&http.Client{
+		Transport:     &http.Transport{Proxy: nil},
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
+	}).Do(forwarded)
+}
+
+func validateDiscordObserverDestination(ctx context.Context, destination *url.URL) error {
+	if destination.Scheme != "http" && destination.Scheme != "https" {
+		return fmt.Errorf("Discord fixture rejected observer URL scheme %q", destination.Scheme)
+	}
+	addresses, err := net.DefaultResolver.LookupIPAddr(ctx, destination.Hostname())
+	if err != nil {
+		return fmt.Errorf("resolve Discord observer destination: %w", err)
+	}
+	if len(addresses) == 0 {
+		return errors.New("Discord fixture rejected observer destination without an address")
+	}
+	for _, address := range addresses {
+		if !address.IP.IsLoopback() {
+			return fmt.Errorf("Discord fixture rejected non-loopback observer destination %q", destination.Hostname())
+		}
+	}
+	return nil
+}
+
+func (slackForwardingDoer) Do(request *http.Request) (*http.Response, error) {
+	if request.URL.Hostname() != "slack.com" {
+		return nil, fmt.Errorf("Slack fixture rejected non-Slack destination")
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	if transportError, readErr := os.ReadFile(executable + ".slack-transport-error"); readErr == nil {
+		return nil, errors.New(strings.TrimSpace(string(transportError)))
+	} else if !os.IsNotExist(readErr) {
+		return nil, fmt.Errorf("read Slack transport-error sidecar: %w", readErr)
+	}
+	observerURL, err := os.ReadFile(executable + ".slack-observer-url")
+	if err != nil {
+		return nil, fmt.Errorf("read Slack observer sidecar: %w", err)
+	}
+	destination, err := http.NewRequestWithContext(request.Context(), request.Method, strings.TrimSpace(string(observerURL)), nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateSlackObserverDestination(request.Context(), destination.URL); err != nil {
+		return nil, err
+	}
+	forwarded := request.Clone(request.Context())
+	forwarded.URL.Scheme = destination.URL.Scheme
+	forwarded.URL.Host = destination.URL.Host
+	forwarded.Host = "slack.com"
+	forwarded.Header.Set("X-AWF-Original-Host", request.URL.Host)
+	return (&http.Client{
+		Transport: &http.Transport{Proxy: nil},
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}).Do(forwarded)
+}
+
+func validateSlackObserverDestination(ctx context.Context, destination *url.URL) error {
+	if destination.Scheme != "http" && destination.Scheme != "https" {
+		return fmt.Errorf("Slack fixture rejected observer URL scheme %q", destination.Scheme)
+	}
+	host := destination.Hostname()
+	if host == "" {
+		return errors.New("Slack fixture rejected observer URL without a host")
+	}
+	addresses, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return fmt.Errorf("resolve Slack observer destination: %w", err)
+	}
+	if len(addresses) == 0 {
+		return errors.New("Slack fixture rejected observer destination without an address")
+	}
+	for _, address := range addresses {
+		if !address.IP.IsLoopback() {
+			return fmt.Errorf("Slack fixture rejected non-loopback observer destination %q", host)
+		}
+	}
+	return nil
+}
+
+func TestSlackForwardingDoerRejectsNonLoopbackObserverDestination(t *testing.T) {
+	destination, err := url.Parse("http://192.0.2.1:8080")
+	require.NoError(t, err)
+
+	err = validateSlackObserverDestination(t.Context(), destination)
+	require.EqualError(t, err, `Slack fixture rejected non-loopback observer destination "192.0.2.1"`)
+}
+
+type observedSlackPlugin struct {
+	*notifierslack.Plugin
+}
+
+type observedDiscordPlugin struct {
+	*notifierdiscord.Plugin
+}
+
+func (p *observedDiscordPlugin) Init(ctx context.Context, config map[string]any) error {
+	if err := sendDelegationFixtureRecord(delegationFixtureRecord{Role: delegationFixtureRoleDiscord, Event: delegationEventInit, PID: os.Getpid()}); err != nil {
+		return err
+	}
+	return p.Plugin.Init(ctx, config)
+}
+
+func (p *observedDiscordPlugin) GetOperationSchema(name string) (sdk.OperationMeta, bool) {
+	_ = sendDelegationFixtureRecord(delegationFixtureRecord{
+		Role: delegationFixtureRoleDiscord, Event: "operation-schema", Operation: name, PID: os.Getpid(),
+	})
+	return p.Plugin.GetOperationSchema(name)
+}
+
+func (p *observedDiscordPlugin) HandleOperation(
+	ctx context.Context, name string, inputs map[string]any,
+) (*sdk.OperationResult, error) {
+	if err := sendDelegationFixtureRecord(delegationFixtureRecord{
+		Role: delegationFixtureRoleDiscord, Event: delegationEventExecute, Operation: name, PID: os.Getpid(),
+	}); err != nil {
+		return nil, err
+	}
+	return p.Plugin.HandleOperation(ctx, name, inputs)
+}
+
+func (p *observedDiscordPlugin) Shutdown(ctx context.Context) error {
+	if err := sendDelegationFixtureRecord(delegationFixtureRecord{Role: delegationFixtureRoleDiscord, Event: delegationEventShutdown, PID: os.Getpid()}); err != nil {
+		return err
+	}
+	return p.Plugin.Shutdown(ctx)
+}
+
+func (p *observedSlackPlugin) Init(ctx context.Context, config map[string]any) error {
+	if err := sendDelegationFixtureRecord(delegationFixtureRecord{Role: delegationFixtureRoleSlack, Event: delegationEventInit, PID: os.Getpid()}); err != nil {
+		return err
+	}
+	return p.Plugin.Init(ctx, config)
+}
+
+func (p *observedSlackPlugin) GetOperationSchema(name string) (sdk.OperationMeta, bool) {
+	_ = sendDelegationFixtureRecord(delegationFixtureRecord{
+		Role: delegationFixtureRoleSlack, Event: "operation-schema", Operation: name, PID: os.Getpid(),
+	})
+	return p.Plugin.GetOperationSchema(name)
+}
+
+func (p *observedSlackPlugin) HandleOperation(
+	ctx context.Context, name string, inputs map[string]any,
+) (*sdk.OperationResult, error) {
+	if err := sendDelegationFixtureRecord(delegationFixtureRecord{
+		Role: delegationFixtureRoleSlack, Event: delegationEventExecute, Operation: name, PID: os.Getpid(),
+	}); err != nil {
+		return nil, err
+	}
+	return p.Plugin.HandleOperation(ctx, name, inputs)
+}
+
+func (p *observedSlackPlugin) Shutdown(ctx context.Context) error {
+	if err := sendDelegationFixtureRecord(delegationFixtureRecord{Role: delegationFixtureRoleSlack, Event: delegationEventShutdown, PID: os.Getpid()}); err != nil {
+		return err
+	}
+	return p.Plugin.Shutdown(ctx)
 }
 
 type delegationAsyncCommand struct {
@@ -320,6 +538,10 @@ func TestMain(m *testing.M) {
 			plugin = newDelegationFixturePlugin(role)
 		case delegationFixtureRoleTrackerFake:
 			plugin = newDelegationFixturePlugin(role)
+		case delegationFixtureRoleSlack:
+			plugin = &observedSlackPlugin{Plugin: notifierslack.NewPlugin(slackForwardingDoer{}, nil)}
+		case delegationFixtureRoleDiscord:
+			plugin = &observedDiscordPlugin{Plugin: notifierdiscord.NewPlugin(discordForwardingDoer{}, nil)}
 		case delegationFixtureRoleLegacy:
 			plugin = newLegacyDelegationFixturePlugin()
 		default:
@@ -356,6 +578,7 @@ func prepareDelegationFixture(
 		XDGData:   filepath.Join(root, "xdg-data"),
 		XDGConfig: filepath.Join(root, "xdg-config"),
 		XDGState:  filepath.Join(root, "xdg-state"),
+		AuditLog:  filepath.Join(root, "audit.jsonl"),
 	}
 	for _, path := range []string{
 		paths.Storage,
@@ -381,7 +604,7 @@ func prepareDelegationFixture(
 	t.Setenv("XDG_DATA_HOME", paths.XDGData)
 	t.Setenv("XDG_CONFIG_HOME", paths.XDGConfig)
 	t.Setenv("XDG_STATE_HOME", paths.XDGState)
-	t.Setenv("AWF_AUDIT_LOG", "off")
+	t.Setenv("AWF_AUDIT_LOG", paths.AuditLog)
 	t.Setenv("AWF_MCP_PROXY_NO_PURGE", "1")
 	t.Setenv("AWF_DELEGATION_COORDINATOR", paths.SocketPath)
 	t.Setenv("AWF_CONFIG_PATH", "")
@@ -2439,4 +2662,815 @@ func TestHostExecutesPluginUsingLegacyOperationAPI(t *testing.T) {
 		"legacy": "compatible",
 		"nested": map[string]any{"message": "compatible"},
 	}, execution.Data)
+}
+
+func TestWorkflowSendsNotificationThroughSlackAdapter(t *testing.T) {
+	for _, test := range []struct {
+		name             string
+		operation        string
+		responses        []slackFixtureResponse
+		wantError        string
+		wantRequestCount int
+		transportError   string
+	}{
+		{
+			name: "automatic throttle retry", operation: "notifier.send", wantRequestCount: 2,
+			responses: []slackFixtureResponse{
+				{status: http.StatusTooManyRequests, headers: map[string]string{"Retry-After": "1"}, body: `{"ok":false}`},
+				{status: http.StatusOK, body: `{"ok":true,"ts":"171.001","channel":"C-SEND"}`},
+			},
+		},
+		{
+			name: "portable router failure", operation: "notifier.send", wantRequestCount: 1,
+			responses: []slackFixtureResponse{{status: http.StatusOK, body: `{"ok":false,"error":"provider-raw-canary"}`}},
+			wantError: "notification adapter operation failed",
+		},
+		{
+			name: "qualified provider exhaustion", operation: "notifier-slack.send", wantRequestCount: 3,
+			responses: []slackFixtureResponse{
+				{status: http.StatusTooManyRequests, headers: map[string]string{"Retry-After": "1"}, body: `{"ok":false}`},
+				{status: http.StatusTooManyRequests, headers: map[string]string{"Retry-After": "1"}, body: `{"ok":false}`},
+				{status: http.StatusTooManyRequests, headers: map[string]string{"Retry-After": "1"}, body: `{"ok":false}`},
+			},
+			wantError: "notifier-slack: operation failed: rate limit exhausted after 3 attempts",
+		},
+		{
+			name: "transport failure is portable", operation: "notifier.send", wantRequestCount: 0,
+			transportError: "slack-transport-error-canary",
+			wantError:      "notification adapter operation failed",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture, requests := prepareSlackWorkflowFixture(t, test.responses)
+			if test.transportError != "" {
+				fixture.setSlackTransportError(test.transportError)
+			}
+			backend := ""
+			if test.operation == "notifier.send" {
+				backend = "\n      backend: notifier-slack"
+			}
+			fixture.writeWorkflow("slack-send", slackWorkflow(test.operation, backend+`
+      channel: C-SEND
+      text: deterministic-send-text`))
+			storagePath := fixture.newStorage("slack-send")
+			writeSlackPluginState(fixture, storagePath)
+
+			result := fixture.execute(t.Context(), storagePath, "slack-send", nil)
+			if test.wantError == "" {
+				require.NoError(t, result.Err, result.Stdout+"\n"+result.Stderr)
+				response := loadSlackWorkflowResponse(t, storagePath)
+				assert.NotEmpty(t, response["message_id"])
+				assert.NotEmpty(t, response["channel"])
+			} else {
+				require.ErrorContains(t, result.Err, test.wantError)
+				assertSlackConfidential(t, fixture, result, storagePath, test.transportError, "deterministic-send-text", "provider-raw-canary")
+			}
+			recorded := requests.snapshot()
+			require.Len(t, recorded, test.wantRequestCount)
+			for _, request := range recorded {
+				assert.Equal(t, http.MethodPost, request.Method)
+				assert.Equal(t, "slack.com", request.Host)
+				assert.Equal(t, "/api/chat.postMessage", request.Path)
+				assert.JSONEq(t, `{"channel":"C-SEND","text":"deterministic-send-text"}`, request.Body)
+			}
+			assertSlackPluginLifecycle(t, result.Records, "send")
+			if test.wantError == "" {
+				assertSlackConfidential(t, fixture, result, storagePath, "deterministic-send-text")
+			}
+		})
+	}
+}
+
+func TestWorkflowUpdatesNotificationThroughSlackAdapter(t *testing.T) {
+	fixture, requests := prepareSlackWorkflowFixture(t, []slackFixtureResponse{{
+		status: http.StatusOK, body: `{"ok":true,"ts":"171.002"}`,
+	}})
+	fixture.writeWorkflow("slack-update", slackWorkflow("notifier.update", `
+      backend: notifier-slack
+      channel: C-UPDATE
+      message_id: "171.001"
+      text: deterministic-edited-text`))
+	storagePath := fixture.newStorage("slack-update")
+	writeSlackPluginState(fixture, storagePath)
+
+	result := fixture.execute(t.Context(), storagePath, "slack-update", nil)
+	require.NoError(t, result.Err, result.Stdout+"\n"+result.Stderr)
+	request := requireSingleSlackRequest(t, requests)
+	assert.Equal(t, "/api/chat.update", request.Path)
+	assert.JSONEq(t, `{"channel":"C-UPDATE","ts":"171.001","text":"deterministic-edited-text"}`, request.Body)
+	assert.NotEmpty(t, loadSlackWorkflowResponse(t, storagePath)["message_id"])
+	assertSlackPluginLifecycle(t, result.Records, "update")
+	assertSlackConfidential(t, fixture, result, storagePath, "deterministic-edited-text")
+}
+
+func TestWorkflowReactsToNotificationThroughSlackAdapter(t *testing.T) {
+	fixture, requests := prepareSlackWorkflowFixture(t, []slackFixtureResponse{{
+		status: http.StatusOK, body: `{"ok":true}`,
+	}})
+	fixture.writeWorkflow("slack-react", slackWorkflow("notifier.react", `
+      backend: notifier-slack
+      channel: C-REACT
+      message_id: "171.003"
+      emoji: white_check_mark`))
+	storagePath := fixture.newStorage("slack-react")
+	writeSlackPluginState(fixture, storagePath)
+
+	result := fixture.execute(t.Context(), storagePath, "slack-react", nil)
+	require.NoError(t, result.Err, result.Stdout+"\n"+result.Stderr)
+	request := requireSingleSlackRequest(t, requests)
+	assert.Equal(t, "/api/reactions.add", request.Path)
+	assert.JSONEq(t, `{"channel":"C-REACT","timestamp":"171.003","name":"white_check_mark"}`, request.Body)
+	assert.Equal(t, true, loadSlackWorkflowResponse(t, storagePath)["ok"])
+	assertSlackPluginLifecycle(t, result.Records, "react")
+}
+
+func TestWorkflowUploadsPortableFileThroughSlackAdapter(t *testing.T) {
+	fixture, requests := prepareSlackWorkflowFixture(t, slackUploadResponses("F-PORTABLE", "https://slack.invalid/F-PORTABLE"))
+	fixture.writeWorkflow("slack-portable-upload", slackWorkflow("notifier.upload", `
+      backend: notifier-slack
+      channel: C-UPLOAD
+      filename: portable.txt
+      content: deterministic-portable-content`))
+	storagePath := fixture.newStorage("slack-portable-upload")
+	writeSlackPluginState(fixture, storagePath)
+
+	result := fixture.execute(t.Context(), storagePath, "slack-portable-upload", nil)
+	require.NoError(t, result.Err, result.Stdout+"\n"+result.Stderr)
+	assertSlackUploadRequests(t, requests.snapshot(), "portable.txt", "deterministic-portable-content", "C-UPLOAD", "", "")
+	response := loadSlackWorkflowResponse(t, storagePath)
+	assert.NotEmpty(t, response["file_id"])
+	assert.NotEmpty(t, response["permalink"])
+	assert.NotContains(t, response, "name")
+	assert.NotContains(t, response, "title")
+	assertSlackPluginLifecycle(t, result.Records, "upload")
+	assertSlackConfidential(t, fixture, result, storagePath, "deterministic-portable-content")
+}
+
+func TestWorkflowReadsSlackThreadReplies(t *testing.T) {
+	fixture, requests := prepareSlackWorkflowFixture(t, []slackFixtureResponse{{status: http.StatusOK, body: `{
+  "ok":true,
+  "messages":[
+    {"ts":"171.100","text":"parent","user":"U-PARENT"},
+    {"ts":"171.101","thread_ts":"171.100","text":"first reply","user":"U-ONE"}
+  ],
+  "response_metadata":{"next_cursor":""}
+}`}})
+	fixture.writeWorkflow("slack-thread-replies", slackWorkflow("notifier-slack.thread_replies", `
+      channel: C-THREAD
+      thread_id: "171.100"`))
+	storagePath := fixture.newStorage("slack-thread-replies")
+	writeSlackPluginState(fixture, storagePath)
+
+	result := fixture.execute(t.Context(), storagePath, "slack-thread-replies", nil)
+	require.NoError(t, result.Err, result.Stdout+"\n"+result.Stderr)
+	request := requireSingleSlackRequest(t, requests)
+	assert.Equal(t, http.MethodGet, request.Method)
+	assert.Equal(t, "/api/conversations.replies", request.Path)
+	assert.Equal(t, "channel=C-THREAD&limit=200&ts=171.100", request.Query)
+	assert.Equal(t, []any{map[string]any{
+		"message_id": "171.101", "thread_id": "171.100", "text": "first reply", "user": "U-ONE",
+	}}, loadSlackWorkflowResponse(t, storagePath)["replies"])
+	assertSlackPluginLifecycle(t, result.Records, "thread_replies")
+	assertSlackConfidential(t, fixture, result, storagePath)
+}
+
+func TestWorkflowUploadsFileThroughSlackAdapter(t *testing.T) {
+	fixture, requests := prepareSlackWorkflowFixture(t, slackUploadResponses("F-NATIVE", "https://slack.invalid/F-NATIVE"))
+	fixture.writeWorkflow("slack-native-upload", slackWorkflow("notifier-slack.upload", `
+      channel: C-NATIVE
+      filename: native.txt
+      title: Native title
+      content: deterministic-native-content
+      initial_comment: deterministic-comment
+      thread_id: "171.200"`))
+	storagePath := fixture.newStorage("slack-native-upload")
+	writeSlackPluginState(fixture, storagePath)
+
+	result := fixture.execute(t.Context(), storagePath, "slack-native-upload", nil)
+	require.NoError(t, result.Err, result.Stdout+"\n"+result.Stderr)
+	assertSlackUploadRequests(t, requests.snapshot(), "native.txt", "deterministic-native-content", "C-NATIVE", "deterministic-comment", "171.200")
+	assert.Equal(t, map[string]any{
+		"file_id": "F-NATIVE", "permalink": "https://slack.invalid/F-NATIVE", "name": "native.txt", "title": "Native title",
+	}, loadSlackWorkflowResponse(t, storagePath))
+	assertSlackPluginLifecycle(t, result.Records, "upload")
+	assertSlackConfidential(t, fixture, result, storagePath, "deterministic-native-content", "deterministic-comment")
+}
+
+type slackFixtureResponse struct {
+	status  int
+	headers map[string]string
+	body    string
+}
+
+type slackRequestRecorder struct {
+	mu       sync.Mutex
+	requests []slackObservedRequest
+}
+
+func (r *slackRequestRecorder) append(request slackObservedRequest) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.requests = append(r.requests, request)
+}
+
+func (r *slackRequestRecorder) snapshot() []slackObservedRequest {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]slackObservedRequest(nil), r.requests...)
+}
+
+func prepareSlackWorkflowFixture(
+	t *testing.T, responses []slackFixtureResponse,
+) (*delegationFixture, *slackRequestRecorder) {
+	t.Helper()
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	require.NoError(t, err)
+	buildRoot := t.TempDir()
+	notifierBinary := filepath.Join(buildRoot, "awf-plugin-notifier")
+	slackBinary := filepath.Join(buildRoot, "awf-plugin-notifier-slack")
+	for _, build := range []struct{ output, pkg string }{
+		{notifierBinary, "./plugins/notifier"},
+		{slackBinary, "./plugins/notifier-slack/cmd"},
+	} {
+		command := exec.CommandContext(t.Context(), "go", "build", "-o", build.output, build.pkg)
+		command.Dir = repoRoot
+		output, buildErr := command.CombinedOutput()
+		require.NoError(t, buildErr, string(output))
+	}
+	selfHostedExecutable, err := os.Executable()
+	require.NoError(t, err)
+
+	routerManifestSource, err := os.ReadFile(filepath.Join(repoRoot, "plugins", "notifier", "plugin.yaml"))
+	require.NoError(t, err)
+	routerManifest := strings.Replace(string(routerManifestSource), "  allow: []", `  allow:
+    - notifier-slack.send
+    - notifier-slack.update
+    - notifier-slack.react
+    - notifier-slack.upload`, 1)
+	routerManifestPath := filepath.Join(buildRoot, "notifier-plugin.yaml")
+	require.NoError(t, os.WriteFile(routerManifestPath, []byte(routerManifest), 0o600))
+
+	fixture := prepareDelegationFixture(t, []delegationManifest{
+		{role: "notifier", binaryPath: notifierBinary, manifestPath: routerManifestPath},
+		{role: delegationFixtureRoleSlack, binaryPath: selfHostedExecutable, manifestPath: filepath.Join(repoRoot, "plugins", "notifier-slack", "plugin.yaml")},
+	})
+	recorder := &slackRequestRecorder{}
+	var responseMu sync.Mutex
+	responseIndex := 0
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		body, readErr := io.ReadAll(request.Body)
+		require.NoError(t, readErr)
+		recorder.append(slackObservedRequest{
+			Method: request.Method, Host: request.Header.Get("X-AWF-Original-Host"), Path: request.URL.Path,
+			Query: request.URL.RawQuery, Body: string(body),
+		})
+		responseMu.Lock()
+		defer responseMu.Unlock()
+		require.Less(t, responseIndex, len(responses), "unexpected Slack request: %s", request.URL.String())
+		response := responses[responseIndex]
+		responseIndex++
+		for name, value := range response.headers {
+			writer.Header().Set(name, value)
+		}
+		writer.WriteHeader(response.status)
+		_, _ = io.WriteString(writer, response.body)
+	}))
+	t.Cleanup(server.Close)
+	fixture.paths.SlackObserverURL = server.URL
+	sidecar := filepath.Join(fixture.paths.Plugins, string(delegationFixtureRoleSlack), "awf-plugin-notifier-slack.slack-observer-url")
+	require.NoError(t, os.WriteFile(sidecar, []byte(server.URL), 0o600))
+	return fixture, recorder
+}
+
+func (f *delegationFixture) setSlackTransportError(message string) {
+	f.t.Helper()
+	path := filepath.Join(f.paths.Plugins, string(delegationFixtureRoleSlack), "awf-plugin-notifier-slack.slack-transport-error")
+	require.NoError(f.t, os.WriteFile(path, []byte(message), 0o600))
+}
+
+func writeSlackPluginState(fixture *delegationFixture, storagePath string) {
+	fixture.t.Helper()
+	fixture.writePluginState(storagePath, map[delegationFixtureRole]delegationPluginState{
+		"notifier": {Enabled: true},
+		delegationFixtureRoleSlack: {
+			Enabled: true,
+			Config:  map[string]any{"token": "xoxb-deterministic-canary", "default_channel": "C-DEFAULT"},
+		},
+	})
+}
+
+func slackWorkflow(operation, inputs string) string {
+	return fmt.Sprintf(`name: slack-workflow
+version: "1.0.0"
+states:
+  initial: invoke
+  invoke:
+    type: operation
+    operation: %s
+    inputs:%s
+    on_success: done
+  done:
+    type: terminal
+    status: success
+`, operation, inputs)
+}
+
+func loadSlackWorkflowResponse(t *testing.T, storagePath string) map[string]any {
+	t.Helper()
+	stateStore := store.NewJSONStore(filepath.Join(storagePath, "states"))
+	ids, err := stateStore.List(t.Context())
+	require.NoError(t, err)
+	require.Len(t, ids, 1)
+	execution, err := stateStore.Load(t.Context(), ids[0])
+	require.NoError(t, err)
+	require.NotNil(t, execution)
+	return execution.States["invoke"].Response
+}
+
+func assertSlackPluginLifecycle(t *testing.T, records []delegationFixtureRecord, operation string) {
+	t.Helper()
+	execution := requireDelegationRecord(t, records, func(record delegationFixtureRecord) bool {
+		return record.Role == delegationFixtureRoleSlack && record.Event == delegationEventExecute && record.Operation == operation
+	})
+	require.Equal(t, 1, countDelegationRecords(records, func(record delegationFixtureRecord) bool {
+		return record.Role == delegationFixtureRoleSlack && record.Event == delegationEventExecute && record.Operation == operation
+	}))
+	for _, event := range []string{delegationEventInit, delegationEventShutdown, delegationEventProcessExited} {
+		require.Equal(t, 1, countDelegationRecords(records, func(record delegationFixtureRecord) bool {
+			return record.Role == delegationFixtureRoleSlack && record.PID == execution.PID && record.Event == event
+		}), "Slack process must record %s exactly once", event)
+	}
+	assert.GreaterOrEqual(t, countDelegationRecords(records, func(record delegationFixtureRecord) bool {
+		return record.Role == delegationFixtureRoleSlack && record.Event == "operation-schema" && record.Operation == operation
+	}), 1)
+}
+
+func requireSingleSlackRequest(t *testing.T, recorder *slackRequestRecorder) slackObservedRequest {
+	t.Helper()
+	requests := recorder.snapshot()
+	require.Len(t, requests, 1)
+	assert.Equal(t, "slack.com", requests[0].Host)
+	return requests[0]
+}
+
+func slackUploadResponses(fileID, permalink string) []slackFixtureResponse {
+	return []slackFixtureResponse{
+		{status: http.StatusOK, body: fmt.Sprintf(`{"ok":true,"upload_url":"https://slack.com/upload/%s","file_id":%q}`, fileID, fileID)},
+		{status: http.StatusOK, body: "uploaded"},
+		{status: http.StatusOK, body: fmt.Sprintf(`{"ok":true,"files":[{"id":%q,"permalink":%q}]}`, fileID, permalink)},
+	}
+}
+
+func assertSlackUploadRequests(
+	t *testing.T, requests []slackObservedRequest, filename, content, channel, comment, threadID string,
+) {
+	t.Helper()
+	require.Len(t, requests, 3)
+	assert.Equal(t, []string{"/api/files.getUploadURLExternal", "/upload/" + strings.TrimPrefix(strings.Split(requests[1].Path, "/upload/")[1], "/"), "/api/files.completeUploadExternal"}, []string{requests[0].Path, requests[1].Path, requests[2].Path})
+	assert.Equal(t, "filename="+filename+"&length="+fmt.Sprint(len([]byte(content))), requests[0].Body)
+	assert.Equal(t, content, requests[1].Body)
+	var completion map[string]any
+	require.NoError(t, json.Unmarshal([]byte(requests[2].Body), &completion))
+	assert.Equal(t, channel, completion["channel_id"])
+	if comment == "" {
+		assert.NotContains(t, completion, "initial_comment")
+		assert.NotContains(t, completion, "thread_ts")
+	} else {
+		assert.Equal(t, comment, completion["initial_comment"])
+		assert.Equal(t, threadID, completion["thread_ts"])
+	}
+}
+
+func assertSlackConfidential(t *testing.T, fixture *delegationFixture, result delegationCommandResult, storagePath string, scenarioCanaries ...string) {
+	t.Helper()
+	stateFiles, err := filepath.Glob(filepath.Join(storagePath, "states", "*.json"))
+	require.NoError(t, err)
+	var persisted strings.Builder
+	for _, path := range stateFiles {
+		data, readErr := os.ReadFile(path)
+		require.NoError(t, readErr)
+		persisted.Write(data)
+	}
+	audit, err := os.ReadFile(fixture.paths.AuditLog)
+	require.NoError(t, err)
+	records, err := json.Marshal(result.Records)
+	require.NoError(t, err)
+	surfaces := []string{result.Stdout, result.Stderr, persisted.String(), string(audit), string(records)}
+	if result.Err != nil {
+		surfaces = append(surfaces, result.Err.Error())
+	}
+	canaries := append([]string{"xoxb-deterministic-canary", fixture.paths.SlackObserverURL, "slack.com/api"}, scenarioCanaries...)
+	for _, surface := range surfaces {
+		for _, secret := range canaries {
+			if secret == "" {
+				continue
+			}
+			assert.NotContains(t, surface, secret)
+		}
+	}
+}
+
+type discordFixtureResponse struct {
+	status  int
+	headers map[string]string
+	body    string
+}
+
+type discordObservedRequest struct {
+	Method        string
+	Host          string
+	Path          string
+	EscapedPath   string
+	Query         string
+	Authorization string
+	ContentType   string
+	Body          []byte
+}
+
+type discordRequestRecorder struct {
+	mu       sync.Mutex
+	requests []discordObservedRequest
+}
+
+func (r *discordRequestRecorder) append(request discordObservedRequest) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.requests = append(r.requests, request)
+}
+
+func (r *discordRequestRecorder) snapshot() []discordObservedRequest {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]discordObservedRequest(nil), r.requests...)
+}
+
+func prepareDiscordWorkflowFixture(
+	t *testing.T, responses []discordFixtureResponse,
+) (*delegationFixture, *discordRequestRecorder) {
+	t.Helper()
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	require.NoError(t, err)
+	buildRoot := t.TempDir()
+	notifierBinary := filepath.Join(buildRoot, "awf-plugin-notifier")
+	command := exec.CommandContext(t.Context(), "go", "build", "-o", notifierBinary, "./plugins/notifier")
+	command.Dir = repoRoot
+	output, buildErr := command.CombinedOutput()
+	require.NoError(t, buildErr, string(output))
+
+	routerManifestSource, err := os.ReadFile(filepath.Join(repoRoot, "plugins", "notifier", "plugin.yaml"))
+	require.NoError(t, err)
+	routerManifest := strings.Replace(string(routerManifestSource), "  allow: []", `  allow:
+    - notifier-discord.send
+    - notifier-discord.update
+    - notifier-discord.react
+    - notifier-discord.upload`, 1)
+	routerManifestPath := filepath.Join(buildRoot, "notifier-plugin.yaml")
+	require.NoError(t, os.WriteFile(routerManifestPath, []byte(routerManifest), 0o600))
+	selfHostedExecutable, err := os.Executable()
+	require.NoError(t, err)
+	fixture := prepareDelegationFixture(t, []delegationManifest{
+		{role: "notifier", binaryPath: notifierBinary, manifestPath: routerManifestPath},
+		{role: delegationFixtureRoleDiscord, binaryPath: selfHostedExecutable, manifestPath: filepath.Join(repoRoot, "plugins", "notifier-discord", "plugin.yaml")},
+	})
+
+	recorder := &discordRequestRecorder{}
+	var responseMu sync.Mutex
+	responseIndex := 0
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		body, readErr := io.ReadAll(request.Body)
+		require.NoError(t, readErr)
+		recorder.append(discordObservedRequest{
+			Method: request.Method, Host: request.Header.Get("X-AWF-Original-Host"), Path: request.URL.Path,
+			EscapedPath: request.URL.EscapedPath(),
+			Query:       request.URL.RawQuery, Authorization: request.Header.Get("Authorization"),
+			ContentType: request.Header.Get("Content-Type"), Body: body,
+		})
+		responseMu.Lock()
+		defer responseMu.Unlock()
+		require.Less(t, responseIndex, len(responses), "unexpected Discord request: %s", request.URL.String())
+		response := responses[responseIndex]
+		responseIndex++
+		for name, value := range response.headers {
+			writer.Header().Set(name, value)
+		}
+		writer.WriteHeader(response.status)
+		_, _ = io.WriteString(writer, response.body)
+	}))
+	t.Cleanup(server.Close)
+	fixture.paths.DiscordObserverURL = server.URL
+	sidecar := filepath.Join(fixture.paths.Plugins, string(delegationFixtureRoleDiscord), "awf-plugin-notifier-discord.discord-observer-url")
+	require.NoError(t, os.WriteFile(sidecar, []byte(server.URL), 0o600))
+	return fixture, recorder
+}
+
+func writeDiscordPluginState(fixture *delegationFixture, storagePath string, webhookOnly bool) {
+	fixture.t.Helper()
+	config := map[string]any{"bot_token": "discord-bot-token-canary"}
+	if webhookOnly {
+		config = map[string]any{"webhook_url": "https://discord.test/api/webhooks/id/webhook-secret-canary"}
+	}
+	fixture.writePluginState(storagePath, map[delegationFixtureRole]delegationPluginState{
+		"notifier":                   {Enabled: true},
+		delegationFixtureRoleDiscord: {Enabled: true, Config: config},
+	})
+}
+
+func (f *delegationFixture) setDiscordTransportError(message string) {
+	f.t.Helper()
+	path := filepath.Join(f.paths.Plugins, string(delegationFixtureRoleDiscord), "awf-plugin-notifier-discord.discord-transport-error")
+	require.NoError(f.t, os.WriteFile(path, []byte(message), 0o600))
+}
+
+func discordWorkflow(operation, inputs string) string {
+	return fmt.Sprintf(`name: discord-workflow
+version: "1.0.0"
+states:
+  initial: invoke
+  invoke:
+    type: operation
+    operation: %s
+    inputs:%s
+    on_success: done
+  done:
+    type: terminal
+    status: success
+`, operation, inputs)
+}
+
+func loadDiscordWorkflowResponse(t *testing.T, storagePath string) map[string]any {
+	t.Helper()
+	stateStore := store.NewJSONStore(filepath.Join(storagePath, "states"))
+	ids, err := stateStore.List(t.Context())
+	require.NoError(t, err)
+	require.Len(t, ids, 1)
+	execution, err := stateStore.Load(t.Context(), ids[0])
+	require.NoError(t, err)
+	return execution.States["invoke"].Response
+}
+
+func assertDiscordPluginLifecycle(t *testing.T, records []delegationFixtureRecord, operation string) {
+	t.Helper()
+	execution := requireDelegationRecord(t, records, func(record delegationFixtureRecord) bool {
+		return record.Role == delegationFixtureRoleDiscord && record.Event == delegationEventExecute && record.Operation == operation
+	})
+	executionIndex := -1
+	for index := range records {
+		if records[index].Role == delegationFixtureRoleDiscord &&
+			records[index].Event == delegationEventExecute &&
+			records[index].Operation == operation {
+			executionIndex = index
+			break
+		}
+	}
+	require.NotEqual(t, -1, executionIndex, "Discord execution record must appear in lifecycle records")
+	require.Equal(t, 1, countDelegationRecords(records, func(record delegationFixtureRecord) bool {
+		return record.Role == delegationFixtureRoleDiscord && record.Event == delegationEventExecute && record.Operation == operation
+	}))
+	for _, event := range []string{delegationEventInit, delegationEventShutdown, delegationEventProcessExited} {
+		require.Equal(t, 1, countDelegationRecords(records, func(record delegationFixtureRecord) bool {
+			return record.Role == delegationFixtureRoleDiscord && record.PID == execution.PID && record.Event == event
+		}), "Discord process must record %s exactly once", event)
+	}
+	for _, discovered := range []string{"send", "update", "react", "upload", "webhook", "thread_create"} {
+		discoveryIndex := -1
+		for index := range records {
+			if records[index].Role == delegationFixtureRoleDiscord &&
+				records[index].Event == "operation-schema" &&
+				records[index].Operation == discovered {
+				discoveryIndex = index
+				break
+			}
+		}
+		require.NotEqual(t, -1, discoveryIndex, "Discord discovery must request %s", discovered)
+		assert.Less(t, discoveryIndex, executionIndex, "Discord discovery must request %s before execution", discovered)
+	}
+}
+
+func assertDiscordConfidential(
+	t *testing.T, fixture *delegationFixture, result delegationCommandResult, storagePath string, canaries ...string,
+) {
+	t.Helper()
+	stateFiles, err := filepath.Glob(filepath.Join(storagePath, "states", "*.json"))
+	require.NoError(t, err)
+	var persisted strings.Builder
+	for _, path := range stateFiles {
+		data, readErr := os.ReadFile(path)
+		require.NoError(t, readErr)
+		persisted.Write(data)
+	}
+	audit, err := os.ReadFile(fixture.paths.AuditLog)
+	require.NoError(t, err)
+	records, err := json.Marshal(result.Records)
+	require.NoError(t, err)
+	surfaces := []string{result.Stdout, result.Stderr, persisted.String(), string(audit), string(records)}
+	if result.Err != nil {
+		surfaces = append(surfaces, result.Err.Error())
+	}
+	canaries = append(canaries, "discord-bot-token-canary", "webhook-secret-canary", fixture.paths.DiscordObserverURL)
+	for _, surface := range surfaces {
+		for _, canary := range canaries {
+			if canary != "" {
+				assert.NotContains(t, surface, canary)
+			}
+		}
+	}
+}
+
+func TestWorkflowSendsNotificationThroughDiscordAdapter(t *testing.T) {
+	for _, test := range []struct {
+		name           string
+		operation      string
+		responses      []discordFixtureResponse
+		wantError      string
+		transportError string
+	}{
+		{name: "body throttle retry", operation: "notifier.send", responses: []discordFixtureResponse{
+			{status: http.StatusTooManyRequests, body: `{"retry_after":0.001}`},
+			{status: http.StatusOK, body: `{"id":"M-SEND","channel_id":"C-SEND"}`},
+		}},
+		{name: "header throttle retry", operation: "notifier.send", responses: []discordFixtureResponse{
+			{status: http.StatusTooManyRequests, headers: map[string]string{"Retry-After": "0.001"}, body: `{}`},
+			{status: http.StatusOK, body: `{"id":"M-SEND","channel_id":"C-SEND"}`},
+		}},
+		{name: "portable router failure", operation: "notifier.send", responses: []discordFixtureResponse{
+			{status: http.StatusInternalServerError, body: `{"message":"raw-response-canary"}`},
+		}, wantError: "notification adapter operation failed"},
+		{name: "qualified provider exhaustion", operation: "notifier-discord.send", responses: []discordFixtureResponse{
+			{status: http.StatusTooManyRequests, body: `{"retry_after":0.001}`},
+			{status: http.StatusTooManyRequests, body: `{"retry_after":0.001}`},
+			{status: http.StatusTooManyRequests, body: `{"retry_after":0.001}`},
+		}, wantError: "notifier-discord: operation failed: rate limit exhausted after 3 attempts"},
+		{
+			name: "transport failure is portable", operation: "notifier.send",
+			transportError: "discord-transport-error-canary", wantError: "notification adapter operation failed",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture, requests := prepareDiscordWorkflowFixture(t, test.responses)
+			if test.transportError != "" {
+				fixture.setDiscordTransportError(test.transportError)
+			}
+			backend := ""
+			if test.operation == "notifier.send" {
+				backend = "\n      backend: notifier-discord"
+			}
+			fixture.writeWorkflow("discord-send", discordWorkflow(test.operation, backend+`
+      channel: C-SEND
+      text: discord-payload-canary`))
+			storagePath := fixture.newStorage("discord-send")
+			writeDiscordPluginState(fixture, storagePath, false)
+			result := fixture.execute(t.Context(), storagePath, "discord-send", nil)
+			if test.wantError == "" {
+				require.NoError(t, result.Err, result.Stdout+"\n"+result.Stderr)
+				response := loadDiscordWorkflowResponse(t, storagePath)
+				messageID, ok := response["message_id"].(string)
+				require.True(t, ok, "Discord send message_id must be a string, got %T", response["message_id"])
+				assert.NotEmpty(t, strings.TrimSpace(messageID))
+				channel, ok := response["channel"].(string)
+				require.True(t, ok, "Discord send channel must be a string, got %T", response["channel"])
+				assert.NotEmpty(t, strings.TrimSpace(channel))
+			} else {
+				require.ErrorContains(t, result.Err, test.wantError)
+			}
+			recorded := requests.snapshot()
+			require.Len(t, recorded, len(test.responses))
+			for _, request := range recorded {
+				assert.Equal(t, http.MethodPost, request.Method)
+				assert.Equal(t, "discord.com", request.Host)
+				assert.Equal(t, "/api/v10/channels/C-SEND/messages", request.Path)
+				assert.Equal(t, "Bot discord-bot-token-canary", request.Authorization)
+				assert.JSONEq(t, `{"content":"discord-payload-canary"}`, string(request.Body))
+			}
+			assertDiscordPluginLifecycle(t, result.Records, "send")
+			assertDiscordConfidential(
+				t, fixture, result, storagePath, test.transportError, "discord-payload-canary", "raw-response-canary",
+			)
+		})
+	}
+}
+
+func TestWorkflowUpdatesNotificationThroughDiscordAdapter(t *testing.T) {
+	fixture, requests := prepareDiscordWorkflowFixture(t, []discordFixtureResponse{{status: http.StatusOK, body: `{"id":"M-UPDATED"}`}})
+	fixture.writeWorkflow("discord-update", discordWorkflow("notifier.update", `
+      backend: notifier-discord
+      channel: C-UPDATE
+      message_id: M-ORIGINAL
+      text: discord-edited-canary`))
+	storagePath := fixture.newStorage("discord-update")
+	writeDiscordPluginState(fixture, storagePath, false)
+	result := fixture.execute(t.Context(), storagePath, "discord-update", nil)
+	require.NoError(t, result.Err, result.Stdout+"\n"+result.Stderr)
+	request := requests.snapshot()
+	require.Len(t, request, 1)
+	assert.Equal(t, http.MethodPatch, request[0].Method)
+	assert.Equal(t, "/api/v10/channels/C-UPDATE/messages/M-ORIGINAL", request[0].Path)
+	assert.JSONEq(t, `{"content":"discord-edited-canary"}`, string(request[0].Body))
+	messageID, ok := loadDiscordWorkflowResponse(t, storagePath)["message_id"].(string)
+	require.True(t, ok, "Discord update message_id must be a string")
+	assert.NotEmpty(t, strings.TrimSpace(messageID))
+	assertDiscordPluginLifecycle(t, result.Records, "update")
+	assertDiscordConfidential(t, fixture, result, storagePath, "discord-edited-canary")
+}
+
+func TestWorkflowReactsToNotificationThroughDiscordAdapter(t *testing.T) {
+	fixture, requests := prepareDiscordWorkflowFixture(t, []discordFixtureResponse{{status: http.StatusNoContent}})
+	fixture.writeWorkflow("discord-react", discordWorkflow("notifier.react", `
+      backend: notifier-discord
+      channel: C-REACT
+      message_id: M-REACT
+      emoji: "white check/mark"`))
+	storagePath := fixture.newStorage("discord-react")
+	writeDiscordPluginState(fixture, storagePath, false)
+	result := fixture.execute(t.Context(), storagePath, "discord-react", nil)
+	require.NoError(t, result.Err, result.Stdout+"\n"+result.Stderr)
+	request := requests.snapshot()
+	require.Len(t, request, 1)
+	assert.Equal(t, http.MethodPut, request[0].Method)
+	assert.Equal(t, "/api/v10/channels/C-REACT/messages/M-REACT/reactions/white%20check%2Fmark/@me", request[0].EscapedPath)
+	assert.Equal(t, true, loadDiscordWorkflowResponse(t, storagePath)["ok"])
+	assertDiscordPluginLifecycle(t, result.Records, "react")
+}
+
+func TestWorkflowUploadsPortableFileThroughDiscordAdapter(t *testing.T) {
+	fixture, requests := prepareDiscordWorkflowFixture(t, []discordFixtureResponse{{
+		status: http.StatusOK, body: `{"id":"M-UPLOAD","channel_id":"C-UPLOAD","attachments":[{"id":"F-UPLOAD","url":"https://cdn.discord.test/F-UPLOAD"}]}`,
+	}})
+	fixture.writeWorkflow("discord-upload", discordWorkflow("notifier.upload", `
+      backend: notifier-discord
+      channel: C-UPLOAD
+      filename: portable.txt
+      content: discord-file-canary`))
+	storagePath := fixture.newStorage("discord-upload")
+	writeDiscordPluginState(fixture, storagePath, false)
+	result := fixture.execute(t.Context(), storagePath, "discord-upload", nil)
+	require.NoError(t, result.Err, result.Stdout+"\n"+result.Stderr)
+	recorded := requests.snapshot()
+	require.Len(t, recorded, 1)
+	mediaType, params, err := mime.ParseMediaType(recorded[0].ContentType)
+	require.NoError(t, err)
+	assert.Equal(t, "multipart/form-data", mediaType)
+	reader := multipart.NewReader(bytes.NewReader(recorded[0].Body), params["boundary"])
+	parts := map[string]string{}
+	for {
+		part, nextErr := reader.NextPart()
+		if errors.Is(nextErr, io.EOF) {
+			break
+		}
+		require.NoError(t, nextErr)
+		data, readErr := io.ReadAll(part)
+		require.NoError(t, readErr)
+		parts[part.FormName()] = string(data)
+	}
+	assert.Equal(t, "discord-file-canary", parts["files[0]"])
+	assert.JSONEq(t, `{"attachments":[{"filename":"portable.txt","id":"0"}]}`, parts["payload_json"])
+	response := loadDiscordWorkflowResponse(t, storagePath)
+	fileID, ok := response["file_id"].(string)
+	require.True(t, ok, "Discord upload file_id must be a string, got %T", response["file_id"])
+	assert.NotEmpty(t, strings.TrimSpace(fileID))
+	permalink, ok := response["permalink"].(string)
+	require.True(t, ok, "Discord upload permalink must be a string, got %T", response["permalink"])
+	assert.NotEmpty(t, strings.TrimSpace(permalink))
+	assertDiscordPluginLifecycle(t, result.Records, "upload")
+	assertDiscordConfidential(t, fixture, result, storagePath, "discord-file-canary")
+}
+
+func TestWorkflowPostsDiscordWebhook(t *testing.T) {
+	fixture, requests := prepareDiscordWorkflowFixture(t, []discordFixtureResponse{{status: http.StatusOK, body: `{"id":"M-WEBHOOK"}`}})
+	fixture.writeWorkflow("discord-webhook", discordWorkflow("notifier-discord.webhook", `
+      text: discord-webhook-payload-canary`))
+	storagePath := fixture.newStorage("discord-webhook")
+	writeDiscordPluginState(fixture, storagePath, true)
+	result := fixture.execute(t.Context(), storagePath, "discord-webhook", nil)
+	require.NoError(t, result.Err, result.Stdout+"\n"+result.Stderr)
+	recorded := requests.snapshot()
+	require.Len(t, recorded, 1)
+	assert.Equal(t, "discord.test", recorded[0].Host)
+	assert.Equal(t, "/api/webhooks/id/webhook-secret-canary", recorded[0].Path)
+	assert.Equal(t, "wait=true", recorded[0].Query)
+	assert.Empty(t, recorded[0].Authorization)
+	assert.JSONEq(t, `{"content":"discord-webhook-payload-canary"}`, string(recorded[0].Body))
+	assert.Equal(t, map[string]any{"message_id": "M-WEBHOOK"}, loadDiscordWorkflowResponse(t, storagePath))
+	assertDiscordPluginLifecycle(t, result.Records, "webhook")
+	assertDiscordConfidential(t, fixture, result, storagePath, "discord-webhook-payload-canary")
+}
+
+func TestWorkflowCreatesDiscordThread(t *testing.T) {
+	fixture, requests := prepareDiscordWorkflowFixture(t, []discordFixtureResponse{{status: http.StatusCreated, body: `{"id":"T-CREATED"}`}})
+	fixture.writeWorkflow("discord-thread", discordWorkflow("notifier-discord.thread_create", `
+      channel: C-THREAD
+      message_id: M-PARENT
+      name: discord-thread-name-canary`))
+	storagePath := fixture.newStorage("discord-thread")
+	writeDiscordPluginState(fixture, storagePath, false)
+	result := fixture.execute(t.Context(), storagePath, "discord-thread", nil)
+	require.NoError(t, result.Err, result.Stdout+"\n"+result.Stderr)
+	recorded := requests.snapshot()
+	require.Len(t, recorded, 1)
+	assert.Equal(t, http.MethodPost, recorded[0].Method)
+	assert.Equal(t, "/api/v10/channels/C-THREAD/messages/M-PARENT/threads", recorded[0].Path)
+	assert.Equal(t, "Bot discord-bot-token-canary", recorded[0].Authorization)
+	assert.JSONEq(t, `{"name":"discord-thread-name-canary"}`, string(recorded[0].Body))
+	assert.Equal(t, map[string]any{"thread_id": "T-CREATED"}, loadDiscordWorkflowResponse(t, storagePath))
+	assertDiscordPluginLifecycle(t, result.Records, "thread_create")
+	assertDiscordConfidential(t, fixture, result, storagePath, "discord-thread-name-canary")
 }

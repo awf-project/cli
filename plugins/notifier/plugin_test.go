@@ -197,6 +197,31 @@ func TestNotifierPluginDelegatesToExactAdapterOperation(t *testing.T) {
 	})
 }
 
+func TestNotifierPluginPreservesThirdPartyUploadOutputs(t *testing.T) {
+	host := &recordingHostOperationService{
+		response: &pluginv1.DelegateOperationResponse{
+			Result: &pluginv1.ExecuteResponse{
+				Success: true,
+				Data: map[string][]byte{
+					"file_id":            []byte(`"file-1"`),
+					"permalink":          []byte(`"https://files.example.test/file-1"`),
+					"external_reference": []byte(`"receipt-1"`),
+				},
+			},
+		},
+	}
+	client := newBrokerBackedOperationClient(t, NewNotifierPlugin(), host)
+
+	response, err := client.Execute(t.Context(), executeRequest(t, notifier.OperationUpload, map[string]any{
+		"backend": "recording", "channel": "files", "filename": "report.txt", "content": "report",
+	}, "host-issued-scope"))
+
+	require.NoError(t, err)
+	require.True(t, response.Success)
+	assert.Equal(t, "recording.upload", host.request().QualifiedOperation)
+	assert.Equal(t, host.response.Result.Data, response.Data)
+}
+
 func TestNotifierPluginSanitizesBusinessFailure(t *testing.T) {
 	want := &pluginv1.ExecuteResponse{
 		Success: false,
@@ -389,9 +414,16 @@ func contractMeta(contract notifier.Contract) sdk.OperationMeta {
 			Default: defaultValue, Validation: input.Validation,
 		})
 	}
+	types := map[string]string{
+		"ok":         sdk.InputTypeBoolean,
+		"message_id": sdk.InputTypeString,
+		"channel":    sdk.InputTypeString,
+		"file_id":    sdk.InputTypeString,
+		"permalink":  sdk.InputTypeString,
+	}
 	outputs := make([]sdk.OutputMeta, len(contract.Outputs))
 	for i, name := range contract.Outputs {
-		outputs[i] = sdk.OutputMeta{Name: name}
+		outputs[i] = sdk.OutputMeta{Name: name, Type: types[name]}
 	}
 
 	return sdk.OperationMeta{Inputs: inputs, Outputs: outputs}

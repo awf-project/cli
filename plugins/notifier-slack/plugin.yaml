@@ -1,0 +1,17 @@
+name: notifier-slack
+version: 1.0.0
+description: Slack adapter for the AWF notifier port
+awf_version: ">=0.7.0"
+author: AWF Project
+license: MIT
+capabilities:
+  - operations
+config:
+  token:
+    type: string
+    required: true
+    description: "Slack Bot OAuth token (xoxb-...)"
+  default_channel:
+    type: string
+    required: false
+    description: "Default channel for messages when not specified in inputs"

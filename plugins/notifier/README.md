@@ -56,7 +56,14 @@ delegation:
     - recording.upload
 ```
 
-The adapter must advertise each operation you allow. The Notifier does not include Slack or Discord adapters; supply a compatible adapter plugin separately.
+For Slack and Discord, replace `recording` in the allow-list with the backend name below. Keep existing permissions and add only the operations your workflow uses. For example, sending to both services requires `notifier-slack.send` and `notifier-discord.send`.
+
+| Adapter setup | Backend | Example channel |
+| --- | --- | --- |
+| [Slack](../notifier-slack/README.md) | `notifier-slack` | `"C01234567"` |
+| [Discord](../notifier-discord/README.md) | `notifier-discord` | `"123456789012345678"` |
+
+Install each adapter you need separately. Direct adapter operations work without the router.
 
 ## Configure plugin defaults
 
@@ -113,6 +120,12 @@ text: "Release published"
 The Notifier manifest must also allow `webhook.send` for that override to work.
 
 Backend names must be nonblank, must not contain dots, and must not be `notifier`. The adapter must advertise the exact operation and the installed Notifier manifest must explicitly authorize that backend-operation pair. A missing, unavailable, or unauthorized target fails deterministically; AWF does not silently select a fallback adapter.
+
+## Slack and Discord retries
+
+Both adapters make up to three attempts per rate-limited request. They honor the full provider delay, even above 30 seconds. An unrepresentable delay stops retries. Missing or invalid delay hints trigger waits of one second and then two seconds. Cancellation interrupts a pending wait.
+
+Portable operations report a generic adapter failure. Check the installed router allow-list, adapter configuration and provider permissions before retrying.
 
 ## Validation
 

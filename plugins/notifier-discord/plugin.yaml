@@ -1,0 +1,17 @@
+name: notifier-discord
+version: 1.0.0
+description: Discord adapter for the AWF notifier port
+awf_version: ">=0.7.0"
+author: AWF Project
+license: MIT
+capabilities:
+  - operations
+config:
+  bot_token:
+    type: string
+    required: false
+    description: "Discord Bot token (pour les operations completes)"
+  webhook_url:
+    type: string
+    required: false
+    description: "Discord Webhook URL (pour l'envoi simple sans bot)"
