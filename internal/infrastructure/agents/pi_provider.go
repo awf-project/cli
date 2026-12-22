@@ -92,10 +92,7 @@ func (p *PiProvider) Execute(ctx context.Context, prompt string, options map[str
 	// output_format processing sees the response, not the event envelope.
 	if output, ok := run.output(); ok {
 		result.Output = output
-		if result.TokensEstimated {
-			tokens, _ := p.base.tokenizer.CountTokens(output) //nolint:errcheck // ApproximationTokenizer never errors with a valid ratio
-			result.Tokens = tokens
-		}
+		p.base.recountAgentTokenUsage(result, output)
 	}
 
 	userFormat, _ := getStringOption(options, "output_format")

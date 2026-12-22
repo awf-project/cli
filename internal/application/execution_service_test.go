@@ -13,6 +13,7 @@ import (
 	"github.com/awf-project/cli/internal/domain/ports"
 	"github.com/awf-project/cli/internal/domain/workflow"
 	testmocks "github.com/awf-project/cli/internal/testutil/mocks"
+	"github.com/awf-project/cli/pkg/interpolation"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -887,6 +888,8 @@ func TestExecutionServicePersistsReportedAgentMetadata(t *testing.T) {
 	providerErr := errors.New("provider failed after returning a partial result")
 	positiveCost := 0.0042
 	zeroCost := 0.0
+	usageInput := 5
+	usageTotal := 12
 	tests := []struct {
 		name           string
 		resumable      bool
@@ -933,6 +936,7 @@ func TestExecutionServicePersistsReportedAgentMetadata(t *testing.T) {
 				return &workflow.AgentResult{
 					Provider: "claude", Model: tt.model, Output: tt.output, Tokens: tt.tokensUsed,
 					TokensEstimated: tt.tokensEstimate, CostUSD: tt.cost,
+					Usage: workflow.TokenUsage{Input: &usageInput, Total: &usageTotal},
 				}, tt.resultErr
 			})
 			provider.SetConversationFunc(func(_ context.Context, state *workflow.ConversationState, _ string, _ map[string]any, _, _ io.Writer) (*workflow.ConversationResult, error) {
@@ -943,6 +947,7 @@ func TestExecutionServicePersistsReportedAgentMetadata(t *testing.T) {
 					Provider: "claude", Model: tt.model, State: state, Output: tt.output,
 					TokensInput: tt.tokensInput, TokensOutput: tt.tokensOutput, TokensTotal: tt.tokensUsed,
 					TokensEstimated: tt.tokensEstimate, CostUSD: tt.cost,
+					Usage: workflow.TokenUsage{Input: &usageInput, Total: &usageTotal},
 				}, tt.resultErr
 			})
 			var conversation *workflow.ConversationConfig
@@ -978,6 +983,17 @@ func TestExecutionServicePersistsReportedAgentMetadata(t *testing.T) {
 				assert.Equal(t, tt.resultErr.Error(), state.Error)
 			} else {
 				assert.Empty(t, state.Error)
+			}
+			if tt.name == "ordinary success with positive cost" {
+				resolver := interpolation.NewTemplateResolver()
+				intCtx := svc.buildInterpolationContext(execCtx)
+				legacyTokens, resolveErr := resolver.Resolve("{{.states.ask.TokensUsed}}", intCtx)
+				require.NoError(t, resolveErr)
+				assert.Equal(t, "12", legacyTokens)
+
+				_, resolveErr = resolver.Resolve("{{.states.ask.Usage}}", intCtx)
+				require.Error(t, resolveErr)
+				assert.Contains(t, resolveErr.Error(), "Usage")
 			}
 		})
 	}

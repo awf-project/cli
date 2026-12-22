@@ -2,420 +2,475 @@ package application_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
+	"strings"
+	"sync"
 	"testing"
-	"time"
 
+	"github.com/awf-project/cli/internal/application"
 	"github.com/awf-project/cli/internal/domain/ports"
 	"github.com/awf-project/cli/internal/domain/workflow"
-	"github.com/stretchr/testify/mock"
+	testmocks "github.com/awf-project/cli/internal/testutil/mocks"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// TestAgentCallSpan_EmitsProviderAttribute verifies that agent.call span emits
-// the provider attribute with the resolved provider name from the agent config.
-func TestAgentCallSpan_EmitsProviderAttribute(t *testing.T) {
-	wf := &workflow.Workflow{
-		Name:    "test",
-		Initial: "agent_step",
-		Steps: map[string]*workflow.Step{
-			"agent_step": {
-				Name: "agent_step",
-				Type: workflow.StepTypeAgent,
-				Agent: &workflow.AgentConfig{
-					Provider: "claude",
-					Prompt:   "test prompt",
-					Options:  map[string]any{},
+func TestAgentCallTelemetryAttributesStepModelAndMeasuredTokenUsage(t *testing.T) {
+	zero := 0
+	ordinaryInput, ordinaryOutput, ordinaryCached, ordinaryTotal := 10, 5, 2, 15
+	fullOutput, fullTotal := 8, 8
+	tests := []struct {
+		name         string
+		path         agentCallPath
+		result       *workflow.AgentResult
+		convResult   *workflow.ConversationResult
+		outputFormat workflow.OutputFormat
+		wantErr      string
+		want         map[string]any
+	}{
+		{
+			name: "ordinary measured usage prefers effective result model",
+			path: agentCallOrdinary,
+			result: &workflow.AgentResult{
+				Provider: "resolved-provider", Model: "effective-ordinary-model", Output: "completion-canary",
+				Tokens: 999,
+				Usage: workflow.TokenUsage{
+					Input: &ordinaryInput, Output: &ordinaryOutput, CachedInput: &ordinaryCached, Total: &ordinaryTotal,
 				},
-				OnSuccess: "end",
 			},
-			"end": {
-				Name: "end",
-				Type: workflow.StepTypeTerminal,
+			want: map[string]any{
+				"step.name": "ask", "provider": "resolved-provider", "model": "effective-ordinary-model",
+				"tokens_input": 10, "tokens_output": 5, "tokens_cached_input": 2,
+				"tokens_total": 15, "tokens_used": 15, "tokens_estimated": false,
+			},
+		},
+		{
+			name: "resumable estimated usage preserves explicit zero",
+			path: agentCallResumable,
+			convResult: &workflow.ConversationResult{
+				Provider: "resolved-provider", Model: "effective-resumable-model", Output: "completion-canary",
+				TokensTotal: 777,
+				Usage:       workflow.TokenUsage{Input: &zero, Total: &zero, Estimated: true},
+			},
+			want: map[string]any{
+				"step.name": "ask", "provider": "resolved-provider", "model": "effective-resumable-model",
+				"tokens_input": 0, "tokens_total": 0, "tokens_used": 0, "tokens_estimated": true,
+			},
+		},
+		{
+			name: "full conversation projects the returned turn usage",
+			path: agentCallFullConversation,
+			convResult: &workflow.ConversationResult{
+				Provider: "resolved-provider", Model: "effective-conversation-model", Output: "completion-canary",
+				TokensTotal: 888,
+				Usage:       workflow.TokenUsage{Output: &fullOutput, Total: &fullTotal},
+			},
+			want: map[string]any{
+				"step.name": "ask", "provider": "resolved-provider", "model": "effective-conversation-model",
+				"tokens_output": 8, "tokens_total": 8, "tokens_used": 8, "tokens_estimated": false,
+			},
+		},
+		{
+			name:         "ordinary projects result before malformed output format fails",
+			path:         agentCallOrdinary,
+			outputFormat: workflow.OutputFormatJSON,
+			result: &workflow.AgentResult{
+				Provider: "resolved-provider", Model: "format-ordinary-model", Output: "not-json",
+				Usage: workflow.TokenUsage{Total: &ordinaryTotal},
+			},
+			wantErr: "output format processing",
+			want: map[string]any{
+				"step.name": "ask", "provider": "resolved-provider", "model": "format-ordinary-model",
+				"tokens_total": 15, "tokens_used": 15, "tokens_estimated": false,
+			},
+		},
+		{
+			name:         "resumable projects result before malformed output format fails",
+			path:         agentCallResumable,
+			outputFormat: workflow.OutputFormatJSON,
+			convResult: &workflow.ConversationResult{
+				Provider: "resolved-provider", Model: "format-resumable-model", Output: "not-json",
+				Usage: workflow.TokenUsage{Total: &ordinaryTotal},
+			},
+			wantErr: "output format processing",
+			want: map[string]any{
+				"step.name": "ask", "provider": "resolved-provider", "model": "format-resumable-model",
+				"tokens_total": 15, "tokens_used": 15, "tokens_estimated": false,
+			},
+		},
+		{
+			name:         "full conversation projects result before malformed output format fails",
+			path:         agentCallFullConversation,
+			outputFormat: workflow.OutputFormatJSON,
+			convResult: &workflow.ConversationResult{
+				Provider: "resolved-provider", Model: "format-conversation-model", Output: "not-json",
+				Usage: workflow.TokenUsage{Total: &fullTotal},
+			},
+			wantErr: "output format processing",
+			want: map[string]any{
+				"step.name": "ask", "provider": "resolved-provider", "model": "format-conversation-model",
+				"tokens_total": 8, "tokens_used": 8, "tokens_estimated": false,
 			},
 		},
 	}
 
-	mockTracer := new(MockTracer)
-	mockAgentSpan := newMockSpan()
-	mockOtherSpan := newMockSpan()
-
-	mockTracer.On("Start", mock.Anything, "agent.call").
-		Return(context.Background(), mockAgentSpan)
-	mockTracer.On("Start", mock.Anything, mock.Anything).
-		Return(context.Background(), mockOtherSpan)
-
-	mockAgentProvider := new(MockAgentProvider)
-	mockAgentProvider.On("Execute", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
-		Return(&workflow.AgentResult{
-			Provider:  "claude",
-			Output:    "response",
-			Tokens:    150,
-			StartedAt: time.Now(),
-		}, nil)
-
-	mockRegistry := new(MockAgentRegistry)
-	mockRegistry.On("Get", "claude").Return(mockAgentProvider, nil)
-
-	svc, _ := NewTestHarness(t).
-		WithWorkflow("test", wf).
-		Build()
-	svc.SetTracer(mockTracer)
-	svc.SetAgentRegistry(mockRegistry)
-
-	_, err := svc.RunWithWorkflowAndRunID(context.Background(), wf, nil, "test-run")
-	require.NoError(t, err)
-
-	mockAgentSpan.AssertCalled(t, "SetAttribute", "provider", "claude")
+	for i := range tests {
+		tt := &tests[i]
+		t.Run(tt.name, func(t *testing.T) {
+			span, logs, err := runAgentCallTelemetryScenario(t, agentCallTelemetryScenario{
+				path: tt.path, result: tt.result, conversationResult: tt.convResult, outputFormat: tt.outputFormat,
+			})
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tt.wantErr)
+			}
+			attrs, recordedErrors, errorStatusCalls, endCount := span.snapshot()
+			assert.Equal(t, tt.want, telemetryAttributes(attrs))
+			assert.Equal(t, 1, endCount)
+			assert.Empty(t, recordedErrors, "result projection must not take over error recording")
+			assert.Zero(t, errorStatusCalls, "result projection must not take over span status")
+			assertAgentTelemetryAllowedAndConfidential(t, attrs)
+			assertNoUsageProjectionLog(t, logs)
+		})
+	}
 }
 
-// TestAgentCallSpan_EmitsModelAttribute verifies that agent.call span emits
-// the model attribute extracted from step.Agent.Options["model"].
-func TestAgentCallSpan_EmitsModelAttribute(t *testing.T) {
+func TestAgentCallTelemetryOmitsUnavailableTokenUsage(t *testing.T) {
+	providerErr := errors.New("provider-error-canary")
+	partialInput, partialCached := 4, 3
+	tests := []struct {
+		name       string
+		path       agentCallPath
+		result     *workflow.AgentResult
+		convResult *workflow.ConversationResult
+		resultErr  error
+		wantErr    string
+		unresolved bool
+		want       map[string]any
+	}{
+		{
+			name: "ordinary result without usage omits all token attributes",
+			path: agentCallOrdinary,
+			result: &workflow.AgentResult{
+				Provider: "resolved-provider", Model: "effective-model", Output: "completion-canary",
+			},
+			want: map[string]any{"step.name": "ask", "provider": "resolved-provider", "model": "effective-model"},
+		},
+		{
+			name: "resumable partial result failure emits only known input",
+			path: agentCallResumable,
+			convResult: &workflow.ConversationResult{
+				Provider: "resolved-provider", Model: "partial-resumable-model", Output: "completion-canary",
+				Usage: workflow.TokenUsage{Input: &partialInput, Estimated: true},
+			},
+			resultErr: providerErr,
+			want: map[string]any{
+				"step.name": "ask", "provider": "resolved-provider", "model": "partial-resumable-model",
+				"tokens_input": 4, "tokens_estimated": true,
+			},
+		},
+		{
+			name: "full conversation partial result failure emits only known cached input",
+			path: agentCallFullConversation,
+			convResult: &workflow.ConversationResult{
+				Provider: "resolved-provider", Model: "partial-conversation-model", Output: "completion-canary",
+				Usage: workflow.TokenUsage{CachedInput: &partialCached},
+			},
+			resultErr: providerErr,
+			want: map[string]any{
+				"step.name": "ask", "provider": "resolved-provider", "model": "partial-conversation-model",
+				"tokens_cached_input": 3, "tokens_estimated": false,
+			},
+		},
+		{
+			name:      "ordinary no-result failure fabricates no result attributes",
+			path:      agentCallOrdinary,
+			resultErr: providerErr,
+			want:      map[string]any{"step.name": "ask", "provider": "resolved-provider"},
+		},
+		{
+			name:      "full conversation no-result failure still identifies the invoked provider",
+			path:      agentCallFullConversation,
+			resultErr: providerErr,
+			want:      map[string]any{"step.name": "ask", "provider": "resolved-provider"},
+		},
+		{
+			name:       "unresolved provider failure retains step identity without fabricating provider",
+			path:       agentCallOrdinary,
+			unresolved: true,
+			wantErr:    "provider not found: unresolved-provider",
+			want:       map[string]any{"step.name": "ask"},
+		},
+	}
+
+	for i := range tests {
+		tt := &tests[i]
+		t.Run(tt.name, func(t *testing.T) {
+			span, logs, err := runAgentCallTelemetryScenario(t, agentCallTelemetryScenario{
+				path: tt.path, result: tt.result, conversationResult: tt.convResult, resultErr: tt.resultErr,
+				unresolvedProvider: tt.unresolved,
+			})
+			switch {
+			case tt.resultErr != nil:
+				require.ErrorIs(t, err, tt.resultErr)
+			case tt.wantErr != "":
+				require.ErrorContains(t, err, tt.wantErr)
+			default:
+				require.NoError(t, err)
+			}
+			attrs, recordedErrors, errorStatusCalls, endCount := span.snapshot()
+			assert.Equal(t, tt.want, telemetryAttributes(attrs))
+			assert.Equal(t, 1, endCount)
+			assert.Empty(t, recordedErrors, "result projection must not take over error recording")
+			assert.Zero(t, errorStatusCalls, "result projection must not take over span status")
+			assertAgentTelemetryAllowedAndConfidential(t, attrs)
+			assertNoUsageProjectionLog(t, logs)
+		})
+	}
+}
+
+type agentCallPath int
+
+const (
+	agentCallOrdinary agentCallPath = iota
+	agentCallResumable
+	agentCallFullConversation
+)
+
+type agentCallTelemetryScenario struct {
+	path               agentCallPath
+	result             *workflow.AgentResult
+	conversationResult *workflow.ConversationResult
+	resultErr          error
+	outputFormat       workflow.OutputFormat
+	unresolvedProvider bool
+}
+
+func runAgentCallTelemetryScenario(
+	t *testing.T,
+	scenario agentCallTelemetryScenario,
+) (*agentCallRecordingSpan, []testmocks.LogMessage, error) {
+	t.Helper()
+
+	provider := testmocks.NewMockAgentProvider("resolved-provider")
+	provider.SetExecuteFunc(func(context.Context, string, map[string]any, io.Writer, io.Writer) (*workflow.AgentResult, error) {
+		return scenario.result, scenario.resultErr
+	})
+	provider.SetConversationFunc(func(context.Context, *workflow.ConversationState, string, map[string]any, io.Writer, io.Writer) (*workflow.ConversationResult, error) {
+		return scenario.conversationResult, scenario.resultErr
+	})
+	registry := &aliasAgentRegistry{provider: provider, unresolved: scenario.unresolvedProvider}
+
+	conversation := (*workflow.ConversationConfig)(nil)
+	mode := ""
+	if scenario.path == agentCallResumable {
+		conversation = &workflow.ConversationConfig{}
+	}
+	if scenario.path == agentCallFullConversation {
+		conversation = &workflow.ConversationConfig{}
+		mode = "conversation"
+	}
 	wf := &workflow.Workflow{
-		Name:    "test",
-		Initial: "agent_step",
+		Name: "agent-telemetry", Initial: "ask",
 		Steps: map[string]*workflow.Step{
-			"agent_step": {
-				Name: "agent_step",
-				Type: workflow.StepTypeAgent,
+			"ask": {
+				Name: "ask", Type: workflow.StepTypeAgent,
 				Agent: &workflow.AgentConfig{
-					Provider: "claude",
-					Prompt:   "test prompt",
-					Options: map[string]any{
-						"model": "claude-3-sonnet-20240229",
+					Provider: "provider-alias", Mode: mode, Conversation: conversation, OutputFormat: scenario.outputFormat,
+					Prompt: "prompt-canary", Options: map[string]any{
+						"model": "requested-model-must-not-win", "api_key": "api-key-canary",
 					},
 				},
-				OnSuccess: "end",
+				OnSuccess: "done",
 			},
-			"end": {
-				Name: "end",
-				Type: workflow.StepTypeTerminal,
-			},
+			"done": {Name: "done", Type: workflow.StepTypeTerminal},
 		},
 	}
 
-	mockTracer := new(MockTracer)
-	mockAgentSpan := newMockSpan()
-	mockOtherSpan := newMockSpan()
-
-	mockTracer.On("Start", mock.Anything, "agent.call").
-		Return(context.Background(), mockAgentSpan)
-	mockTracer.On("Start", mock.Anything, mock.Anything).
-		Return(context.Background(), mockOtherSpan)
-
-	mockAgentProvider := new(MockAgentProvider)
-	mockAgentProvider.On("Execute", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
-		Return(&workflow.AgentResult{
-			Provider:  "claude",
-			Output:    "response",
-			Tokens:    200,
-			StartedAt: time.Now(),
-		}, nil)
-
-	mockRegistry := new(MockAgentRegistry)
-	mockRegistry.On("Get", "claude").Return(mockAgentProvider, nil)
-
-	svc, _ := NewTestHarness(t).
-		WithWorkflow("test", wf).
-		Build()
-	svc.SetTracer(mockTracer)
-	svc.SetAgentRegistry(mockRegistry)
-
-	_, err := svc.RunWithWorkflowAndRunID(context.Background(), wf, nil, "test-run")
-	require.NoError(t, err)
-
-	mockAgentSpan.AssertCalled(t, "SetAttribute", "model", "claude-3-sonnet-20240229")
-}
-
-// TestAgentCallSpan_EmitsTokensUsedAttribute verifies that agent.call span emits
-// the tokens_used attribute with the actual token count from the agent result.
-func TestAgentCallSpan_EmitsTokensUsedAttribute(t *testing.T) {
-	wf := &workflow.Workflow{
-		Name:    "test",
-		Initial: "agent_step",
-		Steps: map[string]*workflow.Step{
-			"agent_step": {
-				Name: "agent_step",
-				Type: workflow.StepTypeAgent,
-				Agent: &workflow.AgentConfig{
-					Provider: "claude",
-					Prompt:   "test prompt",
-					Options:  map[string]any{},
-				},
-				OnSuccess: "end",
-			},
-			"end": {
-				Name: "end",
-				Type: workflow.StepTypeTerminal,
-			},
-		},
+	svc, mocks := NewTestHarness(t).WithWorkflow("agent-telemetry", wf).Build()
+	tracer := newAgentCallRecordingTracer()
+	svc.SetTracer(tracer)
+	svc.SetAgentRegistry(registry)
+	if scenario.path == agentCallFullConversation {
+		svc.SetConversationManager(&agentCallConversationExecutor{result: scenario.conversationResult, err: scenario.resultErr})
 	}
 
-	mockTracer := new(MockTracer)
-	mockAgentSpan := newMockSpan()
-	mockOtherSpan := newMockSpan()
-
-	mockTracer.On("Start", mock.Anything, "agent.call").
-		Return(context.Background(), mockAgentSpan)
-	mockTracer.On("Start", mock.Anything, mock.Anything).
-		Return(context.Background(), mockOtherSpan)
-
-	mockAgentProvider := new(MockAgentProvider)
-	mockAgentProvider.On("Execute", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
-		Return(&workflow.AgentResult{
-			Provider:  "claude",
-			Output:    "response",
-			Tokens:    350,
-			StartedAt: time.Now(),
-		}, nil)
-
-	mockRegistry := new(MockAgentRegistry)
-	mockRegistry.On("Get", "claude").Return(mockAgentProvider, nil)
-
-	svc, _ := NewTestHarness(t).
-		WithWorkflow("test", wf).
-		Build()
-	svc.SetTracer(mockTracer)
-	svc.SetAgentRegistry(mockRegistry)
-
-	_, err := svc.RunWithWorkflowAndRunID(context.Background(), wf, nil, "test-run")
-	require.NoError(t, err)
-
-	mockAgentSpan.AssertCalled(t, "SetAttribute", "tokens_used", 350)
+	_, err := svc.RunWithWorkflowAndRunID(context.Background(), wf, nil, "agent-telemetry-run")
+	span := tracer.singleAgentCallSpan(t)
+	return span, mocks.Logger.GetMessages(), err
 }
 
-// TestAgentCallSpan_EmitsAllAttributesTogether verifies that agent.call span
-// emits all three attributes (provider, model, tokens_used) in a single execution.
-func TestAgentCallSpan_EmitsAllAttributesTogether(t *testing.T) {
-	wf := &workflow.Workflow{
-		Name:    "test",
-		Initial: "agent_step",
-		Steps: map[string]*workflow.Step{
-			"agent_step": {
-				Name: "agent_step",
-				Type: workflow.StepTypeAgent,
-				Agent: &workflow.AgentConfig{
-					Provider: "gemini",
-					Prompt:   "test prompt",
-					Options: map[string]any{
-						"model": "gemini-2.0-flash",
-					},
-				},
-				OnSuccess: "end",
-			},
-			"end": {
-				Name: "end",
-				Type: workflow.StepTypeTerminal,
-			},
-		},
+type aliasAgentRegistry struct {
+	provider   ports.AgentProvider
+	unresolved bool
+}
+
+func (r *aliasAgentRegistry) Register(provider ports.AgentProvider) error {
+	r.provider = provider
+	return nil
+}
+
+func (r *aliasAgentRegistry) Get(name string) (ports.AgentProvider, error) {
+	if name != "resolved-provider" || r.provider == nil {
+		return nil, fmt.Errorf("provider not found: %s", name)
 	}
-
-	mockTracer := new(MockTracer)
-	mockAgentSpan := newMockSpan()
-	mockOtherSpan := newMockSpan()
-
-	mockTracer.On("Start", mock.Anything, "agent.call").
-		Return(context.Background(), mockAgentSpan)
-	mockTracer.On("Start", mock.Anything, mock.Anything).
-		Return(context.Background(), mockOtherSpan)
-
-	mockAgentProvider := new(MockAgentProvider)
-	mockAgentProvider.On("Execute", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
-		Return(&workflow.AgentResult{
-			Provider:  "gemini",
-			Output:    "response",
-			Tokens:    425,
-			StartedAt: time.Now(),
-		}, nil)
-
-	mockRegistry := new(MockAgentRegistry)
-	mockRegistry.On("Get", "gemini").Return(mockAgentProvider, nil)
-
-	svc, _ := NewTestHarness(t).
-		WithWorkflow("test", wf).
-		Build()
-	svc.SetTracer(mockTracer)
-	svc.SetAgentRegistry(mockRegistry)
-
-	_, err := svc.RunWithWorkflowAndRunID(context.Background(), wf, nil, "test-run")
-	require.NoError(t, err)
-
-	mockAgentSpan.AssertCalled(t, "SetAttribute", "provider", "gemini")
-	mockAgentSpan.AssertCalled(t, "SetAttribute", "model", "gemini-2.0-flash")
-	mockAgentSpan.AssertCalled(t, "SetAttribute", "tokens_used", 425)
+	return r.provider, nil
 }
 
-// TestAgentCallSpan_HandlesZeroTokens verifies that agent.call span correctly
-// handles the case where the agent result reports 0 tokens.
-func TestAgentCallSpan_HandlesZeroTokens(t *testing.T) {
-	wf := &workflow.Workflow{
-		Name:    "test",
-		Initial: "agent_step",
-		Steps: map[string]*workflow.Step{
-			"agent_step": {
-				Name: "agent_step",
-				Type: workflow.StepTypeAgent,
-				Agent: &workflow.AgentConfig{
-					Provider: "test-provider",
-					Prompt:   "test prompt",
-					Options:  map[string]any{},
-				},
-				OnSuccess: "end",
-			},
-			"end": {
-				Name: "end",
-				Type: workflow.StepTypeTerminal,
-			},
-		},
+func (r *aliasAgentRegistry) List() []string { return []string{"resolved-provider"} }
+func (r *aliasAgentRegistry) Has(name string) bool {
+	return name == "resolved-provider" && r.provider != nil
+}
+
+func (r *aliasAgentRegistry) ResolveAlias(name string) (string, map[string]any) {
+	if name == "provider-alias" {
+		if r.unresolved {
+			return "unresolved-provider", nil
+		}
+		return "resolved-provider", nil
 	}
-
-	mockTracer := new(MockTracer)
-	mockAgentSpan := newMockSpan()
-	mockOtherSpan := newMockSpan()
-
-	mockTracer.On("Start", mock.Anything, "agent.call").
-		Return(context.Background(), mockAgentSpan)
-	mockTracer.On("Start", mock.Anything, mock.Anything).
-		Return(context.Background(), mockOtherSpan)
-
-	mockAgentProvider := new(MockAgentProvider)
-	mockAgentProvider.On("Execute", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
-		Return(&workflow.AgentResult{
-			Provider:  "test-provider",
-			Output:    "response",
-			Tokens:    0,
-			StartedAt: time.Now(),
-		}, nil)
-
-	mockRegistry := new(MockAgentRegistry)
-	mockRegistry.On("Get", "test-provider").Return(mockAgentProvider, nil)
-
-	svc, _ := NewTestHarness(t).
-		WithWorkflow("test", wf).
-		Build()
-	svc.SetTracer(mockTracer)
-	svc.SetAgentRegistry(mockRegistry)
-
-	_, err := svc.RunWithWorkflowAndRunID(context.Background(), wf, nil, "test-run")
-	require.NoError(t, err)
-
-	mockAgentSpan.AssertCalled(t, "SetAttribute", "tokens_used", 0)
+	return name, nil
 }
 
-// TestAgentCallSpan_EmitsWhenNoModelOption verifies that agent.call span
-// handles the case where no model is specified in step.Agent.Options.
-func TestAgentCallSpan_EmitsWhenNoModelOption(t *testing.T) {
-	wf := &workflow.Workflow{
-		Name:    "test",
-		Initial: "agent_step",
-		Steps: map[string]*workflow.Step{
-			"agent_step": {
-				Name: "agent_step",
-				Type: workflow.StepTypeAgent,
-				Agent: &workflow.AgentConfig{
-					Provider: "claude",
-					Prompt:   "test prompt",
-					Options:  map[string]any{},
-				},
-				OnSuccess: "end",
-			},
-			"end": {
-				Name: "end",
-				Type: workflow.StepTypeTerminal,
-			},
-		},
+type agentCallConversationExecutor struct {
+	result *workflow.ConversationResult
+	err    error
+}
+
+func (e *agentCallConversationExecutor) ExecuteConversation(
+	context.Context,
+	*workflow.Step,
+	*workflow.ConversationConfig,
+	*workflow.ExecutionContext,
+	application.ContextBuilderFunc,
+	string,
+	io.Writer,
+	io.Writer,
+) (*workflow.ConversationResult, error) {
+	return e.result, e.err
+}
+
+type agentCallRecordingSpan struct {
+	mu          sync.Mutex
+	attributes  map[string]any
+	errors      []error
+	errorStatus int
+	endCount    int
+}
+
+func newAgentCallRecordingSpan() *agentCallRecordingSpan {
+	return &agentCallRecordingSpan{attributes: make(map[string]any)}
+}
+
+func (s *agentCallRecordingSpan) End() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.endCount++
+}
+
+func (s *agentCallRecordingSpan) SetAttribute(key string, value any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.attributes[key] = value
+}
+
+func (s *agentCallRecordingSpan) RecordError(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.errors = append(s.errors, err)
+}
+
+func (s *agentCallRecordingSpan) SetErrorStatus() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.errorStatus++
+}
+
+func (*agentCallRecordingSpan) AddEvent(string) {}
+
+func (s *agentCallRecordingSpan) snapshot() (map[string]any, []error, int, int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	attrs := make(map[string]any, len(s.attributes))
+	for key, value := range s.attributes {
+		attrs[key] = value
 	}
-
-	mockTracer := new(MockTracer)
-	mockAgentSpan := newMockSpan()
-	mockOtherSpan := newMockSpan()
-
-	mockTracer.On("Start", mock.Anything, "agent.call").
-		Return(context.Background(), mockAgentSpan)
-	mockTracer.On("Start", mock.Anything, mock.Anything).
-		Return(context.Background(), mockOtherSpan)
-
-	mockAgentProvider := new(MockAgentProvider)
-	mockAgentProvider.On("Execute", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
-		Return(&workflow.AgentResult{
-			Provider:  "claude",
-			Output:    "response",
-			Tokens:    100,
-			StartedAt: time.Now(),
-		}, nil)
-
-	mockRegistry := new(MockAgentRegistry)
-	mockRegistry.On("Get", "claude").Return(mockAgentProvider, nil)
-
-	svc, _ := NewTestHarness(t).
-		WithWorkflow("test", wf).
-		Build()
-	svc.SetTracer(mockTracer)
-	svc.SetAgentRegistry(mockRegistry)
-
-	_, err := svc.RunWithWorkflowAndRunID(context.Background(), wf, nil, "test-run")
-	require.NoError(t, err)
-
-	mockAgentSpan.AssertCalled(t, "SetAttribute", "provider", "claude")
-	mockAgentSpan.AssertCalled(t, "SetAttribute", "tokens_used", 100)
+	return attrs, append([]error(nil), s.errors...), s.errorStatus, s.endCount
 }
 
-// MockAgentProvider is a test double implementing ports.AgentProvider.
-type MockAgentProvider struct {
-	mock.Mock
+type agentCallRecordingTracer struct {
+	mu    sync.Mutex
+	spans []*agentCallRecordingSpan
 }
 
-func (m *MockAgentProvider) Execute(ctx context.Context, prompt string, opts map[string]any, stdout, stderr io.Writer) (*workflow.AgentResult, error) {
-	args := m.Called(ctx, prompt, opts, stdout, stderr)
-	if args.Get(0) == nil {
-		return nil, args.Error(1)
+func newAgentCallRecordingTracer() *agentCallRecordingTracer { return &agentCallRecordingTracer{} }
+
+func (t *agentCallRecordingTracer) Start(ctx context.Context, name string) (context.Context, ports.Span) {
+	span := newAgentCallRecordingSpan()
+	if name == "agent.call" {
+		t.mu.Lock()
+		t.spans = append(t.spans, span)
+		t.mu.Unlock()
 	}
-	return args.Get(0).(*workflow.AgentResult), args.Error(1)
+	return ctx, span
 }
 
-func (m *MockAgentProvider) ExecuteConversation(ctx context.Context, state *workflow.ConversationState, prompt string, opts map[string]any, stdout, stderr io.Writer) (*workflow.ConversationResult, error) {
-	args := m.Called(ctx, state, prompt, opts, stdout, stderr)
-	if args.Get(0) == nil {
-		return nil, args.Error(1)
+func (t *agentCallRecordingTracer) singleAgentCallSpan(testingT *testing.T) *agentCallRecordingSpan {
+	testingT.Helper()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	require.Len(testingT, t.spans, 1)
+	return t.spans[0]
+}
+
+func telemetryAttributes(attrs map[string]any) map[string]any {
+	telemetry := make(map[string]any)
+	for key, value := range attrs {
+		switch key {
+		case "step.name", "provider", "model", "tokens_input", "tokens_output", "tokens_cached_input", "tokens_total", "tokens_estimated", "tokens_used":
+			telemetry[key] = value
+		}
 	}
-	return args.Get(0).(*workflow.ConversationResult), args.Error(1)
+	return telemetry
 }
 
-func (m *MockAgentProvider) Name() string {
-	args := m.Called()
-	return args.String(0)
+var agentCallAllowedKeys = map[string]struct{}{
+	"workflow_id": {}, "attempt_id": {}, "workflow_attempt": {}, "project_reference": {},
+	"step.name": {}, "provider": {}, "model": {},
+	"tokens_input": {}, "tokens_output": {}, "tokens_cached_input": {}, "tokens_total": {},
+	"tokens_estimated": {}, "tokens_used": {},
 }
 
-func (m *MockAgentProvider) Validate() error {
-	args := m.Called()
-	return args.Error(0)
-}
-
-// MockAgentRegistry is a test double implementing ports.AgentRegistry.
-type MockAgentRegistry struct {
-	mock.Mock
-}
-
-func (m *MockAgentRegistry) Register(provider ports.AgentProvider) error {
-	args := m.Called(provider)
-	return args.Error(0)
-}
-
-func (m *MockAgentRegistry) Get(name string) (ports.AgentProvider, error) {
-	args := m.Called(name)
-	if args.Get(0) == nil {
-		return nil, args.Error(1)
+func assertAgentTelemetryAllowedAndConfidential(t *testing.T, attrs map[string]any) {
+	t.Helper()
+	canaries := []string{"prompt-canary", "completion-canary", "api-key-canary", "provider-error-canary"}
+	for key, value := range attrs {
+		assert.Contains(t, agentCallAllowedKeys, key)
+		serialized := fmt.Sprint(value)
+		for _, canary := range canaries {
+			assert.NotContains(t, key, canary)
+			assert.NotContains(t, serialized, canary)
+		}
 	}
-	return args.Get(0).(ports.AgentProvider), args.Error(1)
 }
 
-func (m *MockAgentRegistry) List() []string {
-	args := m.Called()
-	return args.Get(0).([]string)
+func assertNoUsageProjectionLog(t *testing.T, messages []testmocks.LogMessage) {
+	t.Helper()
+	for _, message := range messages {
+		assertNoUsageProjectionLogValue(t, "message", message.Msg)
+		for _, field := range message.Fields {
+			assertNoUsageProjectionLogValue(t, "field", fmt.Sprint(field))
+		}
+	}
 }
 
-func (m *MockAgentRegistry) Has(name string) bool {
-	args := m.Called(name)
-	return args.Bool(0)
+func assertNoUsageProjectionLogValue(t *testing.T, kind, value string) {
+	t.Helper()
+	for _, forbidden := range []string{"usage", "token", "model"} {
+		assert.NotContains(t, strings.ToLower(value), forbidden,
+			"usage/model projection must not add %s %q", kind, value)
+	}
 }

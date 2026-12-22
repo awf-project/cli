@@ -15,6 +15,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	domerrors "github.com/awf-project/cli/internal/domain/errors"
 	"github.com/awf-project/cli/internal/domain/workflow"
 	"github.com/awf-project/cli/pkg/httpx"
 	"github.com/stretchr/testify/assert"
@@ -135,7 +136,7 @@ func TestOpenAICompatibleProvider_Execute_EmptyPrompt(t *testing.T) {
 
 			result, err := provider.Execute(context.Background(), tt.prompt, options, nil, nil)
 			require.Error(t, err, "should return error for empty prompt")
-			assert.Contains(t, err.Error(), tt.wantErr)
+			assert.EqualError(t, err, tt.wantErr)
 			assert.Nil(t, result)
 		})
 	}
@@ -304,7 +305,7 @@ func TestOpenAICompatibleProvider_ExecuteConversation_NilState(t *testing.T) {
 
 	result, err := provider.ExecuteConversation(context.Background(), nil, "test", nil, nil, nil)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "conversation state cannot be nil")
+	assert.EqualError(t, err, "openai_compatible: conversation state cannot be nil")
 	assert.Nil(t, result)
 }
 
@@ -333,7 +334,7 @@ func TestOpenAICompatibleProvider_ExecuteConversation_EmptyPrompt(t *testing.T) 
 
 			result, err := provider.ExecuteConversation(context.Background(), state, tt.prompt, nil, nil, nil)
 			require.Error(t, err)
-			assert.Contains(t, err.Error(), tt.wantErr)
+			assert.EqualError(t, err, tt.wantErr)
 			assert.Nil(t, result)
 		})
 	}
@@ -412,23 +413,33 @@ func TestOpenAICompatibleProvider_APIKeyNeverInErrors(t *testing.T) {
 
 func TestOpenAICompatibleProvider_ValidationErrors(t *testing.T) {
 	tests := []struct {
-		name    string
-		options map[string]any
-		wantErr string
+		name      string
+		options   map[string]any
+		wantErr   string
+		wantCause string
 	}{
 		{
 			name: "missing base_url",
 			options: map[string]any{
 				"model": "llama",
 			},
-			wantErr: "base_url",
+			wantErr: "openai_compatible: base_url is required",
 		},
 		{
 			name: "missing model",
 			options: map[string]any{
 				"base_url": "http://localhost:11434/v1",
 			},
-			wantErr: "model",
+			wantErr: "openai_compatible: model is required",
+		},
+		{
+			name: "invalid base URL",
+			options: map[string]any{
+				"base_url": "not-a-url",
+				"model":    "llama",
+			},
+			wantErr:   "openai_compatible: invalid configuration: base_url configuration is invalid",
+			wantCause: "base_url configuration is invalid",
 		},
 		{
 			name: "negative temperature",
@@ -437,7 +448,7 @@ func TestOpenAICompatibleProvider_ValidationErrors(t *testing.T) {
 				"model":       "llama",
 				"temperature": -0.5,
 			},
-			wantErr: "temperature",
+			wantErr: "openai_compatible: temperature must be between 0 and 2, got -0.5",
 		},
 		{
 			name: "temperature too high",
@@ -446,7 +457,7 @@ func TestOpenAICompatibleProvider_ValidationErrors(t *testing.T) {
 				"model":       "llama",
 				"temperature": 2.5,
 			},
-			wantErr: "temperature",
+			wantErr: "openai_compatible: temperature must be between 0 and 2, got 2.5",
 		},
 		{
 			name: "negative max_tokens",
@@ -455,7 +466,7 @@ func TestOpenAICompatibleProvider_ValidationErrors(t *testing.T) {
 				"model":      "llama",
 				"max_tokens": -1,
 			},
-			wantErr: "max_completion_tokens must be non-negative",
+			wantErr: "openai_compatible: max_completion_tokens must be non-negative, got -1",
 		},
 		{
 			name: "temperature int too high",
@@ -464,7 +475,7 @@ func TestOpenAICompatibleProvider_ValidationErrors(t *testing.T) {
 				"model":       "llama",
 				"temperature": 3,
 			},
-			wantErr: "temperature",
+			wantErr: "openai_compatible: temperature must be between 0 and 2, got 3",
 		},
 		{
 			name: "top_p int too high",
@@ -473,7 +484,7 @@ func TestOpenAICompatibleProvider_ValidationErrors(t *testing.T) {
 				"model":    "llama",
 				"top_p":    2,
 			},
-			wantErr: "top_p",
+			wantErr: "openai_compatible: top_p must be between 0 and 1, got 2",
 		},
 		{
 			name: "temperature invalid type",
@@ -482,7 +493,7 @@ func TestOpenAICompatibleProvider_ValidationErrors(t *testing.T) {
 				"model":       "llama",
 				"temperature": "hot",
 			},
-			wantErr: "temperature must be a number",
+			wantErr: "openai_compatible: temperature must be a number, got string",
 		},
 		{
 			name: "top_p invalid type",
@@ -491,7 +502,7 @@ func TestOpenAICompatibleProvider_ValidationErrors(t *testing.T) {
 				"model":    "llama",
 				"top_p":    "high",
 			},
-			wantErr: "top_p must be a number",
+			wantErr: "openai_compatible: top_p must be a number, got string",
 		},
 	}
 
@@ -505,7 +516,10 @@ func TestOpenAICompatibleProvider_ValidationErrors(t *testing.T) {
 
 			result, err := provider.Execute(context.Background(), "test prompt", tt.options, nil, nil)
 			require.Error(t, err)
-			assert.Contains(t, err.Error(), tt.wantErr)
+			assert.EqualError(t, err, tt.wantErr)
+			if tt.wantCause != "" {
+				assert.EqualError(t, errors.Unwrap(err), tt.wantCause)
+			}
 			assert.Nil(t, result)
 		})
 	}
@@ -555,7 +569,7 @@ func TestOpenAICompatibleProvider_MaxCompletionTokensMigration(t *testing.T) {
 				"max_completion_tokens": -1,
 			},
 			wantErr:    true,
-			wantErrMsg: "max_completion_tokens must be non-negative",
+			wantErrMsg: "openai_compatible: max_completion_tokens must be non-negative, got -1",
 		},
 		{
 			name: "negative max_tokens (legacy) rejected",
@@ -565,7 +579,7 @@ func TestOpenAICompatibleProvider_MaxCompletionTokensMigration(t *testing.T) {
 				"max_tokens": -10,
 			},
 			wantErr:    true,
-			wantErrMsg: "max_completion_tokens must be non-negative",
+			wantErrMsg: "openai_compatible: max_completion_tokens must be non-negative, got -10",
 		},
 		{
 			name: "max_completion_tokens as float converted to int",
@@ -588,7 +602,7 @@ func TestOpenAICompatibleProvider_MaxCompletionTokensMigration(t *testing.T) {
 
 			if tt.wantErr {
 				require.Error(t, err, "expected error for %s", tt.name)
-				assert.Contains(t, err.Error(), tt.wantErrMsg)
+				assert.EqualError(t, err, tt.wantErrMsg)
 			} else {
 				// Expect HTTP error since we're not mocking HTTP, but validation should pass
 				if err != nil {
@@ -670,39 +684,397 @@ func ptrInt(v int) *int {
 	return &v
 }
 
-func TestOpenAICompatibleProvider_Execute_TokenTracking(t *testing.T) {
-	t.Run("tokens are actual not estimated", func(t *testing.T) {
-		provider := newTestOpenAICompatibleProvider()
-		options := map[string]any{
-			"base_url": "http://localhost:11434/v1",
-			"model":    "llama",
-		}
-
-		result, err := provider.Execute(context.Background(), "test", options, nil, nil)
-
-		require.NoError(t, err, "should execute without error")
-		require.NotNil(t, result, "should return result")
-		// Real implementation should have TokensEstimated=false
-		assert.False(t, result.TokensEstimated, "OpenAI-compatible provider should report actual tokens, not estimates")
-		assert.Greater(t, result.Tokens, 0, "Tokens should be populated from API response")
-	})
+type openAIUsageProjection struct {
+	usage           workflow.TokenUsage
+	model           string
+	tokens          int
+	tokensInput     int
+	tokensOutput    int
+	tokensTotal     int
+	tokensEstimated bool
 }
 
-func TestOpenAICompatibleProvider_ExecuteConversation_TokenTracking(t *testing.T) {
-	t.Run("conversation tokens from API usage", func(t *testing.T) {
-		provider := newTestOpenAICompatibleProvider()
-		state := workflow.NewConversationState("You are helpful")
+func openAIChatResponse(model *string, usage map[string]any, toolCall bool) map[string]any {
+	message := map[string]any{"role": "assistant", "content": "done"}
+	finishReason := "stop"
+	if toolCall {
+		finishReason = "tool_calls"
+		message["content"] = ""
+		message["tool_calls"] = []map[string]any{{
+			"id":   "call_usage",
+			"type": "function",
+			"function": map[string]any{
+				"name":      "echo_tool",
+				"arguments": `{}`,
+			},
+		}}
+	}
+	response := map[string]any{
+		"choices": []map[string]any{{
+			"message":       message,
+			"finish_reason": finishReason,
+		}},
+	}
+	if model != nil {
+		response["model"] = *model
+	}
+	if usage != nil {
+		response["usage"] = usage
+	}
+	return response
+}
 
-		result, err := provider.ExecuteConversation(context.Background(), state, "test", nil, nil, nil)
+func newScriptedOpenAIProvider(
+	t *testing.T,
+	requestModel string,
+	responses ...map[string]any,
+) (*OpenAICompatibleProvider, map[string]any, *atomic.Int32) {
+	t.Helper()
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		index := int(requests.Add(1)) - 1
+		if index >= len(responses) {
+			http.Error(w, "unexpected extra request", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(responses[index]); err != nil {
+			t.Errorf("encode scripted response: %v", err)
+		}
+	}))
+	t.Cleanup(server.Close)
 
-		require.NoError(t, err, "should execute without error")
-		require.NotNil(t, result, "should return result")
-		// Real implementation should track tokens from API usage
-		assert.False(t, result.TokensEstimated, "should use actual tokens from API")
-		assert.Greater(t, result.TokensTotal, 0, "total tokens should be set")
-		assert.Greater(t, result.TokensInput, 0, "input tokens should be set")
-		assert.Greater(t, result.TokensOutput, 0, "output tokens should be set")
-		assert.Equal(t, result.TokensInput+result.TokensOutput, result.TokensTotal)
+	provider := NewOpenAICompatibleProvider(WithHTTPClient(httpx.NewClient(httpx.WithDoer(server.Client()))))
+	options := map[string]any{"base_url": server.URL, "model": requestModel}
+	return provider, options, &requests
+}
+
+func runOpenAIUsageScenario(
+	t *testing.T,
+	mode string,
+	requestModel string,
+	responses ...map[string]any,
+) (openAIUsageProjection, int) {
+	t.Helper()
+	provider, options, requests := newScriptedOpenAIProvider(t, requestModel, responses...)
+
+	if mode == "ordinary" {
+		result, err := provider.Execute(context.Background(), "test", options, nil, nil)
+		require.NoError(t, err)
+		require.NotNil(t, result)
+		return openAIUsageProjection{
+			usage:           result.Usage,
+			model:           result.Model,
+			tokens:          result.Tokens,
+			tokensEstimated: result.TokensEstimated,
+		}, int(requests.Load())
+	}
+
+	result, err := provider.ExecuteConversation(
+		context.Background(),
+		workflow.NewConversationState("system"),
+		"test",
+		options,
+		nil,
+		nil,
+	)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	return openAIUsageProjection{
+		usage:           result.Usage,
+		model:           result.Model,
+		tokensInput:     result.TokensInput,
+		tokensOutput:    result.TokensOutput,
+		tokensTotal:     result.TokensTotal,
+		tokensEstimated: result.TokensEstimated,
+	}, int(requests.Load())
+}
+
+func TestOpenAICompatibleProviderMapsMeasuredTokenUsage(t *testing.T) {
+	responseModelA := "provider-model-a"
+	responseModelB := "provider-model-b"
+	emptyModel := ""
+	measuredUsage := map[string]any{
+		"prompt_tokens":     11,
+		"completion_tokens": 6,
+		"total_tokens":      17,
+		"prompt_tokens_details": map[string]any{
+			"cached_tokens": 3,
+		},
+	}
+	zeroUsage := map[string]any{
+		"prompt_tokens":     0,
+		"completion_tokens": 0,
+		"total_tokens":      0,
+		"prompt_tokens_details": map[string]any{
+			"cached_tokens": 0,
+		},
+	}
+	firstLoopUsage := map[string]any{
+		"prompt_tokens":     5,
+		"completion_tokens": 2,
+		"total_tokens":      100,
+		"prompt_tokens_details": map[string]any{
+			"cached_tokens": 1,
+		},
+	}
+	lastLoopUsage := map[string]any{
+		"prompt_tokens":     6,
+		"completion_tokens": 4,
+		"total_tokens":      200,
+		"prompt_tokens_details": map[string]any{
+			"cached_tokens": 2,
+		},
+	}
+
+	tests := []struct {
+		name         string
+		requestModel string
+		responses    []map[string]any
+		wantUsage    workflow.TokenUsage
+		wantModel    string
+		wantInput    int
+		wantOutput   int
+		wantTotal    int
+	}{
+		{
+			name:         "single response maps measured counts and response model",
+			requestModel: "requested-model",
+			responses:    []map[string]any{openAIChatResponse(&responseModelA, measuredUsage, false)},
+			wantUsage: workflow.TokenUsage{
+				Input: ptrInt(11), Output: ptrInt(6), CachedInput: ptrInt(3), Total: ptrInt(17),
+			},
+			wantModel: responseModelA,
+			wantInput: 11, wantOutput: 6, wantTotal: 17,
+		},
+		{
+			name:         "explicit zero remains known and uses resolved request model",
+			requestModel: "resolved-request-model",
+			responses:    []map[string]any{openAIChatResponse(nil, zeroUsage, false)},
+			wantUsage: workflow.TokenUsage{
+				Input: ptrInt(0), Output: ptrInt(0), CachedInput: ptrInt(0), Total: ptrInt(0),
+			},
+			wantModel: "resolved-request-model",
+		},
+		{
+			name:         "last response model wins and provider totals are summed",
+			requestModel: "requested-model",
+			responses: []map[string]any{
+				openAIChatResponse(&responseModelA, firstLoopUsage, true),
+				openAIChatResponse(&responseModelB, lastLoopUsage, false),
+			},
+			wantUsage: workflow.TokenUsage{
+				Input: ptrInt(11), Output: ptrInt(6), CachedInput: ptrInt(3), Total: ptrInt(300),
+			},
+			wantModel: responseModelB,
+			wantInput: 11, wantOutput: 6, wantTotal: 300,
+		},
+		{
+			name:         "earlier non-empty response model is retained",
+			requestModel: "requested-model",
+			responses: []map[string]any{
+				openAIChatResponse(&responseModelA, firstLoopUsage, true),
+				openAIChatResponse(nil, lastLoopUsage, false),
+			},
+			wantUsage: workflow.TokenUsage{
+				Input: ptrInt(11), Output: ptrInt(6), CachedInput: ptrInt(3), Total: ptrInt(300),
+			},
+			wantModel: responseModelA,
+			wantInput: 11, wantOutput: 6, wantTotal: 300,
+		},
+		{
+			name:         "absent and empty response models use resolved request model",
+			requestModel: "resolved-request-model",
+			responses: []map[string]any{
+				openAIChatResponse(nil, firstLoopUsage, true),
+				openAIChatResponse(&emptyModel, lastLoopUsage, false),
+			},
+			wantUsage: workflow.TokenUsage{
+				Input: ptrInt(11), Output: ptrInt(6), CachedInput: ptrInt(3), Total: ptrInt(300),
+			},
+			wantModel: "resolved-request-model",
+			wantInput: 11, wantOutput: 6, wantTotal: 300,
+		},
+	}
+
+	for _, test := range tests {
+		for _, mode := range []string{"ordinary", "conversation"} {
+			t.Run(test.name+"/"+mode, func(t *testing.T) {
+				got, requests := runOpenAIUsageScenario(t, mode, test.requestModel, test.responses...)
+				assert.Equal(t, test.wantUsage, got.usage)
+				assert.Equal(t, test.wantModel, got.model)
+				assert.False(t, got.tokensEstimated)
+				assert.Equal(t, len(test.responses), requests)
+				if mode == "ordinary" {
+					assert.Equal(t, test.wantTotal, got.tokens)
+					return
+				}
+				assert.Equal(t, test.wantInput, got.tokensInput)
+				assert.Equal(t, test.wantOutput, got.tokensOutput)
+				assert.Equal(t, test.wantTotal, got.tokensTotal)
+			})
+		}
+	}
+}
+
+func TestOpenAICompatibleProviderLeavesMissingUsageUnknown(t *testing.T) {
+	responseModel := "provider-model"
+	tests := []struct {
+		name       string
+		responses  []map[string]any
+		wantUsage  workflow.TokenUsage
+		wantInput  int
+		wantOutput int
+		wantTotal  int
+	}{
+		{
+			name:      "missing usage",
+			responses: []map[string]any{openAIChatResponse(&responseModel, nil, false)},
+		},
+		{
+			name: "partial usage",
+			responses: []map[string]any{openAIChatResponse(&responseModel, map[string]any{
+				"prompt_tokens": 11,
+				"total_tokens":  17,
+			}, false)},
+			wantUsage: workflow.TokenUsage{Input: ptrInt(11), Total: ptrInt(17)},
+			wantInput: 11,
+			wantTotal: 17,
+		},
+		{
+			name: "missing cached details",
+			responses: []map[string]any{openAIChatResponse(&responseModel, map[string]any{
+				"prompt_tokens": 11, "completion_tokens": 6, "total_tokens": 17,
+			}, false)},
+			wantUsage: workflow.TokenUsage{Input: ptrInt(11), Output: ptrInt(6), Total: ptrInt(17)},
+			wantInput: 11, wantOutput: 6, wantTotal: 17,
+		},
+		{
+			name: "one omitted loop field makes only that aggregate unknown",
+			responses: []map[string]any{
+				openAIChatResponse(&responseModel, map[string]any{
+					"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7,
+					"prompt_tokens_details": map[string]any{"cached_tokens": 1},
+				}, true),
+				openAIChatResponse(nil, map[string]any{
+					"prompt_tokens": 6, "total_tokens": 10,
+					"prompt_tokens_details": map[string]any{"cached_tokens": 2},
+				}, false),
+			},
+			wantUsage: workflow.TokenUsage{Input: ptrInt(11), CachedInput: ptrInt(3), Total: ptrInt(17)},
+			wantInput: 11,
+			wantTotal: 17,
+		},
+	}
+
+	for _, test := range tests {
+		for _, mode := range []string{"ordinary", "conversation"} {
+			t.Run(test.name+"/"+mode, func(t *testing.T) {
+				got, requests := runOpenAIUsageScenario(t, mode, "resolved-request-model", test.responses...)
+				assert.Equal(t, test.wantUsage, got.usage)
+				assert.Equal(t, responseModel, got.model)
+				assert.False(t, got.tokensEstimated)
+				assert.Equal(t, len(test.responses), requests)
+				if mode == "ordinary" {
+					assert.Equal(t, test.wantTotal, got.tokens)
+					return
+				}
+				assert.Equal(t, test.wantInput, got.tokensInput)
+				assert.Equal(t, test.wantOutput, got.tokensOutput)
+				assert.Equal(t, test.wantTotal, got.tokensTotal)
+			})
+		}
+	}
+}
+
+func TestOpenAICompatibleProviderPreservesToolCallErrors(t *testing.T) {
+	t.Run("tool list error wraps its cause", func(t *testing.T) {
+		cause := errors.New("tool registry unavailable")
+		provider := NewOpenAICompatibleProvider()
+		provider.SetToolRouter(&stubToolRouter{listErr: cause})
+
+		result, err := provider.Execute(context.Background(), "test", map[string]any{
+			"base_url": "http://unused.invalid",
+			"model":    "test-model",
+			workflow.MCPProxyConfigKey: &workflow.MCPProxyConfig{
+				Enable: true,
+			},
+		}, nil, nil)
+
+		assert.Nil(t, result)
+		assert.EqualError(t, err, "openai_compatible: list tools: tool registry unavailable")
+		assert.ErrorIs(t, err, cause)
+	})
+
+	t.Run("dispatch errors preserve content and causes", func(t *testing.T) {
+		t.Run("no router", func(t *testing.T) {
+			content, err := NewOpenAICompatibleProvider().dispatchToolCall(context.Background(), chatToolCall{})
+			assert.Equal(t, "error: no tool router configured", content)
+			assert.EqualError(t, err, "no tool router")
+		})
+
+		t.Run("invalid arguments", func(t *testing.T) {
+			provider := NewOpenAICompatibleProvider()
+			provider.SetToolRouter(&stubToolRouter{})
+			content, err := provider.dispatchToolCall(context.Background(), chatToolCall{
+				Function: struct {
+					Name      string `json:"name"`
+					Arguments string `json:"arguments"`
+				}{Name: "echo_tool", Arguments: `{broken`},
+			})
+			var syntaxErr *json.SyntaxError
+			assert.Equal(t, "error: invalid tool arguments for echo_tool", content)
+			assert.ErrorAs(t, err, &syntaxErr)
+		})
+
+		t.Run("router failure", func(t *testing.T) {
+			cause := errors.New("router failed")
+			provider := NewOpenAICompatibleProvider()
+			provider.SetToolRouter(&stubToolRouter{callErr: cause})
+			content, err := provider.dispatchToolCall(context.Background(), chatToolCall{
+				Function: struct {
+					Name      string `json:"name"`
+					Arguments string `json:"arguments"`
+				}{Name: "echo_tool", Arguments: `{}`},
+			})
+			assert.Equal(t, "error calling tool echo_tool: router failed", content)
+			assert.ErrorIs(t, err, cause)
+		})
+	})
+
+	assertGuard := func(t *testing.T, err error, message string) {
+		t.Helper()
+		var structuredErr *domerrors.StructuredError
+		require.ErrorAs(t, err, &structuredErr)
+		assert.Equal(t, domerrors.ErrorCodeUserMCPProxyInfiniteLoopGuard, structuredErr.Code)
+		assert.EqualError(t, err, message)
+	}
+
+	t.Run("empty tool calls trips typed guard", func(t *testing.T) {
+		response := openAIChatResponse(nil, nil, false)
+		response["choices"] = []map[string]any{{
+			"message":       map[string]any{"role": "assistant", "content": ""},
+			"finish_reason": "tool_calls",
+		}}
+		provider, options, requests := newScriptedOpenAIProvider(t, "test-model", response)
+		result, err := provider.Execute(context.Background(), "test", options, nil, nil)
+
+		assert.Nil(t, result)
+		assert.Equal(t, int32(1), requests.Load())
+		assertGuard(t, err, "openai_compatible: finish_reason=tool_calls but no tool_calls in response (infinite loop guard)")
+	})
+
+	t.Run("hard cap trips typed guard", func(t *testing.T) {
+		responses := make([]map[string]any, maxToolCallIterations)
+		for index := range responses {
+			responses[index] = openAIChatResponse(nil, nil, true)
+		}
+		provider, options, requests := newScriptedOpenAIProvider(t, "test-model", responses...)
+		result, err := provider.Execute(context.Background(), "test", options, nil, nil)
+
+		assert.Nil(t, result)
+		assert.Equal(t, int32(maxToolCallIterations), requests.Load())
+		assertGuard(t, err, "openai_compatible: tool-call loop exceeded 25 iterations (hard cap)")
 	})
 }
 
@@ -909,14 +1281,13 @@ func TestOpenAICompatibleProvider_Execute_JSONParsing_InvalidJSON(t *testing.T) 
 			"output_format": "json",
 		}
 
-		// The mock server returns plain text "This is a mock response..."
-		// When output_format is "json", parseJSONResponse should fail on non-JSON
 		result, err := provider.Execute(context.Background(), "Return invalid json: {broken", options, nil, nil)
 
-		// parseJSONResponse should return an error when response is not valid JSON
 		require.Error(t, err, "should error when response cannot be parsed as json")
 		assert.Nil(t, result, "should not return result when JSON parsing fails")
-		assert.Contains(t, err.Error(), "parse response as json", "error should mention json parsing")
+		assert.EqualError(t, err, "openai_compatible: failed to parse response as json: invalid character 'T' looking for beginning of value")
+		var syntaxErr *json.SyntaxError
+		assert.ErrorAs(t, err, &syntaxErr)
 	})
 }
 
@@ -941,22 +1312,20 @@ func TestOpenAICompatibleProvider_Execute_NoJSONOutputFormat(t *testing.T) {
 }
 
 func TestOpenAICompatibleProvider_Execute_JSONOutputFormat_TextOnly(t *testing.T) {
-	t.Run("output_format json with non-json response should error", func(t *testing.T) {
-		provider := newTestOpenAICompatibleProvider()
-		options := map[string]any{
-			"base_url":      "http://localhost:11434/v1",
-			"model":         "llama",
-			"output_format": "json",
-		}
+	t.Run("empty response cannot be parsed as json", func(t *testing.T) {
+		provider, options, requests := newScriptedOpenAIProvider(t, "llama", map[string]any{
+			"choices": []map[string]any{{
+				"message":       map[string]any{"role": "assistant", "content": ""},
+				"finish_reason": "stop",
+			}},
+		})
+		options["output_format"] = "json"
 
-		// The mock server returns plain text "This is a mock response..."
-		// When output_format is "json", parseJSONResponse must fail
 		result, err := provider.Execute(context.Background(), "What is 2+2?", options, nil, nil)
 
-		// parseJSONResponse should fail on non-json text
-		require.Error(t, err, "should error when response is not json")
-		assert.Nil(t, result, "should not return result on parse failure")
-		assert.Contains(t, err.Error(), "parse response as json", "error should mention json parsing")
+		assert.Nil(t, result)
+		assert.EqualError(t, err, "openai_compatible: response is empty, cannot parse as json")
+		assert.Equal(t, int32(1), requests.Load())
 	})
 }
 
@@ -1377,7 +1746,7 @@ func TestOpenAICompatibleProvider_HTTPErrorMapping_401Unauthorized_Execute(t *te
 		{
 			name:       "401 Unauthorized returns authentication failed error",
 			statusCode: 401,
-			wantErrMsg: "authentication failed",
+			wantErrMsg: "openai_compatible: authentication failed (HTTP 401)",
 		},
 	}
 
@@ -1393,7 +1762,7 @@ func TestOpenAICompatibleProvider_HTTPErrorMapping_401Unauthorized_Execute(t *te
 
 			require.Error(t, err, "should return error for 401 status")
 			assert.Nil(t, result, "should not return result on error")
-			assert.Contains(t, err.Error(), tt.wantErrMsg, "error should contain authentication failed message")
+			assert.EqualError(t, err, tt.wantErrMsg)
 		})
 	}
 }
@@ -1410,13 +1779,13 @@ func TestOpenAICompatibleProvider_HTTPErrorMapping_429RateLimited_Execute(t *tes
 			name:       "429 with Retry-After header includes duration",
 			statusCode: 429,
 			retryAfter: "60",
-			wantErrMsg: "rate limited",
+			wantErrMsg: "openai_compatible: rate limited, retry after 60 (HTTP 429)",
 		},
 		{
 			name:       "429 without Retry-After header",
 			statusCode: 429,
 			retryAfter: "",
-			wantErrMsg: "rate limited",
+			wantErrMsg: "openai_compatible: rate limited (HTTP 429)",
 		},
 	}
 
@@ -1432,11 +1801,7 @@ func TestOpenAICompatibleProvider_HTTPErrorMapping_429RateLimited_Execute(t *tes
 
 			require.Error(t, err, "should return error for 429 status")
 			assert.Nil(t, result, "should not return result on error")
-			assert.Contains(t, err.Error(), tt.wantErrMsg, "error should contain rate limited message")
-
-			if tt.retryAfter != "" {
-				assert.Contains(t, err.Error(), tt.retryAfter, "error should include Retry-After value")
-			}
+			assert.EqualError(t, err, tt.wantErrMsg)
 		})
 	}
 }
@@ -1451,17 +1816,17 @@ func TestOpenAICompatibleProvider_HTTPErrorMapping_5xxServerError_Execute(t *tes
 		{
 			name:       "500 Internal Server Error",
 			statusCode: 500,
-			wantErrMsg: "server error",
+			wantErrMsg: "openai_compatible: server error (HTTP 500)",
 		},
 		{
 			name:       "502 Bad Gateway",
 			statusCode: 502,
-			wantErrMsg: "server error",
+			wantErrMsg: "openai_compatible: server error (HTTP 502)",
 		},
 		{
 			name:       "503 Service Unavailable",
 			statusCode: 503,
-			wantErrMsg: "server error",
+			wantErrMsg: "openai_compatible: server error (HTTP 503)",
 		},
 	}
 
@@ -1477,7 +1842,7 @@ func TestOpenAICompatibleProvider_HTTPErrorMapping_5xxServerError_Execute(t *tes
 
 			require.Error(t, err, "should return error for 5xx status")
 			assert.Nil(t, result, "should not return result on error")
-			assert.Contains(t, err.Error(), tt.wantErrMsg, "error should contain server error message")
+			assert.EqualError(t, err, tt.wantErrMsg)
 		})
 	}
 }
@@ -1492,17 +1857,17 @@ func TestOpenAICompatibleProvider_HTTPErrorMapping_400BadRequest_Execute(t *test
 		{
 			name:       "400 Bad Request",
 			statusCode: 400,
-			wantErrMsg: "bad request",
+			wantErrMsg: "openai_compatible: bad request (HTTP 400)",
 		},
 		{
 			name:       "403 Forbidden",
 			statusCode: 403,
-			wantErrMsg: "bad request",
+			wantErrMsg: "openai_compatible: bad request (HTTP 403)",
 		},
 		{
 			name:       "404 Not Found",
 			statusCode: 404,
-			wantErrMsg: "bad request",
+			wantErrMsg: "openai_compatible: bad request (HTTP 404)",
 		},
 	}
 
@@ -1518,7 +1883,7 @@ func TestOpenAICompatibleProvider_HTTPErrorMapping_400BadRequest_Execute(t *test
 
 			require.Error(t, err, "should return error for 4xx status")
 			assert.Nil(t, result, "should not return result on error")
-			assert.Contains(t, err.Error(), tt.wantErrMsg, "error should contain bad request message")
+			assert.EqualError(t, err, tt.wantErrMsg)
 		})
 	}
 }
@@ -1536,7 +1901,7 @@ func TestOpenAICompatibleProvider_HTTPErrorMapping_401Unauthorized_ExecuteConver
 
 	require.Error(t, err, "should return error for 401 status")
 	assert.Nil(t, result, "should not return result on error")
-	assert.Contains(t, err.Error(), "authentication failed", "error should contain authentication failed message")
+	assert.EqualError(t, err, "openai_compatible: authentication failed (HTTP 401)")
 }
 
 func TestOpenAICompatibleProvider_HTTPErrorMapping_429RateLimited_ExecuteConversation(t *testing.T) {
@@ -1552,7 +1917,7 @@ func TestOpenAICompatibleProvider_HTTPErrorMapping_429RateLimited_ExecuteConvers
 
 	require.Error(t, err, "should return error for 429 status")
 	assert.Nil(t, result, "should not return result on error")
-	assert.Contains(t, err.Error(), "rate limited", "error should contain rate limited message")
+	assert.EqualError(t, err, "openai_compatible: rate limited, retry after 120 (HTTP 429)")
 }
 
 func TestOpenAICompatibleProvider_HTTPErrorMapping_5xxServerError_ExecuteConversation(t *testing.T) {
@@ -1568,7 +1933,7 @@ func TestOpenAICompatibleProvider_HTTPErrorMapping_5xxServerError_ExecuteConvers
 
 	require.Error(t, err, "should return error for 5xx status")
 	assert.Nil(t, result, "should not return result on error")
-	assert.Contains(t, err.Error(), "server error", "error should contain server error message")
+	assert.EqualError(t, err, "openai_compatible: server error (HTTP 503)")
 }
 
 func TestOpenAICompatibleProvider_HTTPErrorMapping_APIKeyNeverInError(t *testing.T) {
@@ -1994,6 +2359,5 @@ func TestOpenAICompatibleProvider_HTTPErrorMapping_UnexpectedStatus_Execute(t *t
 
 	require.Error(t, err, "should return error for unexpected status")
 	assert.Nil(t, result, "should not return result on error")
-	assert.Contains(t, err.Error(), "unexpected status", "error should mention unexpected status")
-	assert.Contains(t, err.Error(), "418", "error should include the status code")
+	assert.EqualError(t, err, "openai_compatible: unexpected status (HTTP 418)")
 }

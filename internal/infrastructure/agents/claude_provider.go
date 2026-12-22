@@ -87,10 +87,7 @@ func (p *ClaudeProvider) Execute(ctx context.Context, prompt string, options map
 	// downstream JSON post-processing.
 	if extracted, found := p.extractClaudeText(rawOutput); found {
 		result.Output = extracted
-		if result.TokensEstimated {
-			tokens, _ := p.base.tokenizer.CountTokens(extracted) //nolint:errcheck // ApproximationTokenizer never errors with a valid ratio
-			result.Tokens = tokens
-		}
+		p.base.recountAgentTokenUsage(result, extracted)
 	}
 
 	if userFormat == "json" || userFormat == "stream-json" {

@@ -3008,6 +3008,7 @@ func (s *ExecutionService) executeAgentStep(
 
 	ctx, span := s.startSpan(ctx, "agent.call")
 	defer span.End()
+	span.SetAttribute("step.name", step.Name)
 	s.emitTranscriptStep(ctx, execCtx, step, transcript.EventTypeStepStarted)
 	defer s.emitTranscriptStep(ctx, execCtx, step, transcript.EventTypeStepCompleted)
 
@@ -3058,7 +3059,7 @@ func (s *ExecutionService) executeAgentStep(
 
 	// F033: Route to conversation execution if mode is "conversation"
 	if step.Agent.Mode == "conversation" {
-		nextStep, conversationErr := s.executeConversationStep(stepCtx, wf, step, execCtx)
+		nextStep, conversationErr := s.executeConversationStep(stepCtx, wf, step, execCtx, span)
 		return nextStep, classifyExecutionContextError(ctx, stepCtx, timeout, conversationErr)
 	}
 
@@ -3099,6 +3100,7 @@ func (s *ExecutionService) executeAgentStep(
 	if err != nil {
 		return "", fmt.Errorf("step %s: %w", step.Name, err)
 	}
+	setAgentCallResultAttributes(span, step.Name, resolvedProvider, "", workflow.TokenUsage{})
 
 	// The alias options sit under the step options. Both the audit log and the template resolution below see the merged set,
 	// so that an alias cannot enable dangerously_skip_permissions without the warning.
@@ -3181,22 +3183,12 @@ func (s *ExecutionService) executeAgentStep(
 		var convResult *workflow.ConversationResult
 		convResult, execErr = s.executeResumableAgentCall(stepCtx, step, provider, resolvedProvider, resolvedPrompt, opts, execCtx, wf.SourceDir)
 		if convResult != nil {
+			setAgentCallResultAttributes(span, step.Name, resolvedProvider, convResult.Model, convResult.Usage)
 			applyStepResult(&state, convResult.Output, convResult.DisplayOutput, convResult.Response, convResult.TokensTotal, convResult.CostUSD, convResult.Model)
 			state.TokensInput = convResult.TokensInput
 			state.TokensOutput = convResult.TokensOutput
 			state.TokensEstimated = convResult.TokensEstimated
 			state.Conversation = convResult.State
-			result = &workflow.AgentResult{
-				Provider:    convResult.Provider,
-				Output:      convResult.Output,
-				RawOutput:   convResult.RawOutput,
-				Response:    convResult.Response,
-				Tokens:      convResult.TokensTotal,
-				CostUSD:     convResult.CostUSD,
-				Model:       convResult.Model,
-				StartedAt:   convResult.StartedAt,
-				CompletedAt: convResult.CompletedAt,
-			}
 			if formatErr := s.applyOutputFormat(step, &state, execCtx); formatErr != nil {
 				return "", formatErr
 			}
@@ -3204,6 +3196,7 @@ func (s *ExecutionService) executeAgentStep(
 	} else {
 		result, execErr = provider.Execute(stepCtx, resolvedPrompt, opts, s.stdoutWriter, s.stderrWriter)
 		if result != nil {
+			setAgentCallResultAttributes(span, step.Name, resolvedProvider, result.Model, result.Usage)
 			applyStepResult(&state, result.Output, result.DisplayOutput, result.Response, result.Tokens, result.CostUSD, result.Model)
 			state.TokensOutput = result.Tokens
 			state.TokensEstimated = result.TokensEstimated
@@ -3217,11 +3210,6 @@ func (s *ExecutionService) executeAgentStep(
 	execErr = classifyExecutionContextError(ctx, stepCtx, timeout, execErr)
 
 	if result != nil {
-		span.SetAttribute("provider", resolvedProvider)
-		if model, ok := opts["model"].(string); ok && model != "" {
-			span.SetAttribute("model", model)
-		}
-		span.SetAttribute("tokens_used", result.Tokens)
 		// F106 US2: normalize the provider's RAW stream (NDJSON) into a message.assistant
 		// event, falling back to the extracted text for providers with no raw stream.
 		// Emitted before error handling so partial/dangling output is still captured.
@@ -3290,6 +3278,37 @@ func (s *ExecutionService) executeAgentStep(
 
 	// Resolve next step using transitions or OnSuccess
 	return s.resolveNextStep(step, intCtx, true)
+}
+
+func setAgentCallResultAttributes(
+	span ports.Span,
+	stepName, provider, model string,
+	usage workflow.TokenUsage,
+) {
+	span.SetAttribute("step.name", stepName)
+	if provider != "" {
+		span.SetAttribute("provider", provider)
+	}
+	if model != "" {
+		span.SetAttribute("model", model)
+	}
+
+	if usage.Input != nil {
+		span.SetAttribute("tokens_input", *usage.Input)
+	}
+	if usage.Output != nil {
+		span.SetAttribute("tokens_output", *usage.Output)
+	}
+	if usage.CachedInput != nil {
+		span.SetAttribute("tokens_cached_input", *usage.CachedInput)
+	}
+	if usage.Total != nil {
+		span.SetAttribute("tokens_total", *usage.Total)
+		span.SetAttribute("tokens_used", *usage.Total)
+	}
+	if usage.HasKnownCounts() {
+		span.SetAttribute("tokens_estimated", usage.Estimated)
+	}
 }
 
 // executeResumableAgentCall runs a single-turn agent call with conversation
@@ -3406,6 +3425,7 @@ func (s *ExecutionService) executeConversationStep(
 	wf *workflow.Workflow,
 	step *workflow.Step,
 	execCtx *workflow.ExecutionContext,
+	agentCallSpans ...ports.Span,
 ) (string, error) {
 	startTime := time.Now()
 
@@ -3424,6 +3444,21 @@ func (s *ExecutionService) executeConversationStep(
 		return s.buildInterpolationContext(ec)
 	}
 
+	var agentCallSpan ports.Span
+	var resolvedProvider string
+	if len(agentCallSpans) > 0 {
+		agentCallSpan = agentCallSpans[0]
+		intCtx := buildContext(execCtx)
+		providerName, resolveErr := s.resolver.Resolve(step.Agent.Provider, intCtx)
+		if resolveErr == nil {
+			providerName, _ = resolveAgentAlias(s.agentRegistry, providerName)
+			if _, providerErr := s.agentRegistry.Get(providerName); providerErr == nil {
+				resolvedProvider = providerName
+			}
+		}
+		setAgentCallResultAttributes(agentCallSpan, step.Name, resolvedProvider, "", workflow.TokenUsage{})
+	}
+
 	// 5. Delegate to ConversationManager
 	s.logger.Debug("executing conversation step", "step", step.Name, "provider", step.Agent.Provider)
 	result, err := s.conversationMgr.ExecuteConversation(
@@ -3436,6 +3471,9 @@ func (s *ExecutionService) executeConversationStep(
 		s.stdoutWriter,
 		s.stderrWriter,
 	)
+	if agentCallSpan != nil && result != nil {
+		setAgentCallResultAttributes(agentCallSpan, step.Name, resolvedProvider, result.Model, result.Usage)
+	}
 
 	// 6. Map ConversationResult to StepState
 	state := workflow.StepState{

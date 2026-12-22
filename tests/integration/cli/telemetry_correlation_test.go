@@ -117,11 +117,536 @@ type exportedSpan struct {
 	name              string
 	attributes        map[string]string
 	integerAttributes map[string]int64
+	booleanAttributes map[string]bool
 	statusCode        codes.Code
 	statusDescription string
 	traceID           []byte
 	spanID            []byte
 	parentSpanID      []byte
+}
+
+type agentUsageResponse struct {
+	content string
+	model   string
+	usage   map[string]any
+}
+
+type chatCompletionsFixture struct {
+	server             *httptest.Server
+	mu                 sync.Mutex
+	responses          map[string]agentUsageResponse
+	requests           map[string]int
+	prompts            map[string]string
+	authorizationValid bool
+	concurrentRequests int
+	release            chan struct{}
+	releaseOnce        sync.Once
+}
+
+func TestWorkflowRunExportsAgentStepUsageTelemetry(t *testing.T) {
+	tests := []struct {
+		name string
+		run  func(*testing.T)
+	}{
+		{name: "measured_usage", run: testMeasuredAgentUsageTelemetry},
+		{name: "estimated_usage", run: testEstimatedAgentUsageTelemetry},
+		{name: "missing_usage", run: testMissingAgentUsageTelemetry},
+		{name: "concurrent_steps", run: testConcurrentAgentUsageTelemetry},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, test.run)
+	}
+}
+
+func TestAgentSpanAttributeKeysIncludeEveryDecodedType(t *testing.T) {
+	span := exportedSpan{
+		attributes:        map[string]string{"string-key": "value"},
+		integerAttributes: map[string]int64{"integer-key": 1},
+		booleanAttributes: map[string]bool{"boolean-key": true},
+	}
+
+	assert.ElementsMatch(t,
+		[]string{"string-key", "integer-key", "boolean-key"},
+		agentSpanAttributeKeys(span),
+	)
+}
+
+func testMeasuredAgentUsageTelemetry(t *testing.T) {
+	const (
+		stepName       = "measured"
+		requestModel   = "requested-measured-model"
+		responseModel  = "effective-measured-model"
+		promptCanary   = "measured-prompt-canary"
+		completion     = "measured-completion-canary"
+		apiKeyCanary   = "measured-api-key-canary"
+		providerCanary = "measured-provider-error-canary"
+	)
+	provider := newChatCompletionsFixture(t, map[string]agentUsageResponse{
+		requestModel: {
+			content: completion,
+			model:   responseModel,
+			usage: map[string]any{
+				"prompt_tokens": 11, "completion_tokens": 6, "total_tokens": 17,
+				"prompt_tokens_details": map[string]any{"cached_tokens": 3},
+			},
+		},
+	}, apiKeyCanary, providerCanary, 0)
+	fixture, spans := runAgentUsageWorkflow(t, "measured-agent-usage", singleAgentUsageWorkflow(
+		"measured-agent-usage", stepName, promptCanary, requestModel, provider.server.URL, apiKeyCanary,
+	))
+	assertSuccessfulAgentUsageWorkflow(t, fixture, map[string]string{stepName: completion})
+	provider.assertRequests(t, map[string]int{requestModel: 1}, map[string]string{requestModel: promptCanary})
+	span := requireAgentCallSpan(t, spans, stepName, "openai_compatible", responseModel)
+	assertAgentUsageAttributes(t, span, map[string]int64{
+		"tokens_input": 11, "tokens_cached_input": 3, "tokens_output": 6,
+		"tokens_total": 17, "tokens_used": 17,
+	}, boolPointer(false))
+	assertAgentSpanCanariesAbsent(t, spans, []string{promptCanary, completion, apiKeyCanary, providerCanary})
+}
+
+func testEstimatedAgentUsageTelemetry(t *testing.T) {
+	const (
+		stepName       = "estimated"
+		promptCanary   = "estimated-prompt-canary"
+		completion     = "estimated output"
+		apiKeyCanary   = "estimated-api-key-canary"
+		providerCanary = "estimated-provider-error-canary"
+		responseModel  = "effective-claude-model"
+	)
+	fixture := newTelemetryCorrelationFixture(t)
+	collector, endpoint := newTelemetryCollector(t)
+	fixture.writeTelemetryConfig(t, endpoint)
+	invocations := installClaudeUsageFixture(t, promptCanary, completion, responseModel, providerCanary)
+	t.Setenv("ANTHROPIC_API_KEY", apiKeyCanary)
+	fixture.writeWorkflow(t, "estimated-agent-usage", claudeAgentUsageWorkflow(
+		"estimated-agent-usage", stepName, promptCanary,
+	))
+
+	_, err := fixture.execute(t, "--format=json", "run", "estimated-agent-usage")
+	require.NoError(t, err, "estimated usage workflow execution failed")
+	spans := receiveExportedSpans(t, collector)
+	assertSuccessfulAgentUsageWorkflow(t, fixture, map[string]string{stepName: completion})
+	assert.Equal(t, []string{"auth", "execute"}, readInvocationLines(t, invocations))
+	span := requireAgentCallSpan(t, spans, stepName, "claude", responseModel)
+	assertAgentUsageAttributes(t, span, map[string]int64{
+		"tokens_output": 4, "tokens_total": 4, "tokens_used": 4,
+	}, boolPointer(true))
+	assertAgentUsageAttributesAbsent(t, span, "tokens_input", "tokens_cached_input")
+	assertAgentSpanCanariesAbsent(t, spans, []string{promptCanary, completion, apiKeyCanary, providerCanary})
+}
+
+func testMissingAgentUsageTelemetry(t *testing.T) {
+	const (
+		stepName       = "missing"
+		requestModel   = "requested-missing-model"
+		responseModel  = "effective-missing-model"
+		promptCanary   = "missing-prompt-canary"
+		completion     = "missing-completion-canary"
+		apiKeyCanary   = "missing-api-key-canary"
+		providerCanary = "missing-provider-error-canary"
+	)
+	provider := newChatCompletionsFixture(t, map[string]agentUsageResponse{
+		requestModel: {content: completion, model: responseModel},
+	}, apiKeyCanary, providerCanary, 0)
+	fixture, spans := runAgentUsageWorkflow(t, "missing-agent-usage", singleAgentUsageWorkflow(
+		"missing-agent-usage", stepName, promptCanary, requestModel, provider.server.URL, apiKeyCanary,
+	))
+	assertSuccessfulAgentUsageWorkflow(t, fixture, map[string]string{stepName: completion})
+	provider.assertRequests(t, map[string]int{requestModel: 1}, map[string]string{requestModel: promptCanary})
+	span := requireAgentCallSpan(t, spans, stepName, "openai_compatible", responseModel)
+	assertAgentUsageAttributesAbsent(t, span,
+		"tokens_input", "tokens_cached_input", "tokens_output", "tokens_total", "tokens_used", "tokens_estimated")
+	assertAgentSpanCanariesAbsent(t, spans, []string{promptCanary, completion, apiKeyCanary, providerCanary})
+}
+
+func testConcurrentAgentUsageTelemetry(t *testing.T) {
+	const (
+		firstRequestModel  = "requested-first-model"
+		secondRequestModel = "requested-second-model"
+		firstModel         = "effective-first-model"
+		secondModel        = "effective-second-model"
+		firstPrompt        = "first-concurrent-prompt-canary"
+		secondPrompt       = "second-concurrent-prompt-canary"
+		firstCompletion    = "first-concurrent-completion-canary"
+		secondCompletion   = "second-concurrent-completion-canary"
+		apiKeyCanary       = "concurrent-api-key-canary"
+		providerCanary     = "concurrent-provider-error-canary"
+	)
+	provider := newChatCompletionsFixture(t, map[string]agentUsageResponse{
+		firstRequestModel: {
+			content: firstCompletion, model: firstModel,
+			usage: map[string]any{
+				"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7,
+				"prompt_tokens_details": map[string]any{"cached_tokens": 1},
+			},
+		},
+		secondRequestModel: {
+			content: secondCompletion, model: secondModel,
+			usage: map[string]any{
+				"prompt_tokens": 13, "completion_tokens": 8, "total_tokens": 21,
+				"prompt_tokens_details": map[string]any{"cached_tokens": 4},
+			},
+		},
+	}, apiKeyCanary, providerCanary, 2)
+	fixture, spans := runAgentUsageWorkflow(t, "concurrent-agent-usage", concurrentAgentUsageWorkflow(
+		provider.server.URL, apiKeyCanary, firstPrompt, secondPrompt, firstRequestModel, secondRequestModel,
+	))
+	assertSuccessfulAgentUsageWorkflow(t, fixture, map[string]string{
+		"first": firstCompletion, "second": secondCompletion,
+	})
+	provider.assertRequests(t,
+		map[string]int{firstRequestModel: 1, secondRequestModel: 1},
+		map[string]string{firstRequestModel: firstPrompt, secondRequestModel: secondPrompt},
+	)
+	firstSpan := requireAgentCallSpan(t, spans, "first", "openai_compatible", firstModel)
+	assertAgentUsageAttributes(t, firstSpan, map[string]int64{
+		"tokens_input": 5, "tokens_cached_input": 1, "tokens_output": 2,
+		"tokens_total": 7, "tokens_used": 7,
+	}, boolPointer(false))
+	secondSpan := requireAgentCallSpan(t, spans, "second", "openai_compatible", secondModel)
+	assertAgentUsageAttributes(t, secondSpan, map[string]int64{
+		"tokens_input": 13, "tokens_cached_input": 4, "tokens_output": 8,
+		"tokens_total": 21, "tokens_used": 21,
+	}, boolPointer(false))
+	assertAgentSpanCanariesAbsent(t, spans, []string{
+		firstPrompt, secondPrompt, firstCompletion, secondCompletion, apiKeyCanary, providerCanary,
+	})
+}
+
+func newChatCompletionsFixture(
+	t *testing.T,
+	responses map[string]agentUsageResponse,
+	apiKeyCanary string,
+	providerCanary string,
+	concurrentRequests int,
+) *chatCompletionsFixture {
+	t.Helper()
+	fixture := &chatCompletionsFixture{
+		responses: responses, requests: make(map[string]int), prompts: make(map[string]string),
+		authorizationValid: true, concurrentRequests: concurrentRequests, release: make(chan struct{}),
+	}
+	fixture.server = httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		var payload struct {
+			Model    string `json:"model"`
+			Messages []struct {
+				Content string `json:"content"`
+			} `json:"messages"`
+		}
+		decodeErr := json.NewDecoder(request.Body).Decode(&payload)
+		prompt := ""
+		if len(payload.Messages) > 0 {
+			prompt = payload.Messages[len(payload.Messages)-1].Content
+		}
+
+		fixture.mu.Lock()
+		if request.Method != http.MethodPost || request.URL.Path != "/chat/completions" ||
+			request.Header.Get("Authorization") != "Bearer "+apiKeyCanary || decodeErr != nil {
+			fixture.authorizationValid = false
+		}
+		fixture.requests[payload.Model]++
+		fixture.prompts[payload.Model] = prompt
+		response, found := fixture.responses[payload.Model]
+		if fixture.concurrentRequests > 0 && totalAgentUsageRequests(fixture.requests) >= fixture.concurrentRequests {
+			fixture.releaseOnce.Do(func() { close(fixture.release) })
+		}
+		fixture.mu.Unlock()
+
+		if fixture.concurrentRequests > 0 {
+			select {
+			case <-fixture.release:
+			case <-time.After(2 * time.Second):
+				http.Error(writer, "concurrent request did not arrive", http.StatusGatewayTimeout)
+				return
+			}
+		}
+		if !found {
+			http.Error(writer, "unknown test model", http.StatusBadRequest)
+			return
+		}
+		body := map[string]any{
+			"id": "chatcmpl-agent-usage", "object": "chat.completion", "model": response.model,
+			"choices": []map[string]any{{
+				"index":         0,
+				"message":       map[string]any{"role": "assistant", "content": response.content},
+				"finish_reason": "stop",
+			}},
+			"provider_error": providerCanary,
+		}
+		if response.usage != nil {
+			body["usage"] = response.usage
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(writer).Encode(body)
+	}))
+	t.Cleanup(fixture.server.Close)
+	return fixture
+}
+
+func totalAgentUsageRequests(requests map[string]int) int {
+	total := 0
+	for _, count := range requests {
+		total += count
+	}
+	return total
+}
+
+func (fixture *chatCompletionsFixture) assertRequests(
+	t *testing.T,
+	wantRequests map[string]int,
+	wantPrompts map[string]string,
+) {
+	t.Helper()
+	fixture.mu.Lock()
+	defer fixture.mu.Unlock()
+	assert.True(t, fixture.authorizationValid, "provider request contract was not satisfied")
+	assert.Equal(t, wantRequests, fixture.requests)
+	for model, wantPrompt := range wantPrompts {
+		assert.True(t, fixture.prompts[model] == wantPrompt, "provider prompt mismatch for model %q", model)
+	}
+}
+
+func runAgentUsageWorkflow(
+	t *testing.T,
+	name string,
+	source string,
+) (telemetryCorrelationFixture, []exportedSpan) {
+	t.Helper()
+	fixture := newTelemetryCorrelationFixture(t)
+	collector, endpoint := newTelemetryCollector(t)
+	fixture.writeTelemetryConfig(t, endpoint)
+	fixture.writeWorkflow(t, name, source)
+	_, err := fixture.execute(t, "--format=json", "run", name)
+	require.NoError(t, err, "agent usage workflow %q execution failed", name)
+	return fixture, receiveExportedSpans(t, collector)
+}
+
+func singleAgentUsageWorkflow(name, stepName, prompt, model, baseURL, apiKey string) string {
+	return fmt.Sprintf(`name: %s
+version: "1.0.0"
+states:
+  initial: %s
+  %s:
+    type: agent
+    provider: openai_compatible
+    prompt: %q
+    options:
+      model: %q
+      base_url: %q
+      api_key: %q
+    on_success: done
+  done:
+    type: terminal
+    status: success
+`, name, stepName, stepName, prompt, model, baseURL, apiKey)
+}
+
+func claudeAgentUsageWorkflow(name, stepName, prompt string) string {
+	return fmt.Sprintf(`name: %s
+version: "1.0.0"
+states:
+  initial: %s
+  %s:
+    type: agent
+    provider: claude
+    prompt: %q
+    on_success: done
+  done:
+    type: terminal
+    status: success
+`, name, stepName, stepName, prompt)
+}
+
+func concurrentAgentUsageWorkflow(
+	baseURL, apiKey, firstPrompt, secondPrompt, firstModel, secondModel string,
+) string {
+	return fmt.Sprintf(`name: concurrent-agent-usage
+version: "1.0.0"
+states:
+  initial: fanout
+  fanout:
+    type: parallel
+    strategy: all_succeed
+    max_concurrent: 2
+    parallel:
+      - first
+      - second
+    on_success: done
+  first:
+    type: agent
+    provider: openai_compatible
+    prompt: %q
+    options:
+      model: %q
+      base_url: %q
+      api_key: %q
+    on_success: done
+  second:
+    type: agent
+    provider: openai_compatible
+    prompt: %q
+    options:
+      model: %q
+      base_url: %q
+      api_key: %q
+    on_success: done
+  done:
+    type: terminal
+    status: success
+`, firstPrompt, firstModel, baseURL, apiKey, secondPrompt, secondModel, baseURL, apiKey)
+}
+
+func installClaudeUsageFixture(
+	t *testing.T,
+	prompt, completion, model, providerCanary string,
+) string {
+	t.Helper()
+	fixtureDir := t.TempDir()
+	invocations := filepath.Join(fixtureDir, "invocations")
+	systemJSON, err := json.Marshal(map[string]any{
+		"type": "system", "subtype": "init", "session_id": "agent-usage-session", "model": model,
+	})
+	require.NoError(t, err)
+	resultJSON, err := json.Marshal(map[string]any{
+		"type": "result", "subtype": "success", "result": completion,
+		"session_id": "agent-usage-session", "model": model, "provider_error": providerCanary,
+	})
+	require.NoError(t, err)
+	script := fmt.Sprintf(`#!/bin/sh
+set -eu
+if [ "$#" -eq 3 ] && [ "$1" = auth ] && [ "$2" = status ] && [ "$3" = --json ]; then
+  printf '%%s\n' auth >> %s
+  printf '%%s\n' '{"loggedIn":true}'
+  exit 0
+fi
+if [ "$#" -eq 5 ] && [ "$1" = -p ] && [ "$2" = %s ] && [ "$3" = --output-format ] && [ "$4" = stream-json ] && [ "$5" = --verbose ]; then
+  printf '%%s\n' execute >> %s
+  printf '%%s\n' %s
+  printf '%%s\n' %s
+  exit 0
+fi
+printf '%%s\n' 'unexpected claude fixture arguments' >&2
+exit 64
+`, interpolation.ShellEscape(invocations), interpolation.ShellEscape(prompt),
+		interpolation.ShellEscape(invocations), interpolation.ShellEscape(string(systemJSON)),
+		interpolation.ShellEscape(string(resultJSON)))
+	require.NoError(t, os.WriteFile(filepath.Join(fixtureDir, "claude"), []byte(script), 0o700))
+	t.Setenv("PATH", fixtureDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(fixtureDir, "claude-config"))
+	return invocations
+}
+
+func readInvocationLines(t *testing.T, path string) []string {
+	t.Helper()
+	content, err := os.ReadFile(path)
+	require.NoError(t, err)
+	return strings.Fields(string(content))
+}
+
+func assertSuccessfulAgentUsageWorkflow(
+	t *testing.T,
+	fixture telemetryCorrelationFixture,
+	outputs map[string]string,
+) {
+	t.Helper()
+	execution := fixture.loadOnlyCheckpoint(t)
+	assert.Equal(t, workflow.StatusCompleted, execution.Status)
+	assert.Zero(t, execution.ExitCode)
+	for stepName, wantOutput := range outputs {
+		state, found := execution.States[stepName]
+		require.True(t, found, "step state %q was not persisted", stepName)
+		assert.Equal(t, workflow.StatusCompleted, state.Status, stepName)
+		assert.True(t, state.Output == wantOutput, "step %q output did not match provider completion", stepName)
+	}
+}
+
+func requireAgentCallSpan(
+	t *testing.T,
+	spans []exportedSpan,
+	stepName, provider, model string,
+) exportedSpan {
+	t.Helper()
+	matches := make([]exportedSpan, 0, 1)
+	for _, span := range spans {
+		if span.name == "agent.call" && span.attributes["step.name"] == stepName {
+			matches = append(matches, span)
+		}
+	}
+	if len(matches) != 1 {
+		t.Fatalf("agent.call span count for step %q = %d, want 1", stepName, len(matches))
+	}
+	assert.Equal(t, provider, matches[0].attributes["provider"], stepName)
+	assert.Equal(t, model, matches[0].attributes["model"], stepName)
+	return matches[0]
+}
+
+func assertAgentUsageAttributes(
+	t *testing.T,
+	span exportedSpan,
+	wantIntegers map[string]int64,
+	wantEstimated *bool,
+) {
+	t.Helper()
+	for name, want := range wantIntegers {
+		got, found := span.integerAttributes[name]
+		require.True(t, found, "span %q attribute %q is absent", span.attributes["step.name"], name)
+		assert.Equal(t, want, got, "span %q attribute %q", span.attributes["step.name"], name)
+	}
+	if wantEstimated != nil {
+		got, found := span.booleanAttributes["tokens_estimated"]
+		require.True(t, found, "span %q attribute tokens_estimated is absent", span.attributes["step.name"])
+		assert.Equal(t, *wantEstimated, got, span.attributes["step.name"])
+	}
+}
+
+func assertAgentUsageAttributesAbsent(t *testing.T, span exportedSpan, names ...string) {
+	t.Helper()
+	for _, name := range names {
+		_, hasString := span.attributes[name]
+		_, hasInteger := span.integerAttributes[name]
+		_, hasBoolean := span.booleanAttributes[name]
+		assert.False(t, hasString || hasInteger || hasBoolean,
+			"span %q unexpectedly has attribute %q", span.attributes["step.name"], name)
+	}
+}
+
+func assertAgentSpanCanariesAbsent(t *testing.T, spans []exportedSpan, canaries []string) {
+	t.Helper()
+	for canaryIndex, canary := range canaries {
+		for _, span := range spans {
+			for key, value := range span.attributes {
+				if strings.Contains(value, canary) {
+					t.Errorf("scenario canary %d leaked in span %q attribute %q", canaryIndex, span.name, key)
+				}
+			}
+			for _, key := range agentSpanAttributeKeys(span) {
+				if strings.Contains(key, canary) {
+					t.Errorf("scenario canary %d leaked in span %q attribute key", canaryIndex, span.name)
+				}
+			}
+			if strings.Contains(span.statusDescription, canary) {
+				t.Errorf("scenario canary %d leaked in span %q status description", canaryIndex, span.name)
+			}
+		}
+	}
+}
+
+func agentSpanAttributeKeys(span exportedSpan) []string {
+	keys := make([]string, 0, len(span.attributes)+len(span.integerAttributes)+len(span.booleanAttributes))
+	for key := range span.attributes {
+		keys = append(keys, key)
+	}
+	for key := range span.integerAttributes {
+		keys = append(keys, key)
+	}
+	for key := range span.booleanAttributes {
+		keys = append(keys, key)
+	}
+	return keys
+}
+
+func boolPointer(value bool) *bool {
+	return &value
 }
 
 func (span exportedSpan) integerAttribute(name string) (int64, bool) {
@@ -1422,17 +1947,21 @@ func receiveExportedSpans(t *testing.T, collector *telemetryCollector) []exporte
 			for _, span := range scope.Spans {
 				attributes := make(map[string]string, len(span.Attributes))
 				integerAttributes := make(map[string]int64, len(span.Attributes))
+				booleanAttributes := make(map[string]bool, len(span.Attributes))
 				for _, attribute := range span.Attributes {
 					switch value := attribute.Value.Value.(type) {
 					case *commonpb.AnyValue_StringValue:
 						attributes[attribute.Key] = value.StringValue
 					case *commonpb.AnyValue_IntValue:
 						integerAttributes[attribute.Key] = value.IntValue
+					case *commonpb.AnyValue_BoolValue:
+						booleanAttributes[attribute.Key] = value.BoolValue
 					}
 				}
 				spans = append(spans, exportedSpan{
 					name: span.Name, attributes: attributes, integerAttributes: integerAttributes,
-					statusCode: otelStatusCode(span.Status), statusDescription: span.GetStatus().GetMessage(),
+					booleanAttributes: booleanAttributes,
+					statusCode:        otelStatusCode(span.Status), statusDescription: span.GetStatus().GetMessage(),
 					traceID: span.TraceId, spanID: span.SpanId, parentSpanID: span.ParentSpanId,
 				})
 			}
