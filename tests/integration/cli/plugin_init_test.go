@@ -81,7 +81,7 @@ func TestPluginInitIntegration_WithIsolatedAWFPathsInstallsEnablesByDistribution
 		"run", "examples/demo.yaml",
 		"--storage", storageDir,
 	)
-	assert.Contains(t, runOutput, "Workflow completed.")
+	assert.Contains(t, runOutput, "✓ Workflow completed successfully.")
 }
 
 func TestPluginInitIntegration_UnsupportedKindFailsWithoutCreatingOutput(t *testing.T) {

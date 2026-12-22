@@ -602,3 +602,29 @@ func (m *mockSessionForRun) Err() error {
 func (m *mockSessionForRun) Close() error {
 	return nil
 }
+
+func TestRunWorkflowCancellationOutput(t *testing.T) {
+	for _, verbose := range []bool{false, true} {
+		events := make(chan ports.Event, 3)
+		step := &ports.EnrichedStepPayload{StepName: "previous", Status: "completed"}
+		events <- ports.Event{Kind: ports.EventStepStarted, Payload: step}
+		events <- ports.Event{Kind: ports.EventStepCompleted, Payload: step}
+		events <- ports.Event{Kind: ports.EventWorkflowFailed, Payload: &ports.EnrichedTerminal{Error: "context canceled"}}
+		close(events)
+		session := &mockSessionForRun{eventsChan: events, sessionErr: context.Canceled}
+		cfg := &Config{Facade: &mockFacadeForRun{mockSession: session}, Verbose: verbose, NoColor: true}
+		var stdout, stderr bytes.Buffer
+		writer := ui.NewOutputWriter(&stdout, &stderr, ui.FormatText, true, false)
+		formatter := ui.NewFormatter(&stdout, ui.FormatOptions{NoColor: true, Verbose: verbose})
+		err := runWorkflowViaFacade(t.Context(), &cobra.Command{}, cfg, writer, formatter, "workflow", nil)
+		var exit *exitError
+		require.ErrorAs(t, err, &exit)
+		assert.True(t, exit.Handled())
+		assert.Equal(t, ExitExecution, exit.ExitCode())
+		assert.ErrorIs(t, err, context.Canceled)
+		assert.Contains(t, stdout.String(), "⚠ Workflow cancelled.\n")
+		assert.NotContains(t, stdout.String(), "failed")
+		assert.Equal(t, verbose, strings.Contains(stdout.String(), "context canceled"))
+		assert.Empty(t, stderr.String())
+	}
+}

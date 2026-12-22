@@ -1219,6 +1219,8 @@ func (s *resumeTelemetrySpan) SetAttribute(key string, value any) {
 
 func (s *resumeTelemetrySpan) RecordError(error) {}
 
+func (s *resumeTelemetrySpan) SetErrorStatus() {}
+
 func (s *resumeTelemetrySpan) AddEvent(string) {}
 
 func (s *resumeTelemetrySpan) snapshotAttributes() map[string]any {

@@ -119,6 +119,7 @@ states:
 			cmd := exec.CommandContext(ctx, binaryPath, "--storage="+storagePath, "run", "signal", "--skip-plugins", "--input=prompt=prompt-secret-b021", "--input=plugin_config=plugin-secret-b021", "--input=token=token-secret-b021")
 			cmd.Dir = root
 			cmd.Env = append(os.Environ(),
+				"AWF_MCP_PROXY_NO_PURGE=1",
 				"AWF_AUDIT_LOG="+auditPath,
 				"XDG_DATA_HOME="+xdgDataHome,
 				"XDG_CONFIG_HOME="+filepath.Join(root, "xdg-config"),
@@ -167,6 +168,14 @@ states:
 			var exitErr *exec.ExitError
 			require.ErrorAs(t, waitErr, &exitErr, "output: %s", output.String())
 			assert.Equal(t, 3, exitErr.ExitCode(), "output: %s", output.String())
+			want := `⚠ Workflow cancelled during step "wait".`
+			if tt.signal == os.Interrupt {
+				want = `⚠ Workflow cancelled by user during step "wait".`
+			}
+			assert.Contains(t, output.String(), want)
+			for _, unwanted := range []string{"Workflow failed", "step failed", "context canceled", "transcript record warning"} {
+				assert.NotContains(t, output.String(), unwanted)
+			}
 			select {
 			case <-requestStopped:
 			case <-time.After(time.Second):
@@ -176,14 +185,28 @@ states:
 			events, err := readSignalAuditEvents(auditPath)
 			require.NoError(t, err)
 			var completions []workflow.AuditEvent
+			attemptEvents := make([]workflow.AuditEvent, 0, 2)
 			for i := range events {
-				if events[i].ExecutionID == started.ExecutionID && events[i].Event == workflow.EventWorkflowCompleted {
+				if events[i].ExecutionID != started.ExecutionID {
+					continue
+				}
+				attemptEvents = append(attemptEvents, events[i])
+				if events[i].Event == workflow.EventWorkflowCompleted {
 					completions = append(completions, events[i])
 				}
 			}
 			require.Len(t, completions, 1)
 			require.NotNil(t, completions[0].ExitCode)
-			assert.Equal(t, "failure", completions[0].Status)
+			require.Len(t, attemptEvents, 2)
+			assert.Equal(t, workflow.EventWorkflowStarted, attemptEvents[0].Event)
+			assert.Equal(t, workflow.EventWorkflowCompleted, attemptEvents[1].Event)
+			assert.Equal(t, 1, completions[0].SchemaVersion)
+			assert.Equal(t, workflow.WorkflowOutcomeCancellation, completions[0].Status)
+			assert.Contains(t, []workflow.WorkflowOutcome{
+				workflow.WorkflowOutcomeSuccess,
+				workflow.WorkflowOutcomeFailure,
+				workflow.WorkflowOutcomeCancellation,
+			}, completions[0].Status)
 			assert.Equal(t, 3, *completions[0].ExitCode)
 			assert.Contains(t, completions[0].Error, context.Canceled.Error())
 

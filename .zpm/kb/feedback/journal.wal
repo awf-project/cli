@@ -132,3 +132,5 @@
 {"ts":1797869409,"op":"assert","clause":"trigger('preserve_step_occurrence_across_retries','',project)"}
 {"ts":1797869410,"op":"assert","clause":"rule('test_public_retry_telemetry_correlation',test,'Always test command-retry correlation through the public root command using real retrying shell workflows and verify matching audit, event, and OTLP identities.',high,'implement')"}
 {"ts":1797869410,"op":"assert","clause":"trigger('test_public_retry_telemetry_correlation','',project)"}
+{"ts":1797907551,"op":"assert","clause":"rule('avoid_copying_workflow_errors_into_otel_status',pitfall,'Never copy workflow error text into OpenTelemetry span status descriptions; translate domain failure status to codes.Error while preserving error details through the established audit and workflow channels.',high,'implement')"}
+{"ts":1797907551,"op":"assert","clause":"trigger('avoid_copying_workflow_errors_into_otel_status','',project)"}

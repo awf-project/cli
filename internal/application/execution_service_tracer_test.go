@@ -3,6 +3,7 @@ package application_test
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/awf-project/cli/internal/domain/ports"
 	"github.com/awf-project/cli/internal/domain/workflow"
@@ -28,6 +29,10 @@ func (m *MockSpan) RecordError(err error) {
 	m.Called(err)
 }
 
+func (m *MockSpan) SetErrorStatus() {
+	m.Called()
+}
+
 func (m *MockSpan) AddEvent(name string) {
 	m.Called(name)
 }
@@ -37,6 +42,7 @@ func newMockSpan() *MockSpan {
 	s.On("End").Return()
 	s.On("SetAttribute", mock.Anything, mock.Anything).Maybe().Return()
 	s.On("RecordError", mock.Anything).Maybe().Return()
+	s.On("SetErrorStatus").Maybe().Return()
 	s.On("AddEvent", mock.Anything).Maybe().Return()
 	return s
 }
@@ -102,6 +108,73 @@ func TestWorkflowRunEmitsRootSpanBeforeExecution(t *testing.T) {
 	mockTracer.AssertCalled(t, "Start", mock.Anything, mock.MatchedBy(func(name string) bool {
 		return name == "workflow.run"
 	}))
+}
+
+func TestWorkflowRunRecordsTerminalOutcomeAndFailureStatus(t *testing.T) {
+	tests := []struct {
+		name        string
+		resume      bool
+		outcome     workflow.WorkflowOutcome
+		terminal    workflow.TerminalStatus
+		wantRunErr  bool
+		wantErrored int
+	}{
+		{name: "fresh success", outcome: workflow.WorkflowOutcomeSuccess},
+		{name: "fresh failure", outcome: workflow.WorkflowOutcomeFailure, terminal: workflow.TerminalFailure, wantRunErr: true, wantErrored: 1},
+		{name: "resumed success", resume: true, outcome: workflow.WorkflowOutcomeSuccess},
+		{name: "resumed failure", resume: true, outcome: workflow.WorkflowOutcomeFailure, terminal: workflow.TerminalFailure, wantRunErr: true, wantErrored: 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			wf := &workflow.Workflow{
+				Name:    "terminal-outcome",
+				Initial: "terminal",
+				Steps: map[string]*workflow.Step{
+					"terminal": {
+						Name: "terminal", Type: workflow.StepTypeTerminal, Status: tt.terminal, ExitCode: 17,
+					},
+				},
+			}
+			service, mocks := NewTestHarness(t).WithWorkflow(wf.Name, wf).Build()
+			rootSpan := newMockSpan()
+			otherSpan := newMockSpan()
+			tracer := new(MockTracer)
+			tracer.On("Start", mock.Anything, "workflow.run").Return(context.Background(), rootSpan)
+			tracer.On("Start", mock.Anything, mock.Anything).Return(context.Background(), otherSpan)
+			service.SetTracer(tracer)
+
+			var runErr error
+			if tt.resume {
+				state := &workflow.ExecutionContext{
+					WorkflowID: "resumed-terminal-outcome", WorkflowName: wf.Name,
+					Status: workflow.StatusRunning, CurrentStep: wf.Initial,
+					States: map[string]workflow.StepState{}, Inputs: map[string]any{}, Env: map[string]string{},
+					StartedAt: time.Now().Add(-time.Second),
+				}
+				require.NoError(t, mocks.StateStore.Save(context.Background(), state))
+				_, runErr = service.Resume(context.Background(), state.WorkflowID, nil, "current")
+			} else {
+				_, runErr = service.RunWithWorkflowAndRunID(context.Background(), wf, nil, "fresh-terminal-outcome")
+			}
+
+			if tt.wantRunErr {
+				require.Error(t, runErr)
+			} else {
+				require.NoError(t, runErr)
+			}
+			matchingOutcomeAttributes := 0
+			for _, call := range rootSpan.Calls {
+				if call.Method == "SetAttribute" && len(call.Arguments) == 2 &&
+					call.Arguments.Get(0) == "workflow.outcome" && call.Arguments.Get(1) == string(tt.outcome) {
+					matchingOutcomeAttributes++
+				}
+			}
+			assert.Equal(t, 1, matchingOutcomeAttributes)
+			rootSpan.AssertNumberOfCalls(t, "SetErrorStatus", tt.wantErrored)
+			otherSpan.AssertNumberOfCalls(t, "SetErrorStatus", 0)
+		})
+	}
 }
 
 // TestStartSpanCreatesChildSpan verifies startSpan creates a child span with step name.

@@ -59,6 +59,7 @@ type mockSpan struct {
 func (s *mockSpan) End()                             {}
 func (s *mockSpan) SetAttribute(key string, val any) { s.attrs[key] = val }
 func (s *mockSpan) RecordError(err error)            { s.errors = append(s.errors, err) }
+func (s *mockSpan) SetErrorStatus()                  {}
 func (s *mockSpan) AddEvent(name string)             { s.events = append(s.events, name) }
 
 type mockTracer struct {

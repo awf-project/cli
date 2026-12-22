@@ -359,7 +359,15 @@ func TestIntegration_SetupWorkflowsDir_CreatesTempDir(t *testing.T) {
 		"test.yaml": fixtures.SimpleWorkflowYAML,
 	})
 
-	assert.Contains(t, dir, os.TempDir(), "Should be in system temp directory")
+	// t.TempDir honors GOTMPDIR, which can differ from os.TempDir().
+	root := os.Getenv("GOTMPDIR")
+	if root == "" {
+		root = os.TempDir()
+	}
+	rel, err := filepath.Rel(root, dir)
+	require.NoError(t, err)
+	assert.True(t, filepath.IsLocal(rel))
+	assert.NotEqual(t, ".", rel)
 }
 
 // TestIntegration_AllFixtureConstants_AreNonEmpty tests that all YAML constants are defined

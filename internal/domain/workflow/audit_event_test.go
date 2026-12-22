@@ -2,7 +2,10 @@ package workflow_test
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -10,6 +13,102 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestNewCompletedEventRecordsStructuredOutcome(t *testing.T) {
+	statusField, ok := reflect.TypeOf(workflow.AuditEvent{}).FieldByName("Status")
+	require.True(t, ok)
+	assert.Equal(t, reflect.TypeOf(workflow.WorkflowOutcome("")), statusField.Type)
+	assert.Equal(t, `json:"status,omitempty"`, string(statusField.Tag))
+
+	const (
+		outputCanary = "command-output-must-not-become-status"
+		inputCanary  = "input-must-not-become-status"
+		errorCanary  = "error-detail-must-not-become-status"
+	)
+	startedAt := time.Date(2026, 12, 21, 12, 0, 0, 123000000, time.UTC)
+	execCtx := &workflow.ExecutionContext{
+		WorkflowID:   "execution-structured-outcome",
+		WorkflowName: "structured-outcome",
+		Status:       workflow.StatusFailed,
+		ExitCode:     3,
+		Inputs:       map[string]any{"canary": inputCanary},
+		States: map[string]workflow.StepState{
+			"command": {Name: "command", Output: outputCanary},
+		},
+		StartedAt:   startedAt,
+		CompletedAt: startedAt.Add(2 * time.Second),
+	}
+
+	valid := []struct {
+		name    string
+		outcome workflow.WorkflowOutcome
+	}{
+		{name: "success", outcome: workflow.WorkflowOutcomeSuccess},
+		{name: "failure", outcome: workflow.WorkflowOutcomeFailure},
+		{name: "cancellation", outcome: workflow.WorkflowOutcomeCancellation},
+	}
+
+	for _, tt := range valid {
+		t.Run(tt.name, func(t *testing.T) {
+			event, err := workflow.NewCompletedEvent(execCtx, tt.outcome, "audit-user", errorCanary)
+			require.NoError(t, err)
+			assert.Equal(t, tt.outcome, event.Status)
+			assert.Equal(t, workflow.EventWorkflowCompleted, event.Event)
+			assert.Equal(t, 1, event.SchemaVersion)
+			assert.Equal(t, errorCanary, event.Error)
+			require.NotNil(t, event.ExitCode)
+			assert.Equal(t, 3, *event.ExitCode)
+			require.NotNil(t, event.DurationMs)
+			assert.Equal(t, int64(2000), *event.DurationMs)
+			assert.NotContains(t, string(event.Status), outputCanary)
+			assert.NotContains(t, string(event.Status), inputCanary)
+			assert.NotContains(t, string(event.Status), errorCanary)
+
+			if tt.outcome == workflow.WorkflowOutcomeCancellation {
+				encoded, marshalErr := json.Marshal(event)
+				require.NoError(t, marshalErr)
+				assert.Equal(t,
+					`{"event":"workflow.completed","execution_id":"execution-structured-outcome","workflow_id":"execution-structured-outcome","attempt_id":"","timestamp":"2026-12-21T12:00:02.123Z","user":"audit-user","workflow_name":"structured-outcome","status":"cancellation","exit_code":3,"duration_ms":2000,"error":"error-detail-must-not-become-status","schema_version":1}`,
+					string(encoded),
+				)
+			}
+		})
+	}
+
+	invalid := []struct {
+		name    string
+		outcome workflow.WorkflowOutcome
+	}{
+		{name: "empty", outcome: workflow.WorkflowOutcome("")},
+		{name: "unknown", outcome: workflow.WorkflowOutcome("unknown")},
+	}
+
+	for _, tt := range invalid {
+		t.Run("invalid "+tt.name, func(t *testing.T) {
+			event, err := workflow.NewCompletedEvent(execCtx, tt.outcome, "audit-user", errorCanary)
+			assert.Equal(t, workflow.AuditEvent{}, event)
+			require.Error(t, err)
+			assert.True(t, errors.Is(err, workflow.ErrInvalidWorkflowOutcome))
+			assert.False(t, strings.Contains(err.Error(), outputCanary))
+			assert.False(t, strings.Contains(err.Error(), inputCanary))
+			assert.False(t, strings.Contains(err.Error(), errorCanary))
+		})
+	}
+}
+
+func completedEventForContract(
+	t *testing.T,
+	execCtx *workflow.ExecutionContext,
+	outcome workflow.WorkflowOutcome,
+	user string,
+	errorMsg string,
+) workflow.AuditEvent {
+	t.Helper()
+
+	event, err := workflow.NewCompletedEvent(execCtx, outcome, user, errorMsg)
+	require.NoError(t, err)
+	return event
+}
 
 // Tests: AuditEvent entity with constructors and custom JSON marshaling
 
@@ -69,8 +168,14 @@ func TestAuditEventRepresentsResumeAncestry(t *testing.T) {
 			},
 		},
 		{
-			name:          "resumed attempt includes immediate parent",
-			event:         workflow.NewCompletedEvent(resumedCtx, "resumed-user-canary", "resumed-error-canary"),
+			name: "resumed attempt includes immediate parent",
+			event: completedEventForContract(
+				t,
+				resumedCtx,
+				workflow.WorkflowOutcomeFailure,
+				"resumed-user-canary",
+				"resumed-error-canary",
+			),
 			wantAttemptID: resumedAttemptID,
 			wantParentID:  initialAttemptID,
 			wantJSON: fmt.Sprintf(
@@ -86,7 +191,7 @@ func TestAuditEventRepresentsResumeAncestry(t *testing.T) {
 				assert.Equal(t, completedAt, event.Timestamp)
 				assert.Equal(t, "resumed-user-canary", event.User)
 				assert.Equal(t, "resumed-workflow-name-canary", event.WorkflowName)
-				assert.Equal(t, "failure", event.Status)
+				assert.Equal(t, workflow.WorkflowOutcomeFailure, event.Status)
 				require.NotNil(t, event.ExitCode)
 				assert.Equal(t, 7, *event.ExitCode)
 				require.NotNil(t, event.DurationMs)
@@ -205,13 +310,13 @@ func TestNewCompletedEvent_SuccessStatus(t *testing.T) {
 
 	user := "deploy-bot"
 
-	event := workflow.NewCompletedEvent(execCtx, user, "")
+	event := completedEventForContract(t, execCtx, workflow.WorkflowOutcomeSuccess, user, "")
 
 	assert.Equal(t, workflow.EventWorkflowCompleted, event.Event)
 	assert.Equal(t, "exec-123", event.ExecutionID)
 	assert.Equal(t, "deploy-bot", event.User)
 	assert.Equal(t, "deploy-app", event.WorkflowName)
-	assert.Equal(t, "success", event.Status)
+	assert.Equal(t, workflow.WorkflowOutcomeSuccess, event.Status)
 	assert.NotNil(t, event.ExitCode)
 	assert.Equal(t, 0, *event.ExitCode)
 	assert.NotNil(t, event.DurationMs)
@@ -232,10 +337,10 @@ func TestNewCompletedEvent_FailureStatus(t *testing.T) {
 
 	errorMsg := "step 'deploy' failed: connection timeout"
 
-	event := workflow.NewCompletedEvent(execCtx, "build-user", errorMsg)
+	event := completedEventForContract(t, execCtx, workflow.WorkflowOutcomeFailure, "build-user", errorMsg)
 
 	assert.Equal(t, workflow.EventWorkflowCompleted, event.Event)
-	assert.Equal(t, "failure", event.Status)
+	assert.Equal(t, workflow.WorkflowOutcomeFailure, event.Status)
 	assert.NotNil(t, event.ExitCode)
 	assert.Equal(t, 3, *event.ExitCode)
 	assert.Equal(t, errorMsg, event.Error)
@@ -243,24 +348,30 @@ func TestNewCompletedEvent_FailureStatus(t *testing.T) {
 	assert.Equal(t, int64(30000), *event.DurationMs)
 }
 
-func TestNewCompletedEventFailedExecutionUsesFallbackExitCode(t *testing.T) {
+func TestNewCompletedEventPreservesNormalizedExitCode(t *testing.T) {
 	execCtx := &workflow.ExecutionContext{
 		WorkflowID:   "exec-terminal-failure",
 		WorkflowName: "skill-injection",
 		Status:       workflow.StatusFailed,
 		StartedAt:    time.Date(2026, 2, 20, 23, 15, 0, 0, time.UTC),
 		CompletedAt:  time.Date(2026, 2, 20, 23, 15, 30, 0, time.UTC),
-		ExitCode:     0,
+		ExitCode:     3,
 	}
 
-	event := workflow.NewCompletedEvent(execCtx, "build-user", "Skill injection test FAILED")
+	event := completedEventForContract(
+		t,
+		execCtx,
+		workflow.WorkflowOutcomeFailure,
+		"build-user",
+		"Skill injection test FAILED",
+	)
 
 	assert.Equal(t, workflow.EventWorkflowCompleted, event.Event)
 	assert.Equal(t, "exec-terminal-failure", event.ExecutionID)
 	assert.Equal(t, execCtx.CompletedAt, event.Timestamp)
 	assert.Equal(t, "build-user", event.User)
 	assert.Equal(t, "skill-injection", event.WorkflowName)
-	assert.Equal(t, "failure", event.Status)
+	assert.Equal(t, workflow.WorkflowOutcomeFailure, event.Status)
 	assert.NotNil(t, event.ExitCode)
 	assert.Equal(t, 3, *event.ExitCode)
 	assert.NotNil(t, event.DurationMs)
@@ -279,9 +390,9 @@ func TestNewCompletedEvent_NoErrorMessageOnSuccess(t *testing.T) {
 		ExitCode:     0,
 	}
 
-	event := workflow.NewCompletedEvent(execCtx, "testuser", "")
+	event := completedEventForContract(t, execCtx, workflow.WorkflowOutcomeSuccess, "testuser", "")
 
-	assert.Equal(t, "success", event.Status)
+	assert.Equal(t, workflow.WorkflowOutcomeSuccess, event.Status)
 	assert.Empty(t, event.Error)
 }
 
@@ -659,9 +770,15 @@ func TestAuditEventPreservesOpaqueProjectReference(t *testing.T) {
 			want:  `{"event":"workflow.started","execution_id":"attempt-1","workflow_id":"workflow-1","attempt_id":"attempt-1","project_reference":" org/β ? ../path ","timestamp":"2026-12-21T10:11:12.123Z","user":"user","workflow_name":"workflow","inputs":{"secret":"***"},"schema_version":1}`,
 		},
 		{
-			name:  "completed event",
-			event: workflow.NewCompletedEvent(execCtx, "user", "completion failed"),
-			want:  `{"event":"workflow.completed","execution_id":"attempt-1","workflow_id":"workflow-1","attempt_id":"attempt-1","project_reference":" org/β ? ../path ","timestamp":"2026-12-21T10:11:14.123Z","user":"user","workflow_name":"workflow","status":"success","exit_code":0,"duration_ms":2000,"error":"completion failed","schema_version":1}`,
+			name: "completed event",
+			event: completedEventForContract(
+				t,
+				execCtx,
+				workflow.WorkflowOutcomeSuccess,
+				"user",
+				"completion failed",
+			),
+			want: `{"event":"workflow.completed","execution_id":"attempt-1","workflow_id":"workflow-1","attempt_id":"attempt-1","project_reference":" org/β ? ../path ","timestamp":"2026-12-21T10:11:14.123Z","user":"user","workflow_name":"workflow","status":"success","exit_code":0,"duration_ms":2000,"error":"completion failed","schema_version":1}`,
 		},
 	}
 
@@ -699,7 +816,7 @@ func TestAuditEventOmitsUnsetProjectReference(t *testing.T) {
 
 	events := []workflow.AuditEvent{
 		workflow.NewStartedEvent(execCtx, nil, "user"),
-		workflow.NewCompletedEvent(execCtx, "user", ""),
+		completedEventForContract(t, execCtx, workflow.WorkflowOutcomeSuccess, "user", ""),
 	}
 	for _, event := range events {
 		data, err := json.Marshal(event)

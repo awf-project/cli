@@ -170,7 +170,7 @@ func TestAuditTrailWriter_Write_WorkflowCompletedEventSuccess(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 1, len(writer.GetEvents()))
 	assert.Equal(t, workflow.EventWorkflowCompleted, writer.GetEvents()[0].Event)
-	assert.Equal(t, "success", writer.GetEvents()[0].Status)
+	assert.Equal(t, workflow.WorkflowOutcomeSuccess, writer.GetEvents()[0].Status)
 	assert.Equal(t, 0, *writer.GetEvents()[0].ExitCode)
 }
 
@@ -199,7 +199,7 @@ func TestAuditTrailWriter_Write_WorkflowCompletedEventFailure(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Equal(t, 1, len(writer.GetEvents()))
-	assert.Equal(t, "failure", writer.GetEvents()[0].Status)
+	assert.Equal(t, workflow.WorkflowOutcomeFailure, writer.GetEvents()[0].Status)
 	assert.Equal(t, 3, *writer.GetEvents()[0].ExitCode)
 	assert.Equal(t, "step 'deploy' failed: connection refused", writer.GetEvents()[0].Error)
 }

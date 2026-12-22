@@ -2,6 +2,7 @@ package application
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"strings"
 	"time"
@@ -40,6 +41,10 @@ func (s *ExecutionService) emitTranscriptEvent(ctx context.Context, event transc
 		return
 	}
 	if err := rec.Record(ctx, event); err != nil && s.logger != nil {
+		if errors.Is(ctx.Err(), context.Canceled) && errors.Is(err, context.Canceled) {
+			s.logger.Debug("transcript record cancelled", "error", err, "event", event.Type)
+			return
+		}
 		s.logger.Warn("transcript record warning", "error", err, "event", event.Type)
 	}
 }

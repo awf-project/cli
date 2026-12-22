@@ -532,7 +532,7 @@ func TestFileAuditTrailWriter_CompletedEventWithError(t *testing.T) {
 	err = json.Unmarshal(data, &writtenEvent)
 	require.NoError(t, err)
 
-	assert.Equal(t, "failure", writtenEvent.Status)
+	assert.Equal(t, workflow.WorkflowOutcomeFailure, writtenEvent.Status)
 	assert.NotNil(t, writtenEvent.ExitCode)
 	assert.Equal(t, 1, *writtenEvent.ExitCode)
 	assert.Equal(t, "step failed: connection timeout", writtenEvent.Error)
@@ -798,7 +798,7 @@ func TestFileAuditTrailWriterTruncatesLargeTerminalErrors(t *testing.T) {
 		var written workflow.AuditEvent
 		require.NoError(t, json.Unmarshal(data, &written))
 		assert.Equal(t, event.ExecutionID, written.ExecutionID)
-		assert.Equal(t, "failure", written.Status)
+		assert.Equal(t, workflow.WorkflowOutcomeFailure, written.Status)
 		assert.Equal(t, 3, *written.ExitCode)
 		assert.True(t, strings.HasSuffix(written.Error, "… [truncated]"))
 		assert.Equal(t, text, event.Error)

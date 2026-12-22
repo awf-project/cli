@@ -41,6 +41,7 @@ func (s *correlationTestSpan) SetAttribute(key string, value any) {
 }
 
 func (*correlationTestSpan) RecordError(error) {}
+func (*correlationTestSpan) SetErrorStatus()   {}
 func (*correlationTestSpan) AddEvent(string)   {}
 
 func (s *correlationTestSpan) snapshot() map[string]any {
@@ -272,6 +273,7 @@ func TestAttemptCorrelationProjectsConsistentFields(t *testing.T) {
 
 	t.Run("audit methods use the attempt-scoped snapshot", func(t *testing.T) {
 		execCtx := workflow.NewExecutionContext("workflow-current", "deploy")
+		execCtx.SetStatus(workflow.StatusFailed)
 		require.NoError(t, execCtx.BeginInitialHistoryAttempt("attempt-current"))
 		writer := &correlationAuditWriter{}
 		service := &ExecutionService{auditTrailWriter: writer}
@@ -281,7 +283,7 @@ func TestAttemptCorrelationProjectsConsistentFields(t *testing.T) {
 		ctx := withAttemptCorrelation(context.Background(), snapshot)
 
 		service.emitAuditStarted(ctx, execCtx, map[string]any{"token": "secret"})
-		service.emitAuditCompleted(ctx, execCtx, "owned failure")
+		service.emitAuditCompleted(ctx, execCtx, workflow.WorkflowOutcomeFailure, "owned failure")
 
 		require.Len(t, writer.events, 2)
 		for _, event := range writer.events {

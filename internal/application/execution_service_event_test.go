@@ -14,6 +14,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type structuredOutcomeExecutor struct{}
+
+func (*structuredOutcomeExecutor) Execute(_ context.Context, command *ports.Command) (*ports.CommandResult, error) {
+	switch command.Program {
+	case "step-failure":
+		return &ports.CommandResult{ExitCode: 23, Stderr: "stable command failure"}, nil
+	case "cancel":
+		return nil, context.Canceled
+	default:
+		return &ports.CommandResult{}, nil
+	}
+}
+
 func TestExecutionService_SetEventPublisher(t *testing.T) {
 	t.Run("sets event publisher", func(t *testing.T) {
 		svc, _ := NewTestHarness(t).Build()
@@ -32,6 +45,83 @@ func TestExecutionService_SetEventPublisher(t *testing.T) {
 		svc.SetEventPublisher(nil)
 		// Should not panic or error when set to nil
 	})
+}
+
+func TestExecutionServiceEmitsStructuredWorkflowOutcomes(t *testing.T) {
+	tests := []struct {
+		name          string
+		command       string
+		wantOutcome   workflow.WorkflowOutcome
+		wantEventType string
+	}{
+		{
+			name:          "success",
+			wantOutcome:   workflow.WorkflowOutcomeSuccess,
+			wantEventType: workflow.EventWorkflowCompleted,
+		},
+		{
+			name:          "failure",
+			command:       "step-failure",
+			wantOutcome:   workflow.WorkflowOutcomeFailure,
+			wantEventType: workflow.EventWorkflowFailed,
+		},
+		{
+			name:          "cancellation",
+			command:       "cancel",
+			wantOutcome:   workflow.WorkflowOutcomeCancellation,
+			wantEventType: workflow.EventWorkflowFailed,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			steps := map[string]*workflow.Step{
+				"terminal": {Name: "terminal", Type: workflow.StepTypeTerminal},
+			}
+			initial := "terminal"
+			if tt.command != "" {
+				initial = "execute"
+				steps[initial] = &workflow.Step{
+					Name: initial, Type: workflow.StepTypeCommand, Command: tt.command, OnSuccess: "terminal",
+				}
+			}
+			wf := &workflow.Workflow{Name: "structured-outcome", Initial: initial, Steps: steps}
+			service, _ := NewTestHarness(t).
+				WithWorkflow(wf.Name, wf).
+				WithExecutor(&structuredOutcomeExecutor{}).
+				Build()
+			publisher := testmocks.NewMockEventPublisher()
+			service.SetEventPublisher(publisher)
+
+			execCtx, _ := service.RunWithWorkflowAndRunID(
+				context.Background(), wf, map[string]any{"PASSWORD": "CONFIDENTIAL_INPUT_CANARY"}, "structured-outcome-run",
+			)
+
+			require.NotNil(t, execCtx)
+			var terminalEvents []*pluginmodel.DomainEvent
+			for _, event := range publisher.GetEvents() {
+				if event.Type == workflow.EventWorkflowCompleted || event.Type == workflow.EventWorkflowFailed {
+					terminalEvents = append(terminalEvents, event)
+				}
+			}
+			require.Len(t, terminalEvents, 1)
+			event := terminalEvents[0]
+			assert.Equal(t, tt.wantEventType, event.Type)
+			assert.Equal(t, string(tt.wantOutcome), event.Metadata["outcome"])
+			assert.Equal(t, execCtx.WorkflowID, event.Metadata["workflow_id"])
+			assert.Equal(t, wf.Name, event.Metadata["workflow_name"])
+			assert.Equal(t, "core", event.Source)
+			assert.False(t, event.Timestamp.IsZero())
+			if tt.wantOutcome == workflow.WorkflowOutcomeSuccess {
+				assert.NotEmpty(t, event.Metadata["duration"])
+				assert.Empty(t, event.Metadata["error"])
+			} else {
+				assert.NotEmpty(t, event.Metadata["error"])
+				assert.Empty(t, event.Metadata["duration"])
+			}
+			assert.NotContains(t, event.Metadata["outcome"], "CONFIDENTIAL_INPUT_CANARY")
+		})
+	}
 }
 
 func TestExecutionService_EmitEvent_WorkflowStarted(t *testing.T) {
