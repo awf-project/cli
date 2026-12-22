@@ -10,6 +10,7 @@ import (
 	"github.com/awf-project/cli/internal/domain/ports"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
@@ -49,7 +50,7 @@ func (e *blockedSpanExporter) cleanupContext() (time.Time, bool) {
 }
 
 type cooperativeSpanExporter struct {
-	exported   chan struct{}
+	exported   chan []sdktrace.Status
 	shutdown   chan struct{}
 	exportOnce sync.Once
 	stopOnce   sync.Once
@@ -57,13 +58,19 @@ type cooperativeSpanExporter struct {
 
 func newCooperativeSpanExporter() *cooperativeSpanExporter {
 	return &cooperativeSpanExporter{
-		exported: make(chan struct{}),
+		exported: make(chan []sdktrace.Status, 1),
 		shutdown: make(chan struct{}),
 	}
 }
 
-func (e *cooperativeSpanExporter) ExportSpans(context.Context, []sdktrace.ReadOnlySpan) error {
-	e.exportOnce.Do(func() { close(e.exported) })
+func (e *cooperativeSpanExporter) ExportSpans(_ context.Context, spans []sdktrace.ReadOnlySpan) error {
+	e.exportOnce.Do(func() {
+		statuses := make([]sdktrace.Status, len(spans))
+		for i, span := range spans {
+			statuses[i] = span.Status()
+		}
+		e.exported <- statuses
+	})
 	return nil
 }
 
@@ -394,6 +401,25 @@ func TestSpanAdapter_RecordError(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestSpanAdapterSetsErrorStatus(t *testing.T) {
+	exporter := newCooperativeSpanExporter()
+	provider := newProviderWithExporter(exporter, "error-status-test")
+
+	_, span := provider.Start(context.Background(), "workflow.run")
+	span.RecordError(errors.New("confidentiality-canary provider command input"))
+	span.SetErrorStatus()
+	span.End()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	require.NoError(t, provider.Shutdown(ctx))
+
+	exportedStatuses := <-exporter.exported
+	require.Len(t, exportedStatuses, 1)
+	assert.Equal(t, codes.Error, exportedStatuses[0].Code)
+	assert.Equal(t, "", exportedStatuses[0].Description)
 }
 
 // TestSpanAdapter_AddEvent verifies that AddEvent does not panic when called

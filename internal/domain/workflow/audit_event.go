@@ -20,22 +20,22 @@ const (
 // AuditEvent represents a single audit trail entry for a workflow execution.
 // Two events are emitted per execution: workflow.started and workflow.completed.
 type AuditEvent struct {
-	SchemaVersion    int            `json:"schema_version"`
-	Event            string         `json:"event"`
-	Timestamp        time.Time      `json:"timestamp"`
-	ExecutionID      string         `json:"execution_id"`
-	WorkflowID       string         `json:"workflow_id"`
-	AttemptID        string         `json:"attempt_id"`
-	ParentAttemptID  string         `json:"parent_attempt_id,omitempty"`
-	ProjectReference string         `json:"project_reference,omitempty"`
-	User             string         `json:"user"`
-	WorkflowName     string         `json:"workflow_name"`
-	Inputs           map[string]any `json:"inputs,omitempty"`
-	InputsTruncated  bool           `json:"inputs_truncated,omitempty"`
-	Status           string         `json:"status,omitempty"`
-	ExitCode         *int           `json:"exit_code,omitempty"`
-	DurationMs       *int64         `json:"duration_ms,omitempty"`
-	Error            string         `json:"error,omitempty"`
+	SchemaVersion    int             `json:"schema_version"`
+	Event            string          `json:"event"`
+	Timestamp        time.Time       `json:"timestamp"`
+	ExecutionID      string          `json:"execution_id"`
+	WorkflowID       string          `json:"workflow_id"`
+	AttemptID        string          `json:"attempt_id"`
+	ParentAttemptID  string          `json:"parent_attempt_id,omitempty"`
+	ProjectReference string          `json:"project_reference,omitempty"`
+	User             string          `json:"user"`
+	WorkflowName     string          `json:"workflow_name"`
+	Inputs           map[string]any  `json:"inputs,omitempty"`
+	InputsTruncated  bool            `json:"inputs_truncated,omitempty"`
+	Status           WorkflowOutcome `json:"status,omitempty"`
+	ExitCode         *int            `json:"exit_code,omitempty"`
+	DurationMs       *int64          `json:"duration_ms,omitempty"`
+	Error            string          `json:"error,omitempty"`
 }
 
 // NewStartedEvent creates an audit event for workflow start.
@@ -48,24 +48,24 @@ func NewStartedEvent(execCtx *ExecutionContext, maskedInputs map[string]any, use
 }
 
 // NewCompletedEvent creates an audit event for workflow completion.
-func NewCompletedEvent(execCtx *ExecutionContext, user, errorMsg string) AuditEvent {
-	status := "success"
-	if execCtx.Status == StatusFailed || execCtx.Status == StatusCancelled || execCtx.ExitCode != 0 {
-		status = "failure"
+func NewCompletedEvent(
+	execCtx *ExecutionContext,
+	outcome WorkflowOutcome,
+	user, errorMsg string,
+) (AuditEvent, error) {
+	if _, err := outcome.ExecutionStatus(); err != nil {
+		return AuditEvent{}, err
 	}
 
 	exitCode := execCtx.ExitCode
-	if status == "failure" && exitCode == 0 {
-		exitCode = 3
-	}
 	durationMs := execCtx.CompletedAt.Sub(execCtx.StartedAt).Milliseconds()
 
 	event := newAuditEvent(execCtx, EventWorkflowCompleted, execCtx.CompletedAt, user)
-	event.Status = status
+	event.Status = outcome
 	event.ExitCode = &exitCode
 	event.DurationMs = &durationMs
 	event.Error = errorMsg
-	return event
+	return event, nil
 }
 
 func newAuditEvent(execCtx *ExecutionContext, name string, timestamp time.Time, user string) AuditEvent {

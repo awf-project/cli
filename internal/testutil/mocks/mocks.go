@@ -1927,6 +1927,8 @@ func (m *MockSpan) RecordError(err error) {
 	m.record.Errors = append(m.record.Errors, err)
 }
 
+func (m *MockSpan) SetErrorStatus() {}
+
 func (m *MockSpan) AddEvent(name string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

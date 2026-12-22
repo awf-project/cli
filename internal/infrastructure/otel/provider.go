@@ -9,6 +9,7 @@ import (
 	"github.com/awf-project/cli/internal/domain/ports"
 	"github.com/awf-project/cli/pkg/httpx"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
 	"go.opentelemetry.io/otel/sdk/resource"
@@ -56,6 +57,7 @@ func (s spanAdapter) SetAttribute(key string, value any) {
 	}
 }
 func (s spanAdapter) RecordError(err error) { s.span.RecordError(err) }
+func (s spanAdapter) SetErrorStatus()       { s.span.SetStatus(codes.Error, "") }
 func (s spanAdapter) AddEvent(name string)  { s.span.AddEvent(name) }
 
 func NewTracerProvider(ctx context.Context, cfg Config) (*TracerProvider, error) {

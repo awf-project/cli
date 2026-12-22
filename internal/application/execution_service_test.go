@@ -37,6 +37,8 @@ func (m *MockSpan) RecordError(err error) {
 	m.Called(err)
 }
 
+func (m *MockSpan) SetErrorStatus() {}
+
 func (m *MockSpan) AddEvent(name string) {
 	m.Called(name)
 }
@@ -97,6 +99,7 @@ func (s *commandAttemptSpan) RecordError(err error) {
 	s.errors = append(s.errors, err)
 }
 
+func (*commandAttemptSpan) SetErrorStatus() {}
 func (*commandAttemptSpan) AddEvent(string) {}
 
 func (s *commandAttemptSpan) snapshot() (map[string]any, []error, int) {

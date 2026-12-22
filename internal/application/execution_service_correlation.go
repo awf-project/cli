@@ -111,6 +111,13 @@ func applyAttemptCorrelationToSpan(span ports.Span, correlation attemptCorrelati
 	applyProjectReferenceToSpan(span, correlation.projectReference)
 }
 
+func applyWorkflowOutcomeToSpan(span ports.Span, outcome workflow.WorkflowOutcome) {
+	span.SetAttribute("workflow.outcome", string(outcome))
+	if outcome == workflow.WorkflowOutcomeFailure {
+		span.SetErrorStatus()
+	}
+}
+
 func applyStepOccurrenceToSpan(span ports.Span, correlation stepOccurrenceCorrelation, attemptOrdinal int) {
 	span.SetAttribute("step_occurrence_id", correlation.id)
 	span.SetAttribute("attempt_ordinal", attemptOrdinal)

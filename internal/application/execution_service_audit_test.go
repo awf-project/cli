@@ -241,6 +241,44 @@ func (p *finalizationTestEventPublisher) Publish(ctx context.Context, event *plu
 
 func (*finalizationTestEventPublisher) Close() error { return nil }
 
+type finalizationTestSpan struct {
+	mu               sync.Mutex
+	attributes       map[string][]any
+	errorStatusCalls int
+}
+
+func newFinalizationTestSpan() *finalizationTestSpan {
+	return &finalizationTestSpan{attributes: make(map[string][]any)}
+}
+
+func (*finalizationTestSpan) End() {}
+
+func (s *finalizationTestSpan) SetAttribute(key string, value any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.attributes[key] = append(s.attributes[key], value)
+}
+
+func (*finalizationTestSpan) RecordError(error) {}
+
+func (s *finalizationTestSpan) SetErrorStatus() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.errorStatusCalls++
+}
+
+func (*finalizationTestSpan) AddEvent(string) {}
+
+func (s *finalizationTestSpan) snapshot() (map[string][]any, int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	attributes := make(map[string][]any, len(s.attributes))
+	for key, values := range s.attributes {
+		attributes[key] = append([]any(nil), values...)
+	}
+	return attributes, s.errorStatusCalls
+}
+
 type finalizationTestExecutor struct{ trace *finalizationTestTrace }
 
 func (e *finalizationTestExecutor) Execute(_ context.Context, cmd *ports.Command) (*ports.CommandResult, error) {
@@ -320,6 +358,13 @@ type finalizationTestRig struct {
 	store   *finalizationTestStore
 	trace   *finalizationTestTrace
 	logger  *finalizationTestLogger
+}
+
+func requireWorkflowOutcome(t *testing.T, status workflow.ExecutionStatus) workflow.WorkflowOutcome {
+	t.Helper()
+	outcome, err := workflow.WorkflowOutcomeFromExecutionStatus(status)
+	require.NoError(t, err)
+	return outcome
 }
 
 func newFinalizationTestRig(t *testing.T, wf *workflow.Workflow, resume bool, children ...*workflow.Workflow) *finalizationTestRig {
@@ -409,7 +454,7 @@ func TestExecutionFinalizationCoversEveryTerminalOutcome(t *testing.T) {
 		{name: "fresh step failure", command: "step-failure", wantStatus: workflow.StatusFailed, wantExitCode: 23, wantErrText: "synthetic step failure", wantHook: "error-hook"},
 		{name: "resumed step failure", resume: true, command: "step-failure", wantStatus: workflow.StatusFailed, wantExitCode: 23, wantErrText: "synthetic step failure", wantHook: "error-hook"},
 		{name: "cancellation", command: "cancel", wantStatus: workflow.StatusCancelled, wantExitCode: 3, wantErr: context.Canceled, wantErrText: context.Canceled.Error(), wantHook: "cancel-hook"},
-		{name: "context cancellation with provider error", command: "cancel-with-provider-error", wantStatus: workflow.StatusCancelled, wantExitCode: 3, wantErrText: "context canceled", wantHook: "cancel-hook", cancelBeforeRun: true},
+		{name: "context cancellation with provider error", command: "cancel-with-provider-error", wantStatus: workflow.StatusCancelled, wantExitCode: 3, wantErr: context.Canceled, wantHook: "cancel-hook", cancelBeforeRun: true},
 		{name: "deadline timeout", command: "deadline", wantStatus: workflow.StatusCancelled, wantExitCode: 3, wantErr: context.DeadlineExceeded, wantErrText: context.DeadlineExceeded.Error(), wantHook: "cancel-hook"},
 		{name: "fresh workflow-start hook failure", startHook: "start-failure", wantStatus: workflow.StatusFailed, wantExitCode: 3, wantErrText: "synthetic start-hook failure", wantHook: "error-hook"},
 		{name: "resumed workflow-start hook failure", resume: true, startHook: "start-failure", wantStatus: workflow.StatusFailed, wantExitCode: 3, wantErrText: "synthetic start-hook failure", wantHook: "error-hook"},
@@ -445,11 +490,13 @@ func TestExecutionFinalizationCoversEveryTerminalOutcome(t *testing.T) {
 			assert.Equal(t, tt.wantStatus, execCtx.Status)
 			assert.Equal(t, tt.wantExitCode, execCtx.ExitCode)
 			assert.False(t, execCtx.CompletedAt.IsZero())
-			if tt.wantErrText == "" {
+			if tt.wantErrText == "" && tt.wantErr == nil {
 				assert.NoError(t, runErr)
 			} else {
 				require.Error(t, runErr)
-				assert.Contains(t, runErr.Error(), tt.wantErrText)
+				if tt.wantErrText != "" {
+					assert.Contains(t, runErr.Error(), tt.wantErrText)
+				}
 			}
 			if tt.wantErr != nil {
 				assert.ErrorIs(t, runErr, tt.wantErr)
@@ -476,6 +523,15 @@ func TestExecutionFinalizationCoversEveryTerminalOutcome(t *testing.T) {
 				}
 			}
 			require.Len(t, terminalEvents, 1)
+			wantOutcome, outcomeErr := workflow.WorkflowOutcomeFromExecutionStatus(tt.wantStatus)
+			require.NoError(t, outcomeErr)
+			assert.Equal(t, wantOutcome, completedAudits[0].Status)
+			assert.Equal(t, string(wantOutcome), terminalEvents[0].Metadata["outcome"])
+			if wantOutcome == workflow.WorkflowOutcomeSuccess {
+				assert.Equal(t, workflow.EventWorkflowCompleted, terminalEvents[0].Type)
+			} else {
+				assert.Equal(t, workflow.EventWorkflowFailed, terminalEvents[0].Type)
+			}
 
 			executionID := execCtx.WorkflowID
 			assert.Equal(t, execCtx.HistoryRecordID, rig.trace.historyRecords[0].ID)
@@ -571,6 +627,141 @@ func TestExecutionFinalizationCoversEveryTerminalOutcome(t *testing.T) {
 		}
 		assert.Equal(t, 1, matchingLogs)
 		assert.Len(t, rig.trace.historyRecords, 1)
+	})
+}
+
+type terminalProjectionCase struct {
+	name    string
+	outcome workflow.WorkflowOutcome
+	err     error
+}
+
+func assertRepeatedTerminalProjection(t *testing.T, tt terminalProjectionCase) {
+	t.Helper()
+	inconsistentIterations := 0
+	for iteration := range 100 {
+		wf := finalizationTestWorkflow("", workflow.TerminalSuccess, 0, "", "")
+		rig := newFinalizationTestRig(t, wf, false)
+		execCtx := workflow.NewExecutionContext(fmt.Sprintf("projection-%s-%d", tt.name, iteration), wf.Name)
+		require.NoError(t, execCtx.BeginInitialHistoryAttempt(fmt.Sprintf("attempt-%s-%d", tt.name, iteration)))
+		span := newFinalizationTestSpan()
+		finalizer := &terminalFinalizer{}
+		terminal := terminalOutcome{err: tt.err, errorMessage: "bounded terminal error"}
+		if tt.outcome == workflow.WorkflowOutcomeCancellation {
+			terminal.cancellationCause = tt.err
+		}
+
+		rig.service.finalizeTerminalOutcome(context.Background(), execCtx, finalizer, span, terminal)
+		rig.service.finalizeTerminalOutcome(context.Background(), execCtx, finalizer, span, terminal)
+
+		wantStatus, statusErr := tt.outcome.ExecutionStatus()
+		require.NoError(t, statusErr)
+		consistent := execCtx.Status == wantStatus
+
+		var completedAudits []workflow.AuditEvent
+		for index := range rig.trace.auditEvents {
+			if rig.trace.auditEvents[index].Event == workflow.EventWorkflowCompleted {
+				completedAudits = append(completedAudits, rig.trace.auditEvents[index])
+			}
+		}
+		require.Len(t, completedAudits, 1)
+		consistent = consistent && completedAudits[0].Status == tt.outcome
+
+		var terminalEvents []*pluginmodel.DomainEvent
+		for _, event := range rig.trace.domainEvents {
+			if event.Type == workflow.EventWorkflowCompleted || event.Type == workflow.EventWorkflowFailed {
+				terminalEvents = append(terminalEvents, event)
+			}
+		}
+		require.Len(t, terminalEvents, 1)
+		consistent = consistent && terminalEvents[0].Metadata["outcome"] == string(tt.outcome)
+
+		attributes, errorStatusCalls := span.snapshot()
+		consistent = consistent && assert.ObjectsAreEqual([]any{string(tt.outcome)}, attributes["workflow.outcome"])
+		if tt.outcome == workflow.WorkflowOutcomeFailure {
+			consistent = consistent && errorStatusCalls == 1
+		} else {
+			consistent = consistent && errorStatusCalls == 0
+		}
+		assert.NotContains(t, fmt.Sprint(attributes), "CONFIDENTIAL_PROVIDER_CANARY")
+		if !consistent {
+			inconsistentIterations++
+		}
+	}
+	assert.Zero(t, inconsistentIterations, "every deterministic iteration must project one consistent terminal outcome")
+}
+
+func assertInvalidOutcomeMappingFailsClosed(t *testing.T) {
+	t.Helper()
+	wf := finalizationTestWorkflow("", workflow.TerminalSuccess, 0, "", "")
+	rig := newFinalizationTestRig(t, wf, false)
+	execCtx := workflow.NewExecutionContext("mapping-failure", wf.Name)
+	require.NoError(t, execCtx.BeginInitialHistoryAttempt("mapping-failure-attempt"))
+	span := newFinalizationTestSpan()
+	rig.service.projectTerminalOutcome(
+		context.Background(), execCtx, span, terminalOutcome{}, workflow.WorkflowOutcome("invalid"),
+	)
+
+	assert.Equal(t, workflow.StatusFailed, execCtx.GetStatus())
+	assert.Equal(t, 3, execCtx.ExitCode)
+	require.Len(t, rig.trace.auditEvents, 1)
+	assert.Equal(t, workflow.WorkflowOutcomeFailure, rig.trace.auditEvents[0].Status)
+	require.Len(t, rig.trace.domainEvents, 1)
+	assert.Equal(t, string(workflow.WorkflowOutcomeFailure), rig.trace.domainEvents[0].Metadata["outcome"])
+	attributes, errorStatusCalls := span.snapshot()
+	assert.Equal(t, []any{string(workflow.WorkflowOutcomeFailure)}, attributes["workflow.outcome"])
+	assert.Equal(t, 1, errorStatusCalls)
+
+	_, logs := rig.logger.snapshot()
+	require.Len(t, logs, 1)
+	assert.Equal(t, "warn", logs[0].level)
+	assert.Equal(t, "terminal outcome mapping failed", logs[0].message)
+	assert.Equal(t, []any{"workflow_id", execCtx.WorkflowID}, logs[0].fields)
+}
+
+func assertInvalidAuditEventIsNotWritten(t *testing.T) {
+	t.Helper()
+	wf := finalizationTestWorkflow("", workflow.TerminalSuccess, 0, "", "")
+	rig := newFinalizationTestRig(t, wf, false)
+	execCtx := workflow.NewExecutionContext("audit-constructor-failure", wf.Name)
+	require.NoError(t, execCtx.BeginInitialHistoryAttempt("audit-constructor-failure-attempt"))
+	rig.service.emitAuditCompleted(
+		context.Background(), execCtx, workflow.WorkflowOutcome("CONFIDENTIAL_CONSTRUCTOR_CANARY"),
+		"CONFIDENTIAL_PROVIDER_CANARY",
+	)
+
+	assert.Empty(t, rig.trace.auditEvents, "an invalid completion event must not reach the writer")
+	_, logs := rig.logger.snapshot()
+	require.Len(t, logs, 1)
+	assert.Equal(t, "warn", logs[0].level)
+	assert.Equal(t, "audit completion event creation failed", logs[0].message)
+	assert.Equal(t, []any{
+		"workflow_id", execCtx.WorkflowID,
+		"error", workflow.ErrInvalidWorkflowOutcome,
+	}, logs[0].fields)
+	assert.NotContains(t, fmt.Sprint(logs), "CONFIDENTIAL_CONSTRUCTOR_CANARY")
+	assert.NotContains(t, fmt.Sprint(logs), "CONFIDENTIAL_PROVIDER_CANARY")
+}
+
+func TestTerminalOutcomeProjectionRemainsConsistentAcrossRepeatedFinalization(t *testing.T) {
+	tests := []terminalProjectionCase{
+		{name: "success", outcome: workflow.WorkflowOutcomeSuccess},
+		{name: "failure", outcome: workflow.WorkflowOutcomeFailure, err: errors.New("CONFIDENTIAL_PROVIDER_CANARY")},
+		{name: "cancellation", outcome: workflow.WorkflowOutcomeCancellation, err: context.Canceled},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assertRepeatedTerminalProjection(t, tt)
+		})
+	}
+
+	t.Run("invalid outcome mapping fails closed before projection", func(t *testing.T) {
+		assertInvalidOutcomeMappingFailsClosed(t)
+	})
+
+	t.Run("invalid audit event is not written and emits a bounded warning", func(t *testing.T) {
+		assertInvalidAuditEventIsNotWritten(t)
 	})
 }
 
@@ -674,10 +865,14 @@ func TestExecutionService_DuplicateTerminationRecordsOnce(t *testing.T) {
 		require.NoError(t, caseCtx.BeginInitialHistoryAttempt("no-audit-record-1"))
 		caseRig.trace.historyErrors = []error{errors.New("retryable history failure"), nil}
 
-		firstErr := caseRig.service.finalizeAttemptHistory(context.Background(), caseCtx, "stable failure", nil)
+		firstErr := caseRig.service.finalizeAttemptHistory(
+			context.Background(), caseCtx, workflow.WorkflowOutcomeFailure, "stable failure", nil,
+		)
 		require.Error(t, firstErr)
 		caseRig.service.SetAuditTrailWriter(&finalizationTestAuditWriter{trace: caseRig.trace})
-		require.NoError(t, caseRig.service.finalizeAttemptHistory(context.Background(), caseCtx, "stable failure", nil))
+		require.NoError(t, caseRig.service.finalizeAttemptHistory(
+			context.Background(), caseCtx, workflow.WorkflowOutcomeFailure, "stable failure", nil,
+		))
 
 		_, caseRecords, caseAudits := caseRig.trace.snapshot()
 		require.Len(t, caseRecords, 2)
@@ -1443,7 +1638,7 @@ func TestEmitAuditCompleted(t *testing.T) {
 		exitCode       int
 		errorMsg       string
 		expectedEvent  string
-		expectedStatus string
+		expectedStatus workflow.WorkflowOutcome
 		withWriter     bool
 	}{
 		{
@@ -1452,7 +1647,7 @@ func TestEmitAuditCompleted(t *testing.T) {
 			exitCode:       0,
 			errorMsg:       "",
 			expectedEvent:  workflow.EventWorkflowCompleted,
-			expectedStatus: "success",
+			expectedStatus: workflow.WorkflowOutcomeSuccess,
 			withWriter:     true,
 		},
 		{
@@ -1461,7 +1656,7 @@ func TestEmitAuditCompleted(t *testing.T) {
 			exitCode:       1,
 			errorMsg:       "step 'deploy' failed: connection timeout",
 			expectedEvent:  workflow.EventWorkflowCompleted,
-			expectedStatus: "failure",
+			expectedStatus: workflow.WorkflowOutcomeFailure,
 			withWriter:     true,
 		},
 		{
@@ -1470,7 +1665,7 @@ func TestEmitAuditCompleted(t *testing.T) {
 			exitCode:       127,
 			errorMsg:       "command not found",
 			expectedEvent:  workflow.EventWorkflowCompleted,
-			expectedStatus: "failure",
+			expectedStatus: workflow.WorkflowOutcomeFailure,
 			withWriter:     true,
 		},
 		{
@@ -1479,7 +1674,7 @@ func TestEmitAuditCompleted(t *testing.T) {
 			exitCode:       0,
 			errorMsg:       "",
 			expectedEvent:  "",
-			expectedStatus: "",
+			expectedStatus: workflow.WorkflowOutcomeSuccess,
 			withWriter:     false,
 		},
 	}
@@ -1502,7 +1697,7 @@ func TestEmitAuditCompleted(t *testing.T) {
 			execCtx.ExitCode = tt.exitCode
 			ctx := context.Background()
 
-			execSvc.emitAuditCompleted(ctx, execCtx, tt.errorMsg)
+			execSvc.emitAuditCompleted(ctx, execCtx, tt.expectedStatus, tt.errorMsg)
 
 			if tt.withWriter && mockWriter != nil {
 				events := mockWriter.GetEvents()
@@ -1566,7 +1761,7 @@ func TestEmitAuditCompletedCalculatesDuration(t *testing.T) {
 
 			ctx := context.Background()
 
-			execSvc.emitAuditCompleted(ctx, execCtx, "")
+			execSvc.emitAuditCompleted(ctx, execCtx, workflow.WorkflowOutcomeSuccess, "")
 
 			events := mockWriter.GetEvents()
 			require.Len(t, events, 1)
@@ -1590,7 +1785,7 @@ func TestEmitAuditCompletedWithEmptyError(t *testing.T) {
 	execCtx.ExitCode = 0
 	ctx := context.Background()
 
-	execSvc.emitAuditCompleted(ctx, execCtx, "")
+	execSvc.emitAuditCompleted(ctx, execCtx, workflow.WorkflowOutcomeSuccess, "")
 
 	events := mockWriter.GetEvents()
 	require.Len(t, events, 1)
@@ -1678,7 +1873,7 @@ func TestAuditWriteFailureDoesNotBlock(t *testing.T) {
 
 			// These should not panic or error even though the writer fails
 			execSvc.emitAuditStarted(ctx, execCtx, nil)
-			execSvc.emitAuditCompleted(ctx, execCtx, "")
+			execSvc.emitAuditCompleted(ctx, execCtx, workflow.WorkflowOutcomeSuccess, "")
 		})
 	}
 }
@@ -1726,7 +1921,7 @@ func TestAuditEventWithLongDuration(t *testing.T) {
 
 	ctx := context.Background()
 
-	execSvc.emitAuditCompleted(ctx, execCtx, "")
+	execSvc.emitAuditCompleted(ctx, execCtx, workflow.WorkflowOutcomeSuccess, "")
 
 	events := mockWriter.GetEvents()
 	require.Len(t, events, 1)
@@ -1782,7 +1977,7 @@ func TestAuditCompletedEventSchema(t *testing.T) {
 	execCtx.ExitCode = 0
 	ctx := context.Background()
 
-	execSvc.emitAuditCompleted(ctx, execCtx, "")
+	execSvc.emitAuditCompleted(ctx, execCtx, workflow.WorkflowOutcomeSuccess, "")
 
 	events := mockWriter.GetEvents()
 	require.Len(t, events, 1)
@@ -1821,7 +2016,7 @@ func TestAuditStartedAndCompletedPairShareExecutionID(t *testing.T) {
 	execSvc.emitAuditStarted(ctx, execCtx, nil)
 	execCtx.Status = workflow.StatusCompleted
 	execCtx.ExitCode = 0
-	execSvc.emitAuditCompleted(ctx, execCtx, "")
+	execSvc.emitAuditCompleted(ctx, execCtx, workflow.WorkflowOutcomeSuccess, "")
 
 	events := mockWriter.GetEvents()
 	require.Len(t, events, 2)
@@ -1901,7 +2096,7 @@ func TestRecordExecutionEnd(t *testing.T) {
 			ctx := context.Background()
 
 			// Call the consolidated helper
-			execSvc.recordExecutionEnd(ctx, execCtx, nil, tt.errorMsg)
+			execSvc.recordExecutionEnd(ctx, execCtx, requireWorkflowOutcome(t, tt.status), nil, tt.errorMsg)
 
 			// When writer is present, should emit audit completed event
 			if tt.withWriter && mockWriter != nil {
@@ -1964,7 +2159,9 @@ func TestRecordExecutionEndPersistsSameNormalizedExitCode(t *testing.T) {
 			execCtx.Status = tt.status
 			execCtx.CompletedAt = execCtx.StartedAt.Add(time.Second)
 
-			execSvc.recordExecutionEnd(context.Background(), execCtx, tt.completionErr, tt.errorMsg)
+			execSvc.recordExecutionEnd(
+				context.Background(), execCtx, requireWorkflowOutcome(t, tt.status), tt.completionErr, tt.errorMsg,
+			)
 
 			saved, loadErr := execSvc.store.Load(context.Background(), execCtx.WorkflowID)
 			require.NoError(t, loadErr)
@@ -2031,7 +2228,7 @@ func TestRecordExecutionEndWithMultipleExitCodes(t *testing.T) {
 			execCtx.ExitCode = tt.exitCode
 			ctx := context.Background()
 
-			execSvc.recordExecutionEnd(ctx, execCtx, nil, "")
+			execSvc.recordExecutionEnd(ctx, execCtx, requireWorkflowOutcome(t, tt.status), nil, "")
 
 			events := mockWriter.GetEvents()
 			require.Len(t, events, 1)
@@ -2079,7 +2276,7 @@ func TestRecordExecutionEndWithErrorMessages(t *testing.T) {
 			execCtx.ExitCode = 0
 			ctx := context.Background()
 
-			execSvc.recordExecutionEnd(ctx, execCtx, nil, tt.errorMsg)
+			execSvc.recordExecutionEnd(ctx, execCtx, workflow.WorkflowOutcomeSuccess, nil, tt.errorMsg)
 
 			events := mockWriter.GetEvents()
 			require.Len(t, events, 1)
@@ -2108,7 +2305,7 @@ func TestRecordExecutionEndWithNilWriter(t *testing.T) {
 
 	// Should not panic
 	assert.NotPanics(t, func() {
-		execSvc.recordExecutionEnd(ctx, execCtx, nil, "")
+		execSvc.recordExecutionEnd(ctx, execCtx, workflow.WorkflowOutcomeSuccess, nil, "")
 	})
 }
 
@@ -2154,7 +2351,7 @@ func TestRecordExecutionEndDurationTracking(t *testing.T) {
 			execCtx.StartedAt = time.Now().Add(-tt.timeOffset)
 			ctx := context.Background()
 
-			execSvc.recordExecutionEnd(ctx, execCtx, nil, "")
+			execSvc.recordExecutionEnd(ctx, execCtx, workflow.WorkflowOutcomeSuccess, nil, "")
 
 			events := mockWriter.GetEvents()
 			require.Len(t, events, 1)
@@ -2172,19 +2369,19 @@ func TestRecordExecutionEndWithVariousStatuses(t *testing.T) {
 	tests := []struct {
 		name           string
 		status         workflow.ExecutionStatus
-		expectedStatus string
+		expectedStatus workflow.WorkflowOutcome
 		exitCode       int
 	}{
 		{
 			name:           "maps StatusCompleted to success",
 			status:         workflow.StatusCompleted,
-			expectedStatus: "success",
+			expectedStatus: workflow.WorkflowOutcomeSuccess,
 			exitCode:       0,
 		},
 		{
 			name:           "maps StatusFailed to failure",
 			status:         workflow.StatusFailed,
-			expectedStatus: "failure",
+			expectedStatus: workflow.WorkflowOutcomeFailure,
 			exitCode:       1,
 		},
 	}
@@ -2202,7 +2399,7 @@ func TestRecordExecutionEndWithVariousStatuses(t *testing.T) {
 			execCtx.ExitCode = tt.exitCode
 			ctx := context.Background()
 
-			execSvc.recordExecutionEnd(ctx, execCtx, nil, "")
+			execSvc.recordExecutionEnd(ctx, execCtx, tt.expectedStatus, nil, "")
 
 			events := mockWriter.GetEvents()
 			require.Len(t, events, 1)
@@ -2250,7 +2447,7 @@ func TestRecordExecutionEndPreservesExecutionID(t *testing.T) {
 			execCtx.ExitCode = 0
 			ctx := context.Background()
 
-			execSvc.recordExecutionEnd(ctx, execCtx, nil, "")
+			execSvc.recordExecutionEnd(ctx, execCtx, workflow.WorkflowOutcomeSuccess, nil, "")
 
 			events := mockWriter.GetEvents()
 			require.Len(t, events, 1)
@@ -2301,7 +2498,7 @@ func TestRecordExecutionEndWriterFailureHandling(t *testing.T) {
 
 			// Should not panic or error even though writer fails
 			assert.NotPanics(t, func() {
-				execSvc.recordExecutionEnd(ctx, execCtx, nil, "")
+				execSvc.recordExecutionEnd(ctx, execCtx, workflow.WorkflowOutcomeSuccess, nil, "")
 			})
 		})
 	}
@@ -2322,7 +2519,9 @@ func TestRecordExecutionEndContextCancellation(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	execSvc.recordExecutionEnd(ctx, execCtx, context.Canceled, context.Canceled.Error())
+	execSvc.recordExecutionEnd(
+		ctx, execCtx, workflow.WorkflowOutcomeCancellation, context.Canceled, context.Canceled.Error(),
+	)
 
 	assert.ErrorIs(t, ctx.Err(), context.Canceled)
 	assert.True(t, trace.allContextsActive, "terminal persistence must use the non-cancelled cleanup context")
@@ -2392,7 +2591,9 @@ func TestRecordExecutionEndIntegration(t *testing.T) {
 			execCtx.CompletedAt = time.Now()
 			ctx := context.Background()
 
-			execSvc.recordExecutionEnd(ctx, execCtx, nil, "")
+			execSvc.recordExecutionEnd(
+				ctx, execCtx, requireWorkflowOutcome(t, tt.finalStatus), nil, "",
+			)
 
 			if tt.expectAuditLog {
 				events := mockWriter.GetEvents()

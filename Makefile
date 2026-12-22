@@ -48,7 +48,13 @@ dev: ## Run without building
 
 ##@ Tests
 test: ## Run fast tests (excludes real CLI calls)
-	go test -v ./...
+	# Keep parallel test links off small /tmp mounts unless Go is configured otherwise.
+	@workdir="$$(go env GOTMPDIR)" && \
+		if [ -z "$$workdir" ]; then \
+			workdir="$(CURDIR)/$(BINARY_DIR)/.go-tmp"; \
+			mkdir -p "$$workdir" || exit 1; \
+		fi && \
+		GOTMPDIR="$$workdir" go test -v ./...
 
 test-all: ## Run all tests with the integration tag
 	go test -v -tags=integration ./...

@@ -6,10 +6,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -26,8 +30,10 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/codes"
 	collectorpb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
+	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
 )
 
 const correlationWorkflowSource = `name: telemetry-correlation
@@ -47,6 +53,38 @@ states:
         fail) exit 17 ;;
         success) exit 0 ;;
       esac
+    on_success: done
+  done:
+    type: terminal
+`
+
+const failedOutcomeCorrelationWorkflowSource = `name: telemetry-correlation
+version: "1.0.0"
+inputs:
+  - name: sensitive
+    type: string
+    required: true
+states:
+  initial: work
+  work:
+    type: step
+    command: exit 3
+    on_success: done
+  done:
+    type: terminal
+`
+
+const successfulOutcomeCorrelationWorkflowSource = `name: telemetry-correlation
+version: "1.0.0"
+inputs:
+  - name: sensitive
+    type: string
+    required: true
+states:
+  initial: work
+  work:
+    type: step
+    command: printf %s structured-outcome-command-output-canary
     on_success: done
   done:
     type: terminal
@@ -79,6 +117,8 @@ type exportedSpan struct {
 	name              string
 	attributes        map[string]string
 	integerAttributes map[string]int64
+	statusCode        codes.Code
+	statusDescription string
 	traceID           []byte
 	spanID            []byte
 	parentSpanID      []byte
@@ -90,13 +130,15 @@ func (span exportedSpan) integerAttribute(name string) (int64, bool) {
 }
 
 type runResumeEvidence struct {
-	rootState   *workflow.ExecutionContext
-	resumeState *workflow.ExecutionContext
-	audits      []workflow.AuditEvent
-	plugins     []pluginEventRecord
-	history     []*workflow.ExecutionRecord
-	rootSpans   []exportedSpan
-	resumeSpans []exportedSpan
+	rootState    *workflow.ExecutionContext
+	resumeState  *workflow.ExecutionContext
+	audits       []workflow.AuditEvent
+	plugins      []pluginEventRecord
+	history      []*workflow.ExecutionRecord
+	rootSpans    []exportedSpan
+	resumeSpans  []exportedSpan
+	rootOutput   string
+	resumeOutput string
 }
 
 func TestRunAndResumeCorrelateAttemptsAcrossTelemetryChannels(t *testing.T) {
@@ -121,12 +163,185 @@ func TestRunAndResumeCorrelateAttemptsAcrossTelemetryChannels(t *testing.T) {
 	assert.Equal(t, projectReference, evidence.resumeState.ProjectReference)
 
 	assertAuditCorrelation(t, evidence.audits, root, resumed)
+	assertTerminalAuditOutcome(t, evidence.audits, root, workflow.WorkflowOutcomeFailure, 3)
+	assertTerminalAuditOutcome(t, evidence.audits, resumed, workflow.WorkflowOutcomeSuccess, 0)
 	assertPluginCorrelation(t, evidence.plugins, root, resumed)
-	assertSpanCorrelation(t, evidence.rootSpans, root, "step.work")
-	assertSpanCorrelation(t, evidence.resumeSpans, resumed, "step.work")
+	assertTerminalPluginOutcome(t, evidence.plugins, root, workflow.EventWorkflowFailed, workflow.WorkflowOutcomeFailure)
+	assertTerminalPluginOutcome(t, evidence.plugins, resumed, workflow.EventWorkflowCompleted, workflow.WorkflowOutcomeSuccess)
+	failedRoot := assertSpanCorrelation(t, evidence.rootSpans, root, "step.work")
+	assertRootSpanOutcome(t, failedRoot, workflow.WorkflowOutcomeFailure, codes.Error)
+	succeededRoot := assertSpanCorrelation(t, evidence.resumeSpans, resumed, "step.work")
+	assertRootSpanOutcome(t, succeededRoot, workflow.WorkflowOutcomeSuccess, codes.Unset)
 	assertHistoryCorrelation(t, evidence.history, root, resumed)
 	assertProjectReferenceAcrossOutputs(t, projectReference, evidence.audits, evidence.plugins,
 		append(evidence.rootSpans, evidence.resumeSpans...))
+
+	diagnostics, err := readSignalDiagnosticArtifacts(fixture.auditPath, fixture.pluginLog)
+	require.NoError(t, err)
+	for _, canary := range []string{
+		"structured-outcome-input-canary",
+		"structured-outcome-command-output-canary",
+		"structured-outcome-env-canary",
+	} {
+		assertConfidentialityCanaryAbsent(t, evidence.rootOutput+evidence.resumeOutput, canary, "captured process output")
+		assertConfidentialityCanaryAbsent(t, diagnostics, canary, "observer diagnostics")
+		assertStructuredOutcomeFieldsExclude(t, evidence, canary)
+	}
+}
+
+func TestRunCancellationReportsConsistentOutcomeAcrossTelemetryChannels(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not support os.Interrupt delivery to child processes")
+	}
+
+	fixture := newTelemetryCorrelationFixture(t)
+	collector, endpoint := newTelemetryCollector(t)
+	fixture.writeTelemetryConfig(t, endpoint)
+
+	const (
+		inputCanary    = "cancellation-input-canary"
+		envCanary      = "cancellation-environment-canary"
+		responseCanary = "cancellation-http-response-canary"
+		errorCanary    = "cancellation-http-error-canary"
+	)
+	operation := fixture.prepareBlockingOperation(t, responseCanary, errorCanary)
+	started, output := fixture.interruptBlockedRun(t, operation, inputCanary, envCanary)
+
+	tuple := correlationTuple{workflowID: started.WorkflowID, attemptID: started.ExecutionID}
+	audits := fixture.readAudits(t)
+	assertSingleAttemptAuditCorrelation(t, audits, tuple, "signal")
+	assertTerminalAuditOutcome(t, audits, tuple, workflow.WorkflowOutcomeCancellation, 3)
+	plugins := fixture.readPluginEvents(t, 4)
+	assertPluginCorrelation(t, plugins, tuple)
+	assertTerminalPluginOutcome(t, plugins, tuple, workflow.EventWorkflowFailed, workflow.WorkflowOutcomeCancellation)
+	spans := receiveExportedSpans(t, collector)
+	root := assertRootSpanCorrelation(t, spans, tuple)
+	assertRootSpanOutcome(t, root, workflow.WorkflowOutcomeCancellation, codes.Unset)
+
+	diagnostics, err := readSignalDiagnosticArtifacts(fixture.auditPath, fixture.pluginLog, fixture.storageDir)
+	require.NoError(t, err)
+	for _, canary := range []string{inputCanary, envCanary, responseCanary, errorCanary} {
+		assertConfidentialityCanaryAbsent(t, output, canary, "captured process output")
+		assertConfidentialityCanaryAbsent(t, diagnostics, canary, "observer diagnostics")
+		assertConfidentialityCanaryAbsent(t, root.statusDescription, canary, "root span status description")
+	}
+}
+
+type blockingOperation struct {
+	started <-chan struct{}
+	stopped <-chan struct{}
+	body    <-chan string
+	header  <-chan string
+}
+
+func (fixture telemetryCorrelationFixture) prepareBlockingOperation(t *testing.T, responseCanary, errorCanary string) blockingOperation {
+	t.Helper()
+	requestStarted := make(chan struct{}, 1)
+	requestBody := make(chan string, 1)
+	requestHeader := make(chan string, 1)
+	requestStopped := make(chan struct{})
+	releaseRequest := make(chan struct{})
+
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		body, _ := io.ReadAll(request.Body)
+		requestBody <- string(body)
+		requestHeader <- request.Header.Get("X-Outcome-Canary")
+		requestStarted <- struct{}{}
+		defer close(requestStopped)
+		_, _ = response.Write([]byte(responseCanary))
+		if flusher, ok := response.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		select {
+		case <-request.Context().Done():
+		case <-releaseRequest:
+		}
+	}))
+	t.Cleanup(func() {
+		close(releaseRequest)
+		server.CloseClientConnections()
+		server.Close()
+	})
+
+	fixture.writeWorkflow(t, "signal", fmt.Sprintf(`name: signal
+version: "1.0.0"
+inputs:
+  - name: payload
+    type: string
+    required: true
+states:
+  initial: wait
+  wait:
+    type: operation
+    operation: http.request
+    inputs:
+      method: POST
+      url: %q
+      headers:
+        X-Outcome-Canary: "{{env.STRUCTURED_OUTCOME_SECRET}}"
+      body: "{{inputs.payload}}"
+    on_success: done
+  done:
+    type: terminal
+`, server.URL+"/?diagnostic="+errorCanary))
+
+	return blockingOperation{started: requestStarted, stopped: requestStopped, body: requestBody, header: requestHeader}
+}
+
+func (fixture telemetryCorrelationFixture) interruptBlockedRun(
+	t *testing.T, operation blockingOperation, inputCanary, envCanary string,
+) (workflow.AuditEvent, string) {
+	t.Helper()
+	binary := buildTelemetryCorrelationAWF(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	t.Cleanup(cancel)
+	cmd := fixture.binaryCommand(ctx, binary, "run", "signal", "--input=payload="+inputCanary)
+	cmd.Env = append(cmd.Env, "STRUCTURED_OUTCOME_SECRET="+envCanary)
+	var output synchronizedBuffer
+	cmd.Stdout = &output
+	cmd.Stderr = &output
+	require.NoError(t, cmd.Start())
+	t.Cleanup(func() {
+		if cmd.ProcessState == nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	})
+
+	var started workflow.AuditEvent
+	require.Eventually(t, func() bool {
+		events, err := readSignalAuditEvents(fixture.auditPath)
+		if err != nil {
+			return false
+		}
+		for i := range events {
+			if events[i].Event == workflow.EventWorkflowStarted && events[i].ExecutionID != "" {
+				started = events[i]
+				return true
+			}
+		}
+		return false
+	}, 10*time.Second, 25*time.Millisecond, "workflow start was not durably persisted")
+
+	select {
+	case <-operation.started:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("HTTP operation did not start before the signal deadline; output: %s", output.String())
+	}
+	assert.Equal(t, inputCanary, <-operation.body)
+	assert.Equal(t, envCanary, <-operation.header)
+	require.NoError(t, cmd.Process.Signal(os.Interrupt))
+	waitErr := cmd.Wait()
+	var exitErr *exec.ExitError
+	require.ErrorAs(t, waitErr, &exitErr, "output: %s", output.String())
+	assert.Equal(t, 3, exitErr.ExitCode(), "output: %s", output.String())
+	select {
+	case <-operation.stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("active HTTP operation did not stop after SIGINT")
+	}
+
+	return started, output.String()
 }
 
 func TestSharedAuditJournalDistinguishesConfiguredProjectsAcrossOutputs(t *testing.T) {
@@ -949,8 +1164,13 @@ func newTelemetryCorrelationFixtureAt(t *testing.T, root, auditPath string) tele
 	buildPlugin(t, pluginsDir, "awf-plugin-event-logger", "awf-plugin-event-logger")
 	manifest, err := os.ReadFile(filepath.Join("..", "..", "examples", "plugins", "awf-plugin-event-logger", "plugin.yaml"))
 	require.NoError(t, err)
+	manifestSource := string(manifest)
+	explicitWorkflowSubscriptions := "    - \"workflow.started\"\n    - \"workflow.completed\"\n    - \"workflow.failed\"\n"
+	manifestSource = strings.Replace(manifestSource, "    - \"workflow.*\"\n", explicitWorkflowSubscriptions, 1)
+	require.NotContains(t, manifestSource, "workflow.*")
+	require.Contains(t, manifestSource, "step.*")
 	manifestPath := filepath.Join(pluginsDir, "awf-plugin-event-logger", "plugin.yaml")
-	require.NoError(t, os.WriteFile(manifestPath, manifest, 0o600)) //nolint:gosec // G703: fixed plugin path under t.TempDir().
+	require.NoError(t, os.WriteFile(manifestPath, []byte(manifestSource), 0o600)) //nolint:gosec // G703: fixed plugin path under t.TempDir().
 	pluginState := pluginmgr.NewJSONPluginStateStore(pluginmgr.PluginStateDirectory(storageDir))
 	require.NoError(t, pluginState.SetEnabled(context.Background(), "event-logger", true))
 	require.NoError(t, pluginState.Save(context.Background()))
@@ -1065,18 +1285,33 @@ func (f telemetryCorrelationFixture) runFailedThenResumeWithConfigMutation(
 	mutateConfig func(),
 ) runResumeEvidence {
 	t.Helper()
-	f.writeWorkflow(t, "telemetry-correlation", correlationWorkflowSource)
-	_, runErr := f.execute(t, "run", "telemetry-correlation", "--input=behavior=fail")
-	require.Error(t, runErr)
+	f.writeWorkflow(t, "telemetry-correlation", failedOutcomeCorrelationWorkflowSource)
+	binary := buildTelemetryCorrelationAWF(t)
+	runCtx, cancelRun := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancelRun()
+	runCommand := f.binaryCommand(runCtx, binary, "run", "telemetry-correlation",
+		"--input=sensitive=structured-outcome-input-canary")
+	runCommand.Env = append(runCommand.Env, "STRUCTURED_OUTCOME_SECRET=structured-outcome-env-canary")
+	runOutput, runErr := runCommand.CombinedOutput()
+	var runExitErr *exec.ExitError
+	require.ErrorAs(t, runErr, &runExitErr, string(runOutput))
+	require.Equal(t, 3, runExitErr.ExitCode(), string(runOutput))
 	rootState := f.loadOnlyCheckpoint(t)
 	rootSpans := receiveExportedSpans(t, collector)
 	require.Len(t, f.readAudits(t), 2)
 	if mutateConfig != nil {
 		mutateConfig()
 	}
+	f.writeWorkflow(t, "telemetry-correlation", successfulOutcomeCorrelationWorkflowSource)
 
-	resumeOutput, resumeErr := f.execute(t, "--format=json", "resume", rootState.WorkflowID, "--input=behavior=success")
-	require.NoError(t, resumeErr, resumeOutput)
+	resumeCtx, cancelResume := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancelResume()
+	resumeCommand := f.binaryCommand(resumeCtx, binary, "--format=json", "resume", rootState.WorkflowID,
+		"--input=sensitive=structured-outcome-input-canary")
+	resumeCommand.Env = append(resumeCommand.Env, "STRUCTURED_OUTCOME_SECRET=structured-outcome-env-canary")
+	resumeOutput, resumeErr := resumeCommand.CombinedOutput()
+	require.NoError(t, resumeErr, string(resumeOutput))
+	require.Equal(t, 0, resumeCommand.ProcessState.ExitCode(), string(resumeOutput))
 	resumeState := f.loadCheckpoint(t, rootState.WorkflowID)
 	resumeSpans := receiveExportedSpans(t, collector)
 	return runResumeEvidence{
@@ -1084,6 +1319,7 @@ func (f telemetryCorrelationFixture) runFailedThenResumeWithConfigMutation(
 		audits: f.readAudits(t), plugins: f.readPluginEvents(t, 6),
 		history:   f.readHistory(t, rootState.WorkflowID),
 		rootSpans: rootSpans, resumeSpans: resumeSpans,
+		rootOutput: string(runOutput), resumeOutput: string(resumeOutput),
 	}
 }
 
@@ -1196,6 +1432,7 @@ func receiveExportedSpans(t *testing.T, collector *telemetryCollector) []exporte
 				}
 				spans = append(spans, exportedSpan{
 					name: span.Name, attributes: attributes, integerAttributes: integerAttributes,
+					statusCode: otelStatusCode(span.Status), statusDescription: span.GetStatus().GetMessage(),
 					traceID: span.TraceId, spanID: span.SpanId, parentSpanID: span.ParentSpanId,
 				})
 			}
@@ -1203,6 +1440,121 @@ func receiveExportedSpans(t *testing.T, collector *telemetryCollector) []exporte
 	}
 	require.NotEmpty(t, spans)
 	return spans
+}
+
+func otelStatusCode(status *tracepb.Status) codes.Code {
+	switch status.GetCode() {
+	case tracepb.Status_STATUS_CODE_ERROR:
+		return codes.Error
+	case tracepb.Status_STATUS_CODE_OK:
+		return codes.Ok
+	default:
+		return codes.Unset
+	}
+}
+
+func assertTerminalAuditOutcome(
+	t *testing.T,
+	events []workflow.AuditEvent,
+	tuple correlationTuple,
+	wantOutcome workflow.WorkflowOutcome,
+	wantExit int,
+) {
+	t.Helper()
+	var completions []workflow.AuditEvent
+	for i := range events {
+		if events[i].AttemptID == tuple.attemptID && events[i].Event == workflow.EventWorkflowCompleted {
+			completions = append(completions, events[i])
+		}
+	}
+	require.Len(t, completions, 1)
+	assert.Equal(t, 1, completions[0].SchemaVersion)
+	assert.Equal(t, wantOutcome, completions[0].Status)
+	require.NotNil(t, completions[0].ExitCode)
+	assert.Equal(t, wantExit, *completions[0].ExitCode)
+}
+
+func assertSingleAttemptAuditCorrelation(
+	t *testing.T,
+	events []workflow.AuditEvent,
+	tuple correlationTuple,
+	wantWorkflowName string,
+) {
+	t.Helper()
+	require.Len(t, events, 2)
+	for i := range events {
+		assert.Equal(t, tuple.workflowID, events[i].WorkflowID)
+		assert.Equal(t, tuple.attemptID, events[i].AttemptID)
+		assert.Equal(t, tuple.attemptID, events[i].ExecutionID)
+		assert.Equal(t, wantWorkflowName, events[i].WorkflowName)
+		assert.Equal(t, 1, events[i].SchemaVersion)
+	}
+}
+
+func assertTerminalPluginOutcome(
+	t *testing.T,
+	events []pluginEventRecord,
+	tuple correlationTuple,
+	wantEvent string,
+	wantOutcome workflow.WorkflowOutcome,
+) {
+	t.Helper()
+	var terminal []pluginEventRecord
+	for _, event := range events {
+		if event.metadata["attempt_id"] == tuple.attemptID &&
+			(event.eventType == workflow.EventWorkflowCompleted || event.eventType == workflow.EventWorkflowFailed) {
+			terminal = append(terminal, event)
+		}
+	}
+	require.Len(t, terminal, 1)
+	assert.Equal(t, wantEvent, terminal[0].eventType)
+	assert.Equal(t, string(wantOutcome), terminal[0].metadata["outcome"])
+	assert.Contains(t, []string{"success", "failure", "cancellation"}, terminal[0].metadata["outcome"])
+}
+
+func assertRootSpanOutcome(t *testing.T, root exportedSpan, wantOutcome workflow.WorkflowOutcome, wantCode codes.Code) {
+	t.Helper()
+	assert.Equal(t, string(wantOutcome), root.attributes["workflow.outcome"])
+	assert.Contains(t, []string{"success", "failure", "cancellation"}, root.attributes["workflow.outcome"])
+	assert.Equal(t, wantCode, root.statusCode)
+	assert.Empty(t, root.statusDescription)
+}
+
+func assertRootSpanCorrelation(t *testing.T, spans []exportedSpan, tuple correlationTuple) exportedSpan {
+	t.Helper()
+	var roots []exportedSpan
+	for _, span := range spans {
+		if span.name == "workflow.run" {
+			roots = append(roots, span)
+		}
+	}
+	require.Len(t, roots, 1)
+	assert.Equal(t, tuple.workflowID, roots[0].attributes["workflow_id"])
+	assert.Equal(t, tuple.workflowID, roots[0].attributes["execution_id"])
+	assert.Equal(t, tuple.attemptID, roots[0].attributes["attempt_id"])
+	return roots[0]
+}
+
+func assertStructuredOutcomeFieldsExclude(t *testing.T, evidence runResumeEvidence, canary string) {
+	t.Helper()
+	for i := range evidence.audits {
+		assertConfidentialityCanaryAbsent(t, string(evidence.audits[i].Status), canary, "audit outcome")
+		assertConfidentialityCanaryAbsent(t, evidence.audits[i].Error, canary, "audit error")
+	}
+	for _, event := range evidence.plugins {
+		assertConfidentialityCanaryAbsent(t, event.metadata["outcome"], canary, "plugin outcome")
+	}
+	for _, spans := range [][]exportedSpan{evidence.rootSpans, evidence.resumeSpans} {
+		for _, span := range spans {
+			assertConfidentialityCanaryAbsent(t, span.attributes["workflow.outcome"], canary, "root span outcome")
+			assertConfidentialityCanaryAbsent(t, span.statusDescription, canary, "root span status description")
+		}
+	}
+}
+
+func assertConfidentialityCanaryAbsent(t *testing.T, content, canary, channel string) {
+	t.Helper()
+	assert.NotContains(t, content, canary, "%s contains a confidentiality canary", channel)
 }
 
 func tupleFromStartedAudit(t *testing.T, events []workflow.AuditEvent) correlationTuple {

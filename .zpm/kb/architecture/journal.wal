@@ -131,3 +131,35 @@
 {"ts":1797240544,"op":"assert","clause":"arch_convention('conv_batch_validation_results', 'application batch validation', 'continue after each workflow load or validation failure and retain one result per discovered workflow before aggregation', 'users need valid neighbors and all failing diagnostics in one invocation; the CLI aggregates only after rendering every result', 'feature_479_enforce_workflow_prerequisites_in_awf_va')"}
 {"ts":1797240544,"op":"retractall","clause":"arch_convention('conv_prerequisite_diagnostic_parity', _, _, _, _, _, _)"}
 {"ts":1797240544,"op":"assert","clause":"arch_convention('conv_prerequisite_diagnostic_parity', 'workflow validation diagnostics', 'reuse canonical prerequisite errors across single-workflow and directory validation rather than creating mode-specific messages', 'shared errors preserve requirement paths, remediation guidance, and redaction of registry configuration while preventing mode-specific drift', 'feature_479_enforce_workflow_prerequisites_in_awf_va')"}
+{"ts":1797934455,"op":"retractall","clause":"arch_component(_,_,_,'feature_538_distinguish_cancellation_from_failure_')"}
+{"ts":1797934455,"op":"retractall","clause":"arch_port(_,_,'feature_538_distinguish_cancellation_from_failure_')"}
+{"ts":1797934455,"op":"retractall","clause":"arch_decision(_,_,_,_,'feature_538_distinguish_cancellation_from_failure_')"}
+{"ts":1797934455,"op":"retractall","clause":"arch_convention(_,_,_,'feature_538_distinguish_cancellation_from_failure_')"}
+{"ts":1797934455,"op":"retractall","clause":"arch_adr(_,_,'feature_538_distinguish_cancellation_from_failure_')"}
+{"ts":1797934455,"op":"retractall","clause":"arch_feature('feature_538_distinguish_cancellation_from_failure_',_,_)"}
+{"ts":1797934456,"op":"retractall","clause":"arch_component('application', _, _, _)"}
+{"ts":1797934456,"op":"assert","clause":"arch_component('application', application, '', 'feature_538_distinguish_cancellation_from_failure_')"}
+{"ts":1797934456,"op":"retractall","clause":"arch_component('ports', _, _, _)"}
+{"ts":1797934456,"op":"assert","clause":"arch_component('ports', domain, '', 'feature_538_distinguish_cancellation_from_failure_')"}
+{"ts":1797934456,"op":"retractall","clause":"arch_port('tracer', _, _)"}
+{"ts":1797934456,"op":"assert","clause":"arch_port('tracer', domain, 'feature_538_distinguish_cancellation_from_failure_')"}
+{"ts":1797934456,"op":"retractall","clause":"arch_component('workflow', _, _, _)"}
+{"ts":1797934456,"op":"assert","clause":"arch_component('workflow', domain, '', 'feature_538_distinguish_cancellation_from_failure_')"}
+{"ts":1797934456,"op":"retractall","clause":"arch_component('otel', _, _, _)"}
+{"ts":1797934456,"op":"assert","clause":"arch_component('otel', infrastructure, '', 'feature_538_distinguish_cancellation_from_failure_')"}
+{"ts":1797934456,"op":"retractall","clause":"arch_decision('dec_terminal_outcome_vocabulary', _, _, _, _, _, _, _, _)"}
+{"ts":1797934456,"op":"assert","clause":"arch_decision('dec_terminal_outcome_vocabulary', 'workflow terminal outcomes', 'define the domain-owned success, failure, and cancellation vocabulary', 'gives audit, plugin events, and tracing a bounded dependency-free classification instead of transport-specific strings or terminal configuration states', 'feature_538_distinguish_cancellation_from_failure_in')"}
+{"ts":1797934456,"op":"retractall","clause":"arch_decision('dec_single_terminal_classification', _, _, _, _)"}
+{"ts":1797934456,"op":"assert","clause":"arch_decision('dec_single_terminal_classification', 'terminal outcome ownership', 'classify the terminal outcome once in the application finalizer and project that value to all terminal surfaces', 'keeps fresh and resumed lifecycle projections consistent and prevents cancellation races or adapter-specific reclassification from producing conflicting results', 'feature_538_distinguish_cancellation_from_failure_in')"}
+{"ts":1797934456,"op":"retractall","clause":"arch_decision('dec_plugin_terminal_taxonomy_compatibility', _, _, _, _, _)"}
+{"ts":1797934456,"op":"assert","clause":"arch_decision('dec_plugin_terminal_taxonomy_compatibility', 'plugin terminal events', 'preserve workflow.completed for success and workflow.failed for every non-success outcome, adding outcome metadata', 'existing exact-match workflow.failed subscribers must continue receiving cancellation while consumers gain structured failure-versus-cancellation detail', 'feature_538_distinguish_cancellation_from_failure_in')"}
+{"ts":1797934456,"op":"retractall","clause":"arch_decision('dec_audit_outcome_schema_compatibility', _, _, _, _)"}
+{"ts":1797934456,"op":"assert","clause":"arch_decision('dec_audit_outcome_schema_compatibility', 'audit completion schema', 'keep schema version 1 and its status field while making status a validated workflow outcome', 'preserves the durable two-record audit lifecycle and field shape without duplicating outcome data or adding a third record', 'feature_538_distinguish_cancellation_from_failure_in')"}
+{"ts":1797934456,"op":"retractall","clause":"arch_decision('dec_span_failure_status_semantics', _, _, _, _, _)"}
+{"ts":1797934456,"op":"assert","clause":"arch_decision('dec_span_failure_status_semantics', 'root workflow span status', 'set workflow.outcome on the root span and mark the span as an error only for failure', 'caller cancellation is not an execution failure, and error-status descriptions must not leak workflow error details', 'feature_538_distinguish_cancellation_from_failure_in')"}
+{"ts":1797934457,"op":"retractall","clause":"arch_convention('conv_project_terminal_outcome_from_finalizer', _, _, _, _, _, _, _)"}
+{"ts":1797934457,"op":"assert","clause":"arch_convention('conv_project_terminal_outcome_from_finalizer', 'application terminal lifecycle', 'derive every audit, plugin, history, execution-status, and root-span terminal projection from the one finalizer-selected workflow outcome', 'feature_538_distinguish_cancellation_from_failure_in')"}
+{"ts":1797934457,"op":"retractall","clause":"arch_convention('conv_preserve_non_success_plugin_subscription', _, _, _)"}
+{"ts":1797934457,"op":"assert","clause":"arch_convention('conv_preserve_non_success_plugin_subscription', 'plugin event publishing', 'publish cancellation through workflow.failed with outcome=cancellation rather than introducing a workflow.cancelled event', 'feature_538_distinguish_cancellation_from_failure_in')"}
+{"ts":1797934457,"op":"retractall","clause":"arch_convention('conv_otel_failure_status_confidentiality', _, _, _)"}
+{"ts":1797934457,"op":"assert","clause":"arch_convention('conv_otel_failure_status_confidentiality', 'OpenTelemetry tracing', 'translate only workflow failure to an error span status and leave the status description empty; retain error details in established audit and workflow channels', 'feature_538_distinguish_cancellation_from_failure_in')"}

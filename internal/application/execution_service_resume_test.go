@@ -262,6 +262,7 @@ type attemptLifecycleSpan struct {
 
 func (*attemptLifecycleSpan) End()              {}
 func (*attemptLifecycleSpan) RecordError(error) {}
+func (*attemptLifecycleSpan) SetErrorStatus()   {}
 func (*attemptLifecycleSpan) AddEvent(string)   {}
 
 func (s *attemptLifecycleSpan) SetAttribute(key string, value any) {

@@ -85,7 +85,8 @@ type ExecutionService struct {
 	transcriptDir          string
 	agentOutputNormalizer  ports.AgentOutputNormalizer
 	projectReference       string
-	resumeValidationMu     sync.Mutex
+
+	resumeValidationMu sync.Mutex
 }
 
 type terminalOutcome struct {
@@ -124,6 +125,7 @@ func finishResume(workflowID string) {
 func (s *ExecutionService) finalizeAttemptHistory(
 	ctx context.Context,
 	execCtx *workflow.ExecutionContext,
+	outcome workflow.WorkflowOutcome,
 	errorMessage string,
 	prepareTerminalSnapshot func(),
 ) error {
@@ -139,7 +141,7 @@ func (s *ExecutionService) finalizeAttemptHistory(
 		prepareTerminalSnapshot()
 	}
 	if execCtx.TryBeginCompletionAudit() {
-		s.emitAuditCompleted(ctx, execCtx, errorMessage)
+		s.emitAuditCompleted(ctx, execCtx, outcome, errorMessage)
 	}
 
 	recordID, attempt, resumedFromID, _ := execCtx.GetHistoryAttempt()
@@ -230,26 +232,37 @@ func (s *ExecutionService) finalizeTerminalOutcome(
 	ctx context.Context,
 	execCtx *workflow.ExecutionContext,
 	finalizer *terminalFinalizer,
-	outcome terminalOutcome,
+	rootSpan ports.Span,
+	terminal terminalOutcome,
 ) {
 	if finalizer.finalized {
 		return
 	}
 	finalizer.finalized = true
 
-	finalizationErr := s.finalizeAttemptHistory(ctx, execCtx, outcome.errorMessage, func() {
-		switch {
-		case outcome.err == nil:
-			execCtx.SetStatus(workflow.StatusCompleted)
-		case errors.Is(outcome.cancellationCause, context.Canceled) ||
-			errors.Is(outcome.cancellationCause, context.DeadlineExceeded) ||
-			errors.Is(outcome.err, context.Canceled) || errors.Is(outcome.err, context.DeadlineExceeded):
-			execCtx.SetStatus(workflow.StatusCancelled)
-		default:
-			execCtx.SetStatus(workflow.StatusFailed)
+	s.projectTerminalOutcome(ctx, execCtx, rootSpan, terminal, selectWorkflowOutcome(terminal))
+}
+
+func (s *ExecutionService) projectTerminalOutcome(
+	ctx context.Context,
+	execCtx *workflow.ExecutionContext,
+	rootSpan ports.Span,
+	terminal terminalOutcome,
+	outcome workflow.WorkflowOutcome,
+) {
+	status, err := outcome.ExecutionStatus()
+	if err != nil {
+		outcome = workflow.WorkflowOutcomeFailure
+		status = workflow.StatusFailed
+		if s.logger != nil {
+			s.logger.Warn("terminal outcome mapping failed", "workflow_id", execCtx.WorkflowID)
 		}
+	}
+
+	finalizationErr := s.finalizeAttemptHistory(ctx, execCtx, outcome, terminal.errorMessage, func() {
+		execCtx.SetStatus(status)
 		execCtx.SetCompletedAt(time.Now())
-		normalizeTerminalExitCode(execCtx, outcome.err)
+		normalizeTerminalExitCode(execCtx, terminal.err)
 	})
 	if finalizationErr != nil {
 		recordID, attempt, _, _ := execCtx.GetHistoryAttempt()
@@ -259,16 +272,43 @@ func (s *ExecutionService) finalizeTerminalOutcome(
 			"attempt", attempt,
 		)
 	}
-	s.emitWorkflowTerminalEvent(ctx, execCtx, outcome.err)
+	s.emitWorkflowTerminalEvent(ctx, execCtx, outcome, terminal.err)
+	applyWorkflowOutcomeToSpan(rootSpan, outcome)
 }
 
-func (s *ExecutionService) executeStartedAttempt(ctx context.Context, wf *workflow.Workflow, execCtx *workflow.ExecutionContext, run func() error) error {
+func selectWorkflowOutcome(terminal terminalOutcome) workflow.WorkflowOutcome {
+	switch {
+	case terminal.err == nil:
+		return workflow.WorkflowOutcomeSuccess
+	case errors.Is(terminal.cancellationCause, context.Canceled) ||
+		errors.Is(terminal.cancellationCause, context.DeadlineExceeded) ||
+		errors.Is(terminal.err, context.Canceled) || errors.Is(terminal.err, context.DeadlineExceeded):
+		return workflow.WorkflowOutcomeCancellation
+	default:
+		return workflow.WorkflowOutcomeFailure
+	}
+}
+
+func (s *ExecutionService) executeStartedAttempt(
+	ctx context.Context,
+	wf *workflow.Workflow,
+	execCtx *workflow.ExecutionContext,
+	rootSpan ports.Span,
+	run func() error,
+) error {
 	finalizer := &terminalFinalizer{}
 	outcome := func() (result terminalOutcome) {
 		defer func() {
 			result.cancellationCause = ctx.Err()
 			if recover() != nil {
 				result.err = errors.New("workflow execution panic")
+				result.errorMessage = result.err.Error()
+			}
+			if result.err != nil && (errors.Is(result.cancellationCause, context.Canceled) ||
+				errors.Is(result.cancellationCause, context.DeadlineExceeded)) {
+				if !errors.Is(result.err, result.cancellationCause) {
+					result.err = fmt.Errorf("%s: %w", result.err.Error(), result.cancellationCause)
+				}
 				result.errorMessage = result.err.Error()
 			}
 		}()
@@ -295,7 +335,7 @@ func (s *ExecutionService) executeStartedAttempt(ctx context.Context, wf *workfl
 	}()
 
 	finalizationCtx := context.WithoutCancel(ctx)
-	s.finalizeTerminalOutcome(finalizationCtx, execCtx, finalizer, outcome)
+	s.finalizeTerminalOutcome(finalizationCtx, execCtx, finalizer, rootSpan, outcome)
 	s.executeTerminalHook(finalizationCtx, wf, execCtx, outcome.err)
 	return outcome.err
 }
@@ -566,7 +606,12 @@ func (s *ExecutionService) emitAuditStarted(ctx context.Context, execCtx *workfl
 	}
 }
 
-func (s *ExecutionService) emitAuditCompleted(ctx context.Context, execCtx *workflow.ExecutionContext, errorMsg string) {
+func (s *ExecutionService) emitAuditCompleted(
+	ctx context.Context,
+	execCtx *workflow.ExecutionContext,
+	outcome workflow.WorkflowOutcome,
+	errorMsg string,
+) {
 	if s.auditTrailWriter == nil {
 		return
 	}
@@ -582,7 +627,17 @@ func (s *ExecutionService) emitAuditCompleted(ctx context.Context, execCtx *work
 	}
 
 	auditUser := s.resolveAuditUser()
-	event := workflow.NewCompletedEvent(execCtx, auditUser, errorMsg)
+	event, err := workflow.NewCompletedEvent(execCtx, outcome, auditUser, errorMsg)
+	if err != nil {
+		if s.logger != nil {
+			s.logger.Warn(
+				"audit completion event creation failed",
+				"workflow_id", execCtx.WorkflowID,
+				"error", workflow.ErrInvalidWorkflowOutcome,
+			)
+		}
+		return
+	}
 	mergeAttemptCorrelationAuditEvent(&event, attemptCorrelationForExecution(ctx, execCtx))
 	if err := s.auditTrailWriter.Write(ctx, &event); err != nil {
 		if s.logger != nil {
@@ -616,20 +671,32 @@ func (s *ExecutionService) emitEvent(ctx context.Context, eventType string, meta
 	}
 }
 
-func (s *ExecutionService) emitWorkflowTerminalEvent(ctx context.Context, execCtx *workflow.ExecutionContext, execErr error) {
-	if execErr != nil {
-		s.emitEvent(ctx, workflow.EventWorkflowFailed, map[string]string{
-			"workflow_id":   execCtx.WorkflowID,
-			"workflow_name": execCtx.WorkflowName,
-			"error":         execErr.Error(),
-		})
-	} else {
+func (s *ExecutionService) emitWorkflowTerminalEvent(
+	ctx context.Context,
+	execCtx *workflow.ExecutionContext,
+	outcome workflow.WorkflowOutcome,
+	execErr error,
+) {
+	if outcome == workflow.WorkflowOutcomeSuccess {
 		s.emitEvent(ctx, workflow.EventWorkflowCompleted, map[string]string{
 			"workflow_id":   execCtx.WorkflowID,
 			"workflow_name": execCtx.WorkflowName,
 			"duration":      execCtx.CompletedAt.Sub(execCtx.StartedAt).String(),
+			"outcome":       string(outcome),
 		})
+		return
 	}
+
+	errorMessage := ""
+	if execErr != nil {
+		errorMessage = execErr.Error()
+	}
+	s.emitEvent(ctx, workflow.EventWorkflowFailed, map[string]string{
+		"workflow_id":   execCtx.WorkflowID,
+		"workflow_name": execCtx.WorkflowName,
+		"error":         errorMessage,
+		"outcome":       string(outcome),
+	})
 }
 
 // NewExecutionService - historySvc can be nil to disable history recording.
@@ -771,6 +838,17 @@ func (s *ExecutionService) prepareExecution(
 	return ctx, span, execCtx, nil
 }
 
+func (s *ExecutionService) logStepError(ctx context.Context, step *workflow.Step, err error) {
+	switch {
+	case errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled):
+		s.logger.Debug("step cancelled", "step", step.Name)
+	case strings.HasPrefix(step.Operation, "notifier."):
+		s.logger.Error("step failed", "step", step.Name, "operation", step.Operation)
+	default:
+		s.logger.Error("step failed", "step", step.Name, "error", err)
+	}
+}
+
 // dispatchStep routes a single non-terminal step to the appropriate executor based on
 // its type. It is shared by runExecutionLoop and executeFromStep to keep the dispatch
 // logic in one place — any new step type must be added here only.
@@ -851,11 +929,7 @@ func (s *ExecutionService) runExecutionLoop(
 				"error":       err.Error(),
 			})
 			execCtx.Status = workflow.StatusFailed
-			if strings.HasPrefix(step.Operation, "notifier.") {
-				s.logger.Error("step failed", "step", step.Name, "operation", step.Operation)
-			} else {
-				s.logger.Error("step failed", "step", step.Name, "error", err)
-			}
+			s.logStepError(ctx, step, err)
 			execErr = err
 			break
 		}
@@ -913,7 +987,7 @@ func (s *ExecutionService) runWithCallStackAndWorkflow(
 	applyAttemptCorrelationToSpan(span, correlation)
 	spanCtx = withAttemptCorrelation(spanCtx, correlation)
 
-	return execCtx, s.executeStartedAttempt(spanCtx, wf, execCtx, func() error {
+	return execCtx, s.executeStartedAttempt(spanCtx, wf, execCtx, span, func() error {
 		return s.runExecutionLoop(spanCtx, wf, execCtx)
 	})
 }
@@ -1168,6 +1242,7 @@ func (s *ExecutionService) recordHistory(ctx context.Context, execCtx *workflow.
 func (s *ExecutionService) recordExecutionEnd(
 	ctx context.Context,
 	execCtx *workflow.ExecutionContext,
+	outcome workflow.WorkflowOutcome,
 	completionErr error,
 	errorMsg string,
 ) {
@@ -1180,7 +1255,7 @@ func (s *ExecutionService) recordExecutionEnd(
 	cleanupCtx := context.WithoutCancel(ctx)
 	s.checkpoint(cleanupCtx, execCtx)
 	s.recordHistory(cleanupCtx, execCtx)
-	s.emitAuditCompleted(cleanupCtx, execCtx, errorMsg)
+	s.emitAuditCompleted(cleanupCtx, execCtx, outcome, errorMsg)
 }
 
 func normalizeTerminalExitCode(execCtx *workflow.ExecutionContext, completionErr error) {
@@ -2328,7 +2403,7 @@ func (s *ExecutionService) Resume(
 	// 10. Execute from resolved step
 	s.logger.Info("resuming workflow", "id", workflowID, "from", execCtx.CurrentStep)
 
-	return execCtx, s.executeStartedAttempt(ctx, wf, execCtx, func() error {
+	return execCtx, s.executeStartedAttempt(ctx, wf, execCtx, span, func() error {
 		_, runErr := s.executeFromStep(ctx, wf, execCtx)
 		return runErr
 	})
@@ -2382,7 +2457,13 @@ func (s *ExecutionService) reconcilePendingAttempt(
 	execCtx *workflow.ExecutionContext,
 	attempt int,
 ) error {
-	if err := s.finalizeAttemptHistory(context.WithoutCancel(ctx), execCtx, historyErrorMessage(execCtx), nil); err != nil {
+	outcome, outcomeErr := workflow.WorkflowOutcomeFromExecutionStatus(execCtx.GetStatus())
+	if outcomeErr != nil {
+		return fmt.Errorf("reconcile pending attempt outcome: %w", outcomeErr)
+	}
+	if err := s.finalizeAttemptHistory(
+		context.WithoutCancel(ctx), execCtx, outcome, historyErrorMessage(execCtx), nil,
+	); err != nil {
 		if !errors.Is(err, ports.ErrHistoryRecordConflict) {
 			return fmt.Errorf("reconcile pending attempt history: %w", err)
 		}
@@ -2567,11 +2648,7 @@ func (s *ExecutionService) executeFromStep(
 				"error":       err.Error(),
 			})
 			execCtx.Status = workflow.StatusFailed
-			if strings.HasPrefix(step.Operation, "notifier.") {
-				s.logger.Error("step failed", "step", step.Name, "operation", step.Operation)
-			} else {
-				s.logger.Error("step failed", "step", step.Name, "error", err)
-			}
+			s.logStepError(ctx, step, err)
 			execErr = err
 			break
 		}

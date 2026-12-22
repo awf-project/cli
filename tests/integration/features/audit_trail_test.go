@@ -16,6 +16,7 @@ package features_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -87,7 +88,8 @@ func TestAuditTrail_PairedEntries(t *testing.T) {
 		execCtx := buildExecCtx(execID, "test-workflow", fixedStart, fixedEnd)
 
 		started := workflow.NewStartedEvent(execCtx, map[string]any{"key": "value"}, "ci")
-		completed := workflow.NewCompletedEvent(execCtx, "ci", "")
+		completed, err := workflow.NewCompletedEvent(execCtx, workflow.WorkflowOutcomeSuccess, "ci", "")
+		require.NoError(t, err)
 
 		require.NoError(t, writer.Write(ctx, &started))
 		require.NoError(t, writer.Write(ctx, &completed))
@@ -209,33 +211,36 @@ func TestAuditTrail_OrphanedStartEntry(t *testing.T) {
 }
 
 type completionScenario struct {
-	name                   string
-	workflow               *workflow.Workflow
-	executor               ports.CommandExecutor
-	resolver               interpolation.Resolver
-	contextTimeout         time.Duration
-	expectedHistory        string
-	expectedAudit          string
-	expectedExitCode       int
-	expectedError          bool
-	expectedCause          error
-	expectedReturnedError  string
-	expectedAuditError     string
-	expectedTruncatedError bool
-	expectedHistoryError   string
-	inputs                 map[string]any
-	confidentialValues     []string
-	panicPayload           string
+	name                    string
+	workflow                *workflow.Workflow
+	executor                ports.CommandExecutor
+	resolver                interpolation.Resolver
+	contextTimeout          time.Duration
+	expectedHistory         string
+	expectedAudit           workflow.WorkflowOutcome
+	expectedExitCode        int
+	expectedError           bool
+	expectedCause           error
+	expectedReturnedError   string
+	expectedAuditError      string
+	expectedTruncatedError  bool
+	expectedHistoryError    string
+	inputs                  map[string]any
+	confidentialValues      []string
+	panicPayload            string
+	assertBeforePersistence func(*testing.T)
 }
 
 func TestAuditLifecyclePersistsExactlyOneCompletionForEveryStartedExecution(t *testing.T) {
+	panicScenario, panicAssertion := recoveredPanicScenario(t, "recovered-panic-fresh")
+	panicScenario.assertBeforePersistence = panicAssertion
 	tests := []completionScenario{
 		{
 			name:             "successful completion",
 			workflow:         terminalWorkflow("successful-completion", workflow.TerminalSuccess, 0),
 			executor:         commandExecutorFunc(successfulCommand),
 			expectedHistory:  "completed",
-			expectedAudit:    "success",
+			expectedAudit:    workflow.WorkflowOutcomeSuccess,
 			expectedExitCode: 0,
 		},
 		{
@@ -243,7 +248,7 @@ func TestAuditLifecyclePersistsExactlyOneCompletionForEveryStartedExecution(t *t
 			workflow:              terminalWorkflow("explicit-terminal-failure", workflow.TerminalFailure, 2),
 			executor:              commandExecutorFunc(successfulCommand),
 			expectedHistory:       "failed",
-			expectedAudit:         "failure",
+			expectedAudit:         workflow.WorkflowOutcomeFailure,
 			expectedExitCode:      2,
 			expectedError:         true,
 			expectedReturnedError: "workflow reached terminal failure state: terminal",
@@ -256,7 +261,7 @@ func TestAuditLifecyclePersistsExactlyOneCompletionForEveryStartedExecution(t *t
 				return &ports.CommandResult{ExitCode: 7}, nil
 			}),
 			expectedHistory:       "failed",
-			expectedAudit:         "failure",
+			expectedAudit:         workflow.WorkflowOutcomeFailure,
 			expectedExitCode:      7,
 			expectedError:         true,
 			expectedReturnedError: "step run: exit code 7",
@@ -273,7 +278,7 @@ func TestAuditLifecyclePersistsExactlyOneCompletionForEveryStartedExecution(t *t
 				return nil, errors.New("test hook failure")
 			}),
 			expectedHistory:       "failed",
-			expectedAudit:         "failure",
+			expectedAudit:         workflow.WorkflowOutcomeFailure,
 			expectedExitCode:      3,
 			expectedError:         true,
 			expectedReturnedError: "workflow_start hook failed: execute hook command: test hook failure",
@@ -288,7 +293,7 @@ func TestAuditLifecyclePersistsExactlyOneCompletionForEveryStartedExecution(t *t
 				return nil, errors.New(strings.Repeat("long failure ", 1000))
 			}),
 			expectedHistory:        "failed",
-			expectedAudit:          "failure",
+			expectedAudit:          workflow.WorkflowOutcomeFailure,
 			expectedExitCode:       3,
 			expectedError:          true,
 			expectedTruncatedError: true,
@@ -297,7 +302,7 @@ func TestAuditLifecyclePersistsExactlyOneCompletionForEveryStartedExecution(t *t
 			name:                 "cancellation",
 			expectedHistory:      "cancelled",
 			workflow:             commandWorkflow("cancellation", workflow.WorkflowHooks{}),
-			expectedAudit:        "failure",
+			expectedAudit:        workflow.WorkflowOutcomeCancellation,
 			expectedExitCode:     3,
 			expectedError:        true,
 			expectedCause:        context.Canceled,
@@ -312,19 +317,20 @@ func TestAuditLifecyclePersistsExactlyOneCompletionForEveryStartedExecution(t *t
 			contextTimeout:       2 * time.Second,
 			expectedHistory:      "cancelled",
 			workflow:             commandWorkflow("timeout", workflow.WorkflowHooks{}),
-			expectedAudit:        "failure",
+			expectedAudit:        workflow.WorkflowOutcomeCancellation,
 			expectedExitCode:     3,
 			expectedError:        true,
 			expectedCause:        context.DeadlineExceeded,
 			expectedAuditError:   "step run: context deadline exceeded",
 			expectedHistoryError: "context deadline exceeded",
 		},
+		*panicScenario,
 	}
 
 	for i := range tests {
 		scenario := &tests[i]
 		t.Run(scenario.name, func(t *testing.T) {
-			testPersistedCompletion(t, scenario, false, nil)
+			testPersistedCompletion(t, scenario, false, scenario.assertBeforePersistence)
 		})
 	}
 }
@@ -339,6 +345,7 @@ func TestAuditLifecyclePersistsResumedExecution(t *testing.T) {
 		{"success after failure", workflow.StatusFailed, 7, 0},
 		{"success after cancellation", workflow.StatusCancelled, 3, 0},
 		{"failure with a different code", workflow.StatusFailed, 7, 17},
+		{"failure after cancellation", workflow.StatusCancelled, 3, 17},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			wf := commandWorkflow("resume", workflow.WorkflowHooks{})
@@ -367,18 +374,23 @@ func TestAuditLifecyclePersistsResumedExecution(t *testing.T) {
 			require.NotNil(t, first)
 			require.Equal(t, tt.firstStatus, first.GetStatus())
 			require.Equal(t, tt.firstCode, first.ExitCode)
+			priorAudit, readErr := os.ReadFile(fixture.auditPath)
+			require.NoError(t, readErr)
+			require.Len(t, parseAuditLines(t, fixture.auditPath), 2)
 
 			started, code = nil, tt.retryCode
 			retry, err := fixture.service.Resume(context.Background(), fixture.runID, nil, "run")
-			wantStatus, wantAudit := "completed", "success"
+			wantStatus, wantAudit := "completed", workflow.WorkflowOutcomeSuccess
 			if tt.retryCode == 0 {
 				require.NoError(t, err)
 			} else {
 				require.ErrorContains(t, err, "exit code 17")
-				wantStatus, wantAudit = "failed", "failure"
+				wantStatus, wantAudit = "failed", workflow.WorkflowOutcomeFailure
 			}
 			require.NotNil(t, retry)
 			result := fixture.reopen(t, retry)
+			assert.True(t, bytes.HasPrefix([]byte(result.auditText), priorAudit),
+				"resuming must append without rewriting the prior attempt")
 			for _, state := range []*workflow.ExecutionContext{retry, result.saved} {
 				assert.Equal(t, wantStatus, state.GetStatus().String())
 				assert.Equal(t, tt.retryCode, state.ExitCode)
@@ -386,11 +398,16 @@ func TestAuditLifecyclePersistsResumedExecution(t *testing.T) {
 			}
 			require.Len(t, result.records, 2)
 			require.Len(t, result.events, 4)
+			firstAudit := workflow.WorkflowOutcomeFailure
+			if tt.firstStatus == workflow.StatusCancelled {
+				firstAudit = workflow.WorkflowOutcomeCancellation
+			}
 			for i, want := range []struct {
-				id, history, audit string
-				exitCode           int
+				id, history string
+				audit       workflow.WorkflowOutcome
+				exitCode    int
 			}{
-				{first.HistoryRecordID, tt.firstStatus.String(), "failure", tt.firstCode},
+				{first.HistoryRecordID, tt.firstStatus.String(), firstAudit, tt.firstCode},
 				{retry.HistoryRecordID, wantStatus, wantAudit, tt.retryCode},
 			} {
 				record := findHistoryRecord(t, result.records, want.id)
@@ -410,62 +427,64 @@ func TestAuditLifecyclePersistsResumedExecution(t *testing.T) {
 	}
 }
 
-func TestAuditLifecyclePersistsRecoveredPanicForFreshAndResumedExecution(t *testing.T) {
+func TestAuditLifecyclePersistsRecoveredPanicForResumedExecution(t *testing.T) {
+	scenario, assertion := recoveredPanicScenario(t, "recovered-panic-resumed")
+	testPersistedCompletion(t, scenario, true, assertion)
+}
+
+func recoveredPanicScenario(t *testing.T, name string) (*completionScenario, func(*testing.T)) {
+	t.Helper()
 	const (
 		environmentKey   = "AUDIT_TRAIL_ENV_CANARY"
 		environmentValue = "CONFIDENTIAL_ENVIRONMENT_VALUE"
 		commandOutput    = "CONFIDENTIAL_COMMAND_OUTPUT"
+		providerError    = "CONFIDENTIAL_PROVIDER_ERROR"
 	)
 
 	confidentialValues := []string{
 		"CONFIDENTIAL_PANIC_CANARY",
 		"CONFIDENTIAL_WORKFLOW_INPUT",
 		commandOutput,
+		providerError,
 		environmentValue,
 		"CONFIDENTIAL_TOKEN",
 		"CONFIDENTIAL_SECRET",
 	}
-	for _, resume := range []bool{false, true} {
-		mode := "fresh"
-		if resume {
-			mode = "resumed"
-		}
-		t.Run(mode, func(t *testing.T) {
-			t.Setenv(environmentKey, environmentValue)
-			var preparedCommand string
-			testPersistedCompletion(t, &completionScenario{
-				name:     "recovered-panic-" + mode,
-				workflow: panicAfterCommandWorkflow("recovered-panic-"+mode, environmentKey),
-				resolver: interpolation.NewTemplateResolver(),
-				executor: commandExecutorFunc(func(_ context.Context, command *ports.Command) (*ports.CommandResult, error) {
-					switch command.Program {
-					case "emit " + environmentValue:
-						preparedCommand = command.Program
-						return &ports.CommandResult{Stdout: commandOutput, ExitCode: 0}, nil
-					case "panic":
-						panicValues := []string{"CONFIDENTIAL_PANIC_CANARY"}
-						return nil, errors.New(panicValues[len(panicValues)])
-					default:
-						return nil, fmt.Errorf("unexpected command %q", command.Program)
-					}
-				}),
-				expectedHistory:    "failed",
-				expectedAudit:      "failure",
-				expectedExitCode:   3,
-				expectedError:      true,
-				expectedAuditError: "workflow execution panic",
-				panicPayload:       "CONFIDENTIAL_PANIC_CANARY",
-				inputs: map[string]any{
-					"workflow_input": "CONFIDENTIAL_WORKFLOW_INPUT",
-					"token":          "CONFIDENTIAL_TOKEN",
-					"secret":         "CONFIDENTIAL_SECRET",
-				},
-				confidentialValues: confidentialValues,
-			}, resume, func(t *testing.T) {
-				require.Equal(t, "emit "+environmentValue, preparedCommand,
-					"the preceding command must receive the OS environment canary through interpolation")
-			})
-		})
+	t.Setenv(environmentKey, environmentValue)
+	var preparedCommand string
+	scenario := &completionScenario{
+		name:     name,
+		workflow: panicAfterCommandWorkflow(name, environmentKey),
+		resolver: interpolation.NewTemplateResolver(),
+		executor: commandExecutorFunc(func(_ context.Context, command *ports.Command) (*ports.CommandResult, error) {
+			switch command.Program {
+			case "emit " + environmentValue:
+				preparedCommand = command.Program
+				return &ports.CommandResult{Stdout: commandOutput, Stderr: providerError, ExitCode: 0}, nil
+			case "panic":
+				panicValues := []string{"CONFIDENTIAL_PANIC_CANARY"}
+				return nil, errors.New(panicValues[len(panicValues)])
+			default:
+				return nil, fmt.Errorf("unexpected command %q", command.Program)
+			}
+		}),
+		expectedHistory:    "failed",
+		expectedAudit:      workflow.WorkflowOutcomeFailure,
+		expectedExitCode:   3,
+		expectedError:      true,
+		expectedAuditError: "workflow execution panic",
+		panicPayload:       "CONFIDENTIAL_PANIC_CANARY",
+		inputs: map[string]any{
+			"workflow_input": "CONFIDENTIAL_WORKFLOW_INPUT",
+			"token":          "CONFIDENTIAL_TOKEN",
+			"secret":         "CONFIDENTIAL_SECRET",
+		},
+		confidentialValues: confidentialValues,
+	}
+	return scenario, func(t *testing.T) {
+		t.Helper()
+		require.Equal(t, "emit "+environmentValue, preparedCommand,
+			"the preceding command must receive the OS environment canary through interpolation")
 	}
 }
 
@@ -735,13 +754,13 @@ func (f *completionFixture) seedResumedAttempt(t *testing.T, scenario *completio
 
 func (f *completionFixture) reopen(t *testing.T, execCtx *workflow.ExecutionContext) *persistedCompletion {
 	t.Helper()
+	require.NoError(t, f.auditWriter.Close())
+	require.NoError(t, f.historyWriter.Close())
+
 	reopenedStateStore := store.NewJSONStore(filepath.Join(f.dir, "states"))
 	saved, loadErr := reopenedStateStore.Load(context.Background(), f.runID)
 	require.NoError(t, loadErr)
 	require.NotNil(t, saved)
-
-	require.NoError(t, f.auditWriter.Close())
-	require.NoError(t, f.historyWriter.Close())
 
 	historyReader, err := store.NewSQLiteHistoryStore(f.historyPath)
 	require.NoError(t, err)
@@ -799,6 +818,7 @@ func assertCompletionOutcome(t *testing.T, scenario *completionScenario, execCtx
 	}
 	require.NotNil(t, execCtx)
 	assert.Equal(t, scenario.expectedHistory, execCtx.GetStatus().String())
+	assert.Equal(t, scenario.expectedExitCode, execCtx.ExitCode)
 }
 
 func assertCompletionStateAndHistory(t *testing.T, scenario *completionScenario, result *persistedCompletion) {
@@ -821,6 +841,10 @@ func assertCompletionStateAndHistory(t *testing.T, scenario *completionScenario,
 	assert.Equal(t, scenario.expectedHistory, record.Status)
 	assert.Equal(t, scenario.expectedExitCode, record.ExitCode)
 	assert.Equal(t, scenario.expectedHistoryError, record.ErrorMessage)
+	assertJSONFieldAbsent(t, result.statePath, "outcome")
+	recordJSON, err := json.Marshal(record)
+	require.NoError(t, err)
+	assertJSONBytesFieldAbsent(t, recordJSON, "outcome")
 }
 
 func assertCompletionAudit(t *testing.T, scenario *completionScenario, result *persistedCompletion) {
@@ -841,6 +865,12 @@ func assertCompletionAudit(t *testing.T, scenario *completionScenario, result *p
 	assert.Equal(t, record.ID, event.ExecutionID)
 	require.NotNil(t, event.ExitCode)
 	assert.Equal(t, scenario.expectedAudit, event.Status)
+	assert.Contains(t, []workflow.WorkflowOutcome{
+		workflow.WorkflowOutcomeSuccess,
+		workflow.WorkflowOutcomeFailure,
+		workflow.WorkflowOutcomeCancellation,
+	}, event.Status)
+	assert.Equal(t, 1, event.SchemaVersion)
 	assert.Equal(t, scenario.expectedExitCode, *event.ExitCode)
 	assert.Equal(t, record.ExitCode, *event.ExitCode)
 	if scenario.expectedError {
@@ -855,6 +885,47 @@ func assertCompletionAudit(t *testing.T, scenario *completionScenario, result *p
 	if scenario.expectedCause != nil {
 		assert.Contains(t, record.ErrorMessage, scenario.expectedCause.Error())
 	}
+	assertPersistedCompletionShape(t, result.auditText, attemptID, scenario.expectedAudit, scenario.expectedExitCode)
+}
+
+func assertPersistedCompletionShape(
+	t *testing.T,
+	auditText, executionID string,
+	status workflow.WorkflowOutcome,
+	exitCode int,
+) {
+	t.Helper()
+	for _, line := range strings.Split(strings.TrimSpace(auditText), "\n") {
+		var fields map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal([]byte(line), &fields))
+		var event, persistedID string
+		require.NoError(t, json.Unmarshal(fields["event"], &event))
+		require.NoError(t, json.Unmarshal(fields["execution_id"], &persistedID))
+		if event != workflow.EventWorkflowCompleted || persistedID != executionID {
+			continue
+		}
+		assert.Equal(t, 1, strings.Count(line, `"status":`))
+		assert.NotContains(t, fields, "outcome")
+		assert.JSONEq(t, `1`, string(fields["schema_version"]))
+		assert.JSONEq(t, fmt.Sprintf("%q", status), string(fields["status"]))
+		assert.JSONEq(t, fmt.Sprint(exitCode), string(fields["exit_code"]))
+		return
+	}
+	t.Fatalf("workflow.completed event for execution %q not found", executionID)
+}
+
+func assertJSONFieldAbsent(t *testing.T, path, field string) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assertJSONBytesFieldAbsent(t, data, field)
+}
+
+func assertJSONBytesFieldAbsent(t *testing.T, data []byte, field string) {
+	t.Helper()
+	var fields map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(data, &fields))
+	assert.NotContains(t, fields, field)
 }
 
 func assertCompletionConfidentiality(t *testing.T, scenario *completionScenario, result *persistedCompletion) {
@@ -1112,7 +1183,11 @@ func testRootLifecyclePersistence(t *testing.T, resume, local bool) {
 	completed := findAuditCompletions(events, attemptID)
 	require.Len(t, started, 1)
 	require.Len(t, completed, 1)
-	require.Equal(t, "failure", completed[0].Status)
+	require.Equal(t, workflow.EventWorkflowCompleted, completed[0].Event)
+	require.Equal(t, 1, completed[0].SchemaVersion)
+	require.Equal(t, attemptID, completed[0].ExecutionID)
+	require.Equal(t, attemptID, completed[0].AttemptID)
+	require.Equal(t, workflow.WorkflowOutcomeCancellation, completed[0].Status)
 	require.Equal(t, 3, *completed[0].ExitCode)
 	require.Contains(t, completed[0].Error, cause.Error())
 	require.True(t, !completed[0].Timestamp.Before(started[0].Timestamp))
@@ -1127,10 +1202,39 @@ func testRootLifecyclePersistence(t *testing.T, resume, local bool) {
 	auditBytes, err := os.ReadFile(auditPath)
 	require.NoError(t, err)
 	require.Contains(t, string(stateBytes), inputCanary)
+	assertJSONBytesFieldAbsent(t, stateBytes, "outcome")
+	assertHistorySchemaHasNoOutcome(t, filepath.Join(storageDir, "history.db"))
+	assertPersistedCompletionShape(
+		t, string(auditBytes), attemptID, workflow.WorkflowOutcomeCancellation, 3,
+	)
 	evidence := string(auditBytes) + fmt.Sprint(records) + output + fmt.Sprint(runErr)
 	for _, canary := range []string{inputCanary, outputCanary, environmentCanary, "PRIVATE_LIFECYCLE_PROMPT"} {
 		require.NotContains(t, evidence, canary)
 	}
+}
+
+func assertHistorySchemaHasNoOutcome(t *testing.T, path string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	require.NoError(t, err)
+	rows, err := db.QueryContext(context.Background(), "PRAGMA table_info(execution_records)")
+	require.NoError(t, err)
+	columns := make(map[string]struct{})
+	for rows.Next() {
+		var (
+			columnID, notNull, primaryKey int
+			name, columnType              string
+			defaultValue                  sql.NullString
+		)
+		require.NoError(t, rows.Scan(
+			&columnID, &name, &columnType, &notNull, &defaultValue, &primaryKey,
+		))
+		columns[name] = struct{}{}
+	}
+	require.NoError(t, rows.Err())
+	require.NoError(t, rows.Close())
+	require.NoError(t, db.Close())
+	assert.NotContains(t, columns, "outcome")
 }
 
 func runRootLifecycleAttempt(t *testing.T, storageDir string, local, seed bool, id string) (string, error) {

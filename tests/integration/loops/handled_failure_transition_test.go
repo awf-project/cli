@@ -66,7 +66,7 @@ func TestConfiguredLoopHandlesFailureTransitions(t *testing.T) {
 			assert.Contains(t, output, "ZPM-CRITICAL:1")
 			assert.Contains(t, output, "routed_probe: failed")
 			assert.NotContains(t, output, "✓ routed_probe: completed")
-			assert.Contains(t, output, "Workflow completed.")
+			assert.Contains(t, output, "✓ Workflow completed successfully.")
 		})
 	}
 }
@@ -95,7 +95,7 @@ func TestConfiguredLoopReportsActualFailure(t *testing.T) {
 				assert.Contains(t, output, "ZPM-CRITICAL:1")
 				assert.Contains(t, output, "PRECEDING-OK")
 				assert.Contains(t, output, "✓ preceding_step: completed")
-				assert.NotContains(t, output, "Workflow completed.")
+				assert.NotContains(t, output, "✓ Workflow completed successfully.")
 				assert.NotContains(t, output, "LOOP-WORKFLOW-SUCCESS")
 				assert.NotContains(t, output, "✓ routed_probe: completed")
 				assert.NotContains(t, output, "✓ unmatched_probe: completed")

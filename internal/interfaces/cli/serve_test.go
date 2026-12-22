@@ -76,8 +76,11 @@ states:
 			})
 
 			baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
-			waitForProjectReferenceServer(t, baseURL+"/docs")
-			executionID := startProjectReferenceWorkflow(t, baseURL)
+			// Keep probe and workflow connections local to this subtest so shutdown
+			// never waits for a spare connection in the shared HTTP transport.
+			client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 5 * time.Second}
+			waitForProjectReferenceServer(t, client, baseURL+"/docs")
+			executionID := startProjectReferenceWorkflow(t, client, baseURL)
 			statePath := filepath.Join(os.Getenv("XDG_DATA_HOME"), "awf", "states", executionID+".json")
 			var state struct {
 				ProjectReference string
@@ -91,10 +94,6 @@ states:
 				return state.Status == "completed"
 			}, 5*time.Second, 20*time.Millisecond)
 			assert.Equal(t, tt.want, state.ProjectReference)
-			assert.NotContains(t, output.String(), opaque)
-			if strings.Contains(tt.name, "malformed") {
-				assert.NotContains(t, output.String(), "config error:")
-			}
 
 			cancel()
 			select {
@@ -103,6 +102,10 @@ states:
 				require.NoError(t, err)
 			case <-time.After(5 * time.Second):
 				t.Fatal("serve command did not stop after cancellation")
+			}
+			assert.NotContains(t, output.String(), opaque)
+			if strings.Contains(tt.name, "malformed") {
+				assert.NotContains(t, output.String(), "config error:")
 			}
 		})
 	}
@@ -117,11 +120,12 @@ func reserveProjectReferencePort(t *testing.T) int {
 	return port
 }
 
-func waitForProjectReferenceServer(t *testing.T, url string) {
+func waitForProjectReferenceServer(t *testing.T, client *http.Client, url string) {
 	t.Helper()
-	client := &http.Client{Timeout: 250 * time.Millisecond}
 	require.Eventually(t, func() bool {
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, url, http.NoBody)
+		ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
 		if err != nil {
 			return false
 		}
@@ -134,7 +138,7 @@ func waitForProjectReferenceServer(t *testing.T, url string) {
 	}, 5*time.Second, 20*time.Millisecond)
 }
 
-func startProjectReferenceWorkflow(t *testing.T, baseURL string) string {
+func startProjectReferenceWorkflow(t *testing.T, client *http.Client, baseURL string) string {
 	t.Helper()
 	req, err := http.NewRequestWithContext(
 		t.Context(), http.MethodPost, baseURL+"/api/workflows/local/serve-project-reference/run",
@@ -142,7 +146,7 @@ func startProjectReferenceWorkflow(t *testing.T, baseURL string) string {
 	)
 	require.NoError(t, err)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	require.NoError(t, err)
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)

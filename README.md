@@ -103,6 +103,8 @@ EOF
 awf run hello --input name=World
 ```
 
+Press Ctrl+C to cancel a running workflow. In text mode, `awf run` reports the active step when available (for example, `⚠ Workflow cancelled by user during step "work".`) and exits with code 3. Use `--verbose` for cancellation details.
+
 See [Quick Start Guide](https://docs.awf-project.ai/cli/getting-started/quick-start/) for more.
 
 ## ⚠️ Security & Risk Disclaimer

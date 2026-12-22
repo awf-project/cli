@@ -181,6 +181,8 @@ func workflowHelpFunc(cfg *Config) func(*cobra.Command, []string) {
 	}
 }
 
+var errUserInterrupt = errors.New("interrupted by user")
+
 func runWorkflow(cmd *cobra.Command, cfg *Config, workflowName string, inputFlags []string, skipPlugins bool, debugTranscriptMirror string) error {
 	// Parse inputs
 	inputs, err := parseInputFlags(inputFlags)
@@ -220,12 +222,14 @@ func runWorkflow(cmd *cobra.Command, cfg *Config, workflowName string, inputFlag
 	}
 
 	// Setup context with signal handling
-	ctx, cancel := context.WithCancel(cmd.Context())
-	defer cancel()
-	cleanup := setupSignalHandler(ctx, cancel, func() {
-		if cfg.OutputFormat != ui.FormatJSON && cfg.OutputFormat != ui.FormatTable {
-			formatter.Warning("\nReceived interrupt signal, cancelling...")
+	ctx, cancel := context.WithCancelCause(cmd.Context())
+	defer cancel(nil)
+	cleanup := watchRunSignals(ctx, func(sig os.Signal) {
+		if sig == os.Interrupt {
+			cancel(errUserInterrupt)
+			return
 		}
+		cancel(context.Canceled)
 	})
 	defer cleanup()
 
@@ -1220,7 +1224,7 @@ func runWorkflowViaFacade(
 	cmd *cobra.Command,
 	cfg *Config,
 	writer *ui.OutputWriter,
-	_ *ui.Formatter,
+	formatter *ui.Formatter,
 	workflowName string,
 	inputs map[string]any,
 ) error {
@@ -1239,13 +1243,26 @@ func runWorkflowViaFacade(
 	}
 	defer func() { _ = session.Close() }()
 
+	var activeStep string
+	var failure *ports.Event
 	render := func(ev ports.Event) {
 		if writer.IsJSONFormat() {
 			return
 		}
-		if out := RenderFacadeEventsToTextWithOptions([]ports.Event{ev}, facadeRenderOptions{Quiet: cfg.Quiet}); len(out) > 0 {
-			fmt.Fprint(writer.Out(), string(out))
+		// The facade uses the same terminal event for failures and cancellations.
+		// Wait for the typed session error before displaying either outcome.
+		if ev.Kind == ports.EventWorkflowFailed {
+			failure = &ev
+			return
 		}
+		if step, ok := ev.Payload.(*ports.EnrichedStepPayload); ok && step != nil {
+			if ev.Kind == ports.EventStepStarted {
+				activeStep = step.StepName
+			} else if ev.Kind == ports.EventStepCompleted && activeStep == step.StepName {
+				activeStep = ""
+			}
+		}
+		renderFacadeEvent(formatter, &ev)
 	}
 	// The production facade has no run.started transcript event.
 	render(ports.Event{Kind: ports.EventRunStarted, RunID: session.ID()})
@@ -1254,7 +1271,15 @@ func runWorkflowViaFacade(
 	if writer.IsJSONFormat() {
 		return writeStructuredRunResult(writer, session.ID(), time.Since(start).Milliseconds(), runErr)
 	}
+	if errors.Is(runErr, context.Canceled) {
+		renderCancellation(formatter, activeStep, errors.Is(context.Cause(ctx), errUserInterrupt))
+		formatter.Debug(runErr.Error())
+		return &exitError{code: ExitExecution, err: runErr, handled: true}
+	}
 	if runErr != nil {
+		if failure != nil {
+			renderFacadeEvent(formatter, failure)
+		}
 		return writeErrorAndExit(writer, runErr, categorizeError(runErr))
 	}
 	return nil
