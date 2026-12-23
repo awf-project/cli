@@ -1,0 +1,17 @@
+name: tracker-linear
+version: 1.0.0
+description: Linear adapter for the AWF tracker port
+awf_version: ">=0.7.0"
+author: AWF Project
+license: MIT
+capabilities:
+  - operations
+config:
+  api_key:
+    type: string
+    required: true
+    description: Linear personal API key
+  default_team:
+    type: string
+    required: false
+    description: Default Linear team key
