@@ -45,7 +45,46 @@ func TestValidValidationRules_ContainsAllRules(t *testing.T) {
 	assert.Contains(t, pluginmodel.ValidValidationRules, "url")
 	assert.Contains(t, pluginmodel.ValidValidationRules, "email")
 	assert.Contains(t, pluginmodel.ValidValidationRules, "nonblank")
-	assert.Len(t, pluginmodel.ValidValidationRules, 3)
+	assert.Contains(t, pluginmodel.ValidValidationRules, "delegation-target")
+	assert.Len(t, pluginmodel.ValidValidationRules, 4)
+}
+
+func TestOperationSchemaAcceptsSupportedValidationRules(t *testing.T) {
+	for _, rule := range []string{"url", "email", "nonblank", "delegation-target"} {
+		t.Run(rule, func(t *testing.T) {
+			input := &pluginmodel.InputSchema{Type: pluginmodel.InputTypeString, Validation: rule}
+			require.NoError(t, input.Validate())
+
+			operation := &pluginmodel.OperationSchema{
+				Name:       "test.validate",
+				PluginName: "test",
+				Inputs: map[string]pluginmodel.InputSchema{
+					"target": {Type: pluginmodel.InputTypeString, Validation: rule},
+				},
+			}
+			require.NoError(t, operation.Validate())
+		})
+	}
+
+	const unknownRule = "unknown-rule"
+	inputErr := (&pluginmodel.InputSchema{
+		Type:       pluginmodel.InputTypeString,
+		Validation: unknownRule,
+	}).Validate()
+	require.Error(t, inputErr)
+	assert.Contains(t, inputErr.Error(), "invalid validation rule")
+	assert.Contains(t, inputErr.Error(), unknownRule)
+
+	operationErr := (&pluginmodel.OperationSchema{
+		Name:       "test.validate",
+		PluginName: "test",
+		Inputs: map[string]pluginmodel.InputSchema{
+			"target": {Type: pluginmodel.InputTypeString, Validation: unknownRule},
+		},
+	}).Validate()
+	require.Error(t, operationErr)
+	assert.Contains(t, operationErr.Error(), "invalid validation rule")
+	assert.Contains(t, operationErr.Error(), unknownRule)
 }
 
 func TestValidValidationRules_IsSlice(t *testing.T) {

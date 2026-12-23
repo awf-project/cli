@@ -103,6 +103,16 @@ func (p *NotifierPlugin) HandleOperation(
 	if !result.Success {
 		return sdk.NewErrorResult("notification adapter operation failed"), nil
 	}
+	// The Slack adapter also serves direct calls with native metadata.
+	if request.QualifiedOperation == "notifier-slack.upload" && result.Data != nil {
+		portable := make(map[string]any, 2)
+		for _, field := range []string{"file_id", "permalink"} {
+			if value, ok := result.Data[field]; ok {
+				portable[field] = value
+			}
+		}
+		result.Data = portable
+	}
 	return result, nil
 }
 
@@ -138,7 +148,14 @@ func operationMeta(contract notifier.Contract) sdk.OperationMeta {
 
 	outputs := make([]sdk.OutputMeta, len(contract.Outputs))
 	for i, name := range contract.Outputs {
-		outputs[i] = sdk.OutputMeta{Name: name}
+		outputType := sdk.InputTypeString
+		if name == "ok" {
+			outputType = sdk.InputTypeBoolean
+		}
+		outputs[i] = sdk.OutputMeta{
+			Name: name,
+			Type: outputType,
+		}
 	}
 
 	return sdk.OperationMeta{Inputs: inputs, Outputs: outputs}

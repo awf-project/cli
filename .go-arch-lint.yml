@@ -288,6 +288,18 @@ components:
   plugin-notifier:
     in: plugins/notifier
 
+  plugin-notifier-slack:
+    in: plugins/notifier-slack
+
+  plugin-notifier-slack-cmd:
+    in: plugins/notifier-slack/cmd
+
+  plugin-notifier-discord:
+    in: plugins/notifier-discord
+
+  plugin-notifier-discord-cmd:
+    in: plugins/notifier-discord/cmd
+
   plugin-notifier-contract:
     in: plugins/notifier/contract
 
@@ -574,6 +586,38 @@ deps:
     mayDependOn:
       - pkg-plugin-sdk
       - plugin-notifier-contract
+    canUse:
+      - go-stdlib
+
+  plugin-notifier-slack:
+    mayDependOn:
+      - pkg-plugin-sdk
+      - plugin-notifier-contract
+      - pkg-httpx
+      - pkg-retry
+    canUse:
+      - go-stdlib
+
+  plugin-notifier-slack-cmd:
+    mayDependOn:
+      - pkg-plugin-sdk
+      - plugin-notifier-slack
+    canUse:
+      - go-stdlib
+
+  plugin-notifier-discord:
+    mayDependOn:
+      - pkg-plugin-sdk
+      - plugin-notifier-contract
+      - pkg-httpx
+      - pkg-retry
+    canUse:
+      - go-stdlib
+
+  plugin-notifier-discord-cmd:
+    mayDependOn:
+      - pkg-plugin-sdk
+      - plugin-notifier-discord
     canUse:
       - go-stdlib
 
