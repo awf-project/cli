@@ -19,11 +19,14 @@ import (
 
 var _ ports.Tracer = (*TracerProvider)(nil)
 
+var newOTLPGRPCExporter = otlptracegrpc.New
+
 // Config holds OTLP gRPC exporter configuration for the tracer provider.
 type Config struct {
 	Endpoint    string
 	ServiceName string
 	Insecure    bool
+	Profile     TelemetryProfile
 }
 
 // TracerProvider wraps the OTel SDK tracer provider with OTLP gRPC export.
@@ -61,6 +64,9 @@ func (s spanAdapter) SetErrorStatus()       { s.span.SetStatus(codes.Error, "") 
 func (s spanAdapter) AddEvent(name string)  { s.span.AddEvent(name) }
 
 func NewTracerProvider(ctx context.Context, cfg Config) (*TracerProvider, error) {
+	if _, err := ParseTelemetryProfile(string(cfg.Profile)); err != nil {
+		return nil, err
+	}
 	if cfg.ServiceName == "" {
 		return nil, errors.New("service name is required")
 	}
@@ -75,12 +81,12 @@ func NewTracerProvider(ctx context.Context, cfg Config) (*TracerProvider, error)
 		opts = append(opts, otlptracegrpc.WithInsecure())
 	}
 
-	exp, err := otlptracegrpc.New(ctx, opts...)
+	exp, err := newOTLPGRPCExporter(ctx, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("create otlp grpc exporter: %w", httpx.RedactError(err))
 	}
 
-	provider := newProviderWithExporter(exp, cfg.ServiceName)
+	provider := newProviderWithProfileExporter(exp, cfg.ServiceName, cfg.Profile)
 	provider.exporter = exp
 	return provider, nil
 }
@@ -88,10 +94,17 @@ func NewTracerProvider(ctx context.Context, cfg Config) (*TracerProvider, error)
 // newProviderWithExporter keeps background batches cancellable during shutdown,
 // including exports already running before ForceFlush starts.
 func newProviderWithExporter(exp sdktrace.SpanExporter, serviceName string, opts ...sdktrace.BatchSpanProcessorOption) *TracerProvider {
+	return newProviderWithProfileExporter(exp, serviceName, TelemetryProfileCurrent, opts...)
+}
+
+func newProviderWithProfileExporter(exp sdktrace.SpanExporter, serviceName string, profile TelemetryProfile, opts ...sdktrace.BatchSpanProcessorOption) *TracerProvider {
 	lifetime, cancel := context.WithCancel(context.Background())
 	res := resource.NewSchemaless(
 		attribute.String("service.name", serviceName),
 	)
+	if profile == TelemetryProfileMinimal {
+		exp = newMinimalProfileExporter(exp)
+	}
 
 	sdkProvider := sdktrace.NewTracerProvider(
 		sdktrace.WithBatcher(shutdownSpanExporter{SpanExporter: exp, lifetime: lifetime}, opts...),

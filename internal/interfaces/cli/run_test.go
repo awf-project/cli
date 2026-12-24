@@ -4,20 +4,318 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/awf-project/cli/internal/application"
 	domerrors "github.com/awf-project/cli/internal/domain/errors"
 	"github.com/awf-project/cli/internal/domain/ports"
 	infraotel "github.com/awf-project/cli/internal/infrastructure/otel"
+	"github.com/awf-project/cli/internal/infrastructure/store"
 	"github.com/awf-project/cli/internal/interfaces/cli/ui"
 	"github.com/awf-project/cli/internal/testutil/facadetest"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+const runTelemetryWorkflow = `name: telemetry-profile
+version: "1.0.0"
+states:
+  initial: work
+  work:
+    type: step
+    command: telemetry-profile-command
+    on_success: done
+  done:
+    type: terminal
+    status: success
+`
+
+type runTelemetryExecutor struct {
+	calls atomic.Int32
+}
+
+func (e *runTelemetryExecutor) Execute(_ context.Context, command *ports.Command) (*ports.CommandResult, error) {
+	e.calls.Add(1)
+	if command.Stdout != nil {
+		_, _ = io.WriteString(command.Stdout, "telemetry profile output\n")
+	}
+	return &ports.CommandResult{Stdout: "telemetry profile output\n"}, nil
+}
+
+type countingRunTelemetryTracer struct {
+	starts atomic.Int32
+}
+
+func (t *countingRunTelemetryTracer) Start(ctx context.Context, _ string) (context.Context, ports.Span) {
+	t.starts.Add(1)
+	return ports.NopTracer{}.Start(ctx, "counted")
+}
+
+func TestRootCommandResolvesTelemetryProfilePrecedence(t *testing.T) {
+	originalFactory := newRunTracer
+	t.Cleanup(func() { newRunTracer = originalFactory })
+
+	if assert.Empty(t, DefaultConfig().OtelProfile) {
+		assert.Equal(t, "otel-profile", newRunCommand(DefaultConfig()).Flags().Lookup("otel-profile").Name)
+		assert.Equal(t, "otel-profile", newResumeCommand(DefaultConfig()).Flags().Lookup("otel-profile").Name)
+	}
+
+	for _, testCase := range []struct {
+		name             string
+		projectConfig    string
+		args             []string
+		wantProfile      infraotel.TelemetryProfile
+		wantEmptyEnvPass bool
+	}{
+		{
+			name:          "explicitly changed flag overrides project YAML",
+			projectConfig: "telemetry:\n  profile: minimal\n",
+			args:          []string{"--otel-profile="},
+			wantProfile:   infraotel.TelemetryProfileCurrent,
+		},
+		{
+			name:          "unchanged flag uses project YAML",
+			projectConfig: "telemetry:\n  profile: minimal\n",
+			wantProfile:   infraotel.TelemetryProfileMinimal,
+		},
+		{
+			name:        "absent values use current profile",
+			wantProfile: infraotel.TelemetryProfileCurrent,
+		},
+		{
+			name:             "environment endpoint and service name remain factory fallbacks",
+			wantProfile:      infraotel.TelemetryProfileCurrent,
+			wantEmptyEnvPass: true,
+		},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			storagePath, workflowPath := setupRunTelemetryFixture(t, testCase.projectConfig)
+			if testCase.wantEmptyEnvPass {
+				t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "environment-collector:4317")
+				t.Setenv("OTEL_SERVICE_NAME", "environment-service")
+			}
+
+			var captured infraotel.TracerConfig
+			var factoryCalls atomic.Int32
+			newRunTracer = func(_ context.Context, cfg infraotel.TracerConfig) (ports.Tracer, func(), error) {
+				factoryCalls.Add(1)
+				captured = cfg
+				return ports.NopTracer{}, func() {}, nil
+			}
+			executor := &runTelemetryExecutor{}
+			cmd := newTelemetryRootCommand(executor)
+			cmd.SetArgs(append([]string{"--storage", storagePath, "--no-color", "run", workflowPath}, testCase.args...))
+
+			require.NoError(t, cmd.Execute())
+			assert.Equal(t, int32(1), factoryCalls.Load())
+			assert.Equal(t, testCase.wantProfile, captured.Profile)
+			assert.Equal(t, int32(1), executor.calls.Load())
+			assertTelemetryProfileIsNotPersisted(t, storagePath)
+			if testCase.wantEmptyEnvPass {
+				assert.Empty(t, captured.Endpoint)
+				assert.Empty(t, captured.ServiceName)
+			}
+		})
+	}
+
+	for _, testCase := range []struct {
+		name          string
+		projectConfig string
+		args          []string
+		rejected      string
+	}{
+		{name: "unsupported changed flag", args: []string{"--otel-profile", "flag-secret-profile"}, rejected: "flag-secret-profile"},
+		{name: "unsupported YAML value", projectConfig: "telemetry:\n  profile: yaml-secret-profile\n", rejected: "yaml-secret-profile"},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			storagePath, workflowPath := setupRunTelemetryFixture(t, testCase.projectConfig)
+			var factoryCalls atomic.Int32
+			newRunTracer = func(context.Context, infraotel.TracerConfig) (ports.Tracer, func(), error) {
+				factoryCalls.Add(1)
+				return ports.NopTracer{}, func() {}, nil
+			}
+			executor := &runTelemetryExecutor{}
+			cmd := newTelemetryRootCommand(executor)
+			var output bytes.Buffer
+			cmd.SetOut(&output)
+			cmd.SetErr(&output)
+			cmd.SetArgs(append([]string{"--storage", storagePath, "--no-color", "run", workflowPath}, testCase.args...))
+
+			err := cmd.Execute()
+			require.Error(t, err)
+			var commandErr *exitError
+			require.ErrorAs(t, err, &commandErr)
+			assert.True(t, commandErr.Handled())
+			assert.Equal(t, ExitUser, commandErr.ExitCode())
+			var structuredErr *domerrors.StructuredError
+			require.ErrorAs(t, err, &structuredErr)
+			assert.Equal(t, domerrors.ErrorCodeUserInputInvalidFormat, structuredErr.Code)
+			assert.Equal(t, "invalid telemetry profile (valid: minimal)", structuredErr.Message)
+			var profileErr *infraotel.UnsupportedTelemetryProfileError
+			require.ErrorAs(t, err, &profileErr)
+			assert.Equal(t, int32(0), factoryCalls.Load())
+			assert.Equal(t, int32(0), executor.calls.Load())
+			assert.NotContains(t, output.String(), testCase.rejected)
+		})
+	}
+}
+
+func TestRunContinuesWhenTracerInitializationFails(t *testing.T) {
+	originalFactory := newRunTracer
+	t.Cleanup(func() { newRunTracer = originalFactory })
+
+	storagePath, workflowPath := setupRunTelemetryFixture(t, `telemetry:
+  exporter: confidential-marker-secret:4317
+  service_name: confidential-attribute
+  profile: minimal
+`)
+	initializationErr := errors.New("create otlp grpc exporter: external operation failed")
+	providedTracer := &countingRunTelemetryTracer{}
+	var factoryCalls, providedShutdowns atomic.Int32
+	newRunTracer = func(_ context.Context, cfg infraotel.TracerConfig) (ports.Tracer, func(), error) {
+		factoryCalls.Add(1)
+		assert.Equal(t, infraotel.TelemetryProfileMinimal, cfg.Profile)
+		return providedTracer, func() { providedShutdowns.Add(1) }, initializationErr
+	}
+
+	executor := &runTelemetryExecutor{}
+	cmd := newTelemetryRootCommand(executor)
+	var output bytes.Buffer
+	cmd.SetOut(&output)
+	cmd.SetErr(&output)
+	cmd.SetArgs([]string{"--storage", storagePath, "--no-color", "run", workflowPath})
+
+	require.NoError(t, cmd.Execute())
+	assert.Equal(t, int32(1), executor.calls.Load())
+	assert.Equal(t, int32(1), factoryCalls.Load())
+	assert.Zero(t, providedTracer.starts.Load(), "the failed factory tracer must be replaced by NopTracer")
+	assert.Zero(t, providedShutdowns.Load(), "the failed factory shutdown must be replaced by a no-op")
+	assert.Equal(t, 1, strings.Count(output.String(), "failed to initialize tracer, tracing disabled"))
+	assert.Contains(t, output.String(), "error="+initializationErr.Error())
+	assert.NotContains(t, output.String(), "confidential-marker-secret")
+	assert.NotContains(t, output.String(), "confidential-attribute")
+	assert.NotContains(t, output.String(), "marker-secret")
+	assert.NotContains(t, output.String(), "rpc error")
+}
+
+func TestPreviewModesDoNotInitializeTelemetry(t *testing.T) {
+	originalFactory := newRunTracer
+	t.Cleanup(func() { newRunTracer = originalFactory })
+
+	var factoryCalls, shutdownCalls atomic.Int32
+	tracer := &countingRunTelemetryTracer{}
+	newRunTracer = func(context.Context, infraotel.TracerConfig) (ports.Tracer, func(), error) {
+		factoryCalls.Add(1)
+		return tracer, func() { shutdownCalls.Add(1) }, errors.New("preview telemetry marker")
+	}
+
+	for _, testCase := range []struct {
+		name          string
+		projectConfig string
+		args          []string
+		stdin         string
+	}{
+		{
+			name:          "dry run with project profile",
+			projectConfig: "telemetry:\n  profile: minimal\n",
+			args:          []string{"--dry-run"},
+		},
+		{
+			name:  "interactive cancellation with flag profile",
+			args:  []string{"--interactive", "--otel-profile", "minimal"},
+			stdin: "a\n",
+		},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			storagePath, workflowPath := setupRunTelemetryFixture(t, testCase.projectConfig)
+			cmd := newTelemetryRootCommand(&runTelemetryExecutor{})
+			var output bytes.Buffer
+			cmd.SetOut(&output)
+			cmd.SetErr(&output)
+			cmd.SetIn(strings.NewReader(testCase.stdin))
+			cmd.SetArgs(append([]string{"--storage", storagePath, "--no-color", "run", workflowPath}, testCase.args...))
+
+			require.NoError(t, cmd.Execute())
+			if testCase.name == "interactive cancellation with flag profile" {
+				assert.Contains(t, output.String(), "Workflow aborted by user.")
+			}
+			assert.NotContains(t, output.String(), "failed to initialize tracer, tracing disabled")
+			assert.NotContains(t, output.String(), "preview telemetry marker")
+		})
+	}
+
+	assert.Zero(t, factoryCalls.Load())
+	assert.Zero(t, tracer.starts.Load())
+	assert.Zero(t, shutdownCalls.Load())
+}
+
+// assertTelemetryProfileIsNotPersisted verifies that telemetry selection remains
+// interface-only rather than leaking into either durable execution state or history.
+func assertTelemetryProfileIsNotPersisted(t *testing.T, storagePath string) {
+	t.Helper()
+
+	stateStore := store.NewJSONStore(filepath.Join(storagePath, "states"))
+	stateIDs, err := stateStore.List(t.Context())
+	require.NoError(t, err)
+	require.Len(t, stateIDs, 1)
+	stateJSON, err := os.ReadFile(filepath.Join(storagePath, "states", stateIDs[0]+".json"))
+	require.NoError(t, err)
+	assert.NotContains(t, string(stateJSON), "\"OtelProfile\"")
+	assert.NotContains(t, string(stateJSON), "\"TelemetryProfile\"")
+
+	historyStore, err := store.NewSQLiteHistoryStore(filepath.Join(storagePath, "history.db"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, historyStore.Close()) })
+	records, err := historyStore.List(t.Context(), nil)
+	require.NoError(t, err)
+	require.NotEmpty(t, records)
+	historyJSON, err := json.Marshal(records)
+	require.NoError(t, err)
+	assert.NotContains(t, string(historyJSON), "\"OtelProfile\"")
+	assert.NotContains(t, string(historyJSON), "\"TelemetryProfile\"")
+}
+
+func setupRunTelemetryFixture(t *testing.T, projectConfig string) (string, string) {
+	t.Helper()
+	root := t.TempDir()
+	workflowsPath := filepath.Join(root, "workflows")
+	storagePath := filepath.Join(root, "storage")
+	require.NoError(t, os.MkdirAll(workflowsPath, 0o755))
+	workflowPath := filepath.Join(workflowsPath, "telemetry-profile.yaml")
+	require.NoError(t, os.WriteFile(workflowPath, []byte(runTelemetryWorkflow), 0o600))
+	configPath := filepath.Join(root, "config.yaml")
+	if projectConfig != "" {
+		require.NoError(t, os.WriteFile(configPath, []byte(projectConfig), 0o600))
+	}
+	t.Setenv("AWF_CONFIG_PATH", configPath)
+	t.Setenv("AWF_WORKFLOWS_PATH", workflowsPath)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "xdg-config"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(root, "xdg-data"))
+	t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "")
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+	t.Setenv("OTEL_SERVICE_NAME", "")
+	t.Setenv("AWF_MCP_PROXY_NO_PURGE", "1")
+	return storagePath, workflowPath
+}
+
+func newTelemetryRootCommand(executor ports.CommandExecutor) *cobra.Command {
+	return NewRootCommand(
+		WithCommandExecutor(executor),
+		WithPluginSystemInitializer(func(_ context.Context, _ *Config, logger ports.Logger) (*PluginSystemResult, error) {
+			return &PluginSystemResult{
+				Service: application.NewPluginService(nil, nil, logger),
+				Cleanup: func() {},
+			}, nil
+		}),
+	)
+}
 
 // TestNewTracerFromConfig_ReturnsNopTracerWhenExporterEmpty verifies that
 // NewTracerFromConfig returns a NopTracer when Endpoint is not configured.

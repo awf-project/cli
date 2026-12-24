@@ -10,10 +10,35 @@ import (
 	"github.com/awf-project/cli/internal/domain/ports"
 )
 
+type TelemetryProfile string
+
+const (
+	TelemetryProfileCurrent TelemetryProfile = ""
+	TelemetryProfileMinimal TelemetryProfile = "minimal"
+)
+
+type UnsupportedTelemetryProfileError struct{}
+
+func (*UnsupportedTelemetryProfileError) Error() string {
+	return "invalid telemetry profile (valid: minimal)"
+}
+
+func ParseTelemetryProfile(value string) (TelemetryProfile, error) {
+	switch value {
+	case string(TelemetryProfileCurrent):
+		return TelemetryProfileCurrent, nil
+	case string(TelemetryProfileMinimal):
+		return TelemetryProfileMinimal, nil
+	default:
+		return TelemetryProfileCurrent, &UnsupportedTelemetryProfileError{}
+	}
+}
+
 // TracerConfig holds parameters for creating an OpenTelemetry tracer.
 type TracerConfig struct {
 	Endpoint    string
 	ServiceName string
+	Profile     TelemetryProfile
 }
 
 // Standard OpenTelemetry environment variables, read when the config leaves a
@@ -32,27 +57,16 @@ const (
 func NewTracerFromConfig(ctx context.Context, cfg TracerConfig) (ports.Tracer, func(), error) {
 	noop := func() {}
 
+	if _, err := ParseTelemetryProfile(string(cfg.Profile)); err != nil {
+		return ports.NopTracer{}, noop, err
+	}
+
 	cfg = resolveFromEnv(cfg)
 	if cfg.Endpoint == "" {
 		return ports.NopTracer{}, noop, nil
 	}
 
-	endpoint := cfg.Endpoint
-	insecure := true
-	if strings.HasPrefix(endpoint, "https://") {
-		endpoint = strings.TrimPrefix(endpoint, "https://")
-		insecure = false
-	} else if strings.HasPrefix(endpoint, "http://") {
-		endpoint = strings.TrimPrefix(endpoint, "http://")
-	}
-
-	serviceName := cfg.ServiceName
-
-	tp, err := NewTracerProvider(ctx, Config{
-		Endpoint:    endpoint,
-		ServiceName: serviceName,
-		Insecure:    insecure,
-	})
+	tp, err := NewTracerProvider(ctx, providerConfigFromTracerConfig(cfg))
 	if err != nil {
 		return ports.NopTracer{}, noop, err
 	}
@@ -69,6 +83,27 @@ func NewTracerFromConfig(ctx context.Context, cfg TracerConfig) (ports.Tracer, f
 	return tp, shutdown, nil
 }
 
+// providerConfigFromTracerConfig builds the provider DTO without initializing
+// an exporter. Keeping this mapping pure lets the factory contract be checked
+// independently of provider behavior.
+func providerConfigFromTracerConfig(cfg TracerConfig) Config {
+	endpoint := cfg.Endpoint
+	insecure := true
+	if strings.HasPrefix(endpoint, "https://") {
+		endpoint = strings.TrimPrefix(endpoint, "https://")
+		insecure = false
+	} else if strings.HasPrefix(endpoint, "http://") {
+		endpoint = strings.TrimPrefix(endpoint, "http://")
+	}
+
+	return Config{
+		Endpoint:    endpoint,
+		ServiceName: cfg.ServiceName,
+		Insecure:    insecure,
+		Profile:     cfg.Profile,
+	}
+}
+
 // resolveFromEnv fills the values cfg leaves empty from the standard
 // OpenTelemetry environment variables. ServiceName always ends up set ("awf"
 // by default); Endpoint stays empty when no variable provides one.
@@ -76,6 +111,7 @@ func resolveFromEnv(cfg TracerConfig) TracerConfig {
 	return TracerConfig{
 		Endpoint:    firstNonEmpty(cfg.Endpoint, os.Getenv(envTracesEndpoint), os.Getenv(envEndpoint)),
 		ServiceName: firstNonEmpty(cfg.ServiceName, os.Getenv(envServiceName), "awf"),
+		Profile:     cfg.Profile,
 	}
 }
 

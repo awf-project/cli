@@ -78,6 +78,7 @@ type Config struct {
 	PluginsDir              string // Override plugin discovery directory (empty = use BuildPluginPaths)
 	OtelExporter            string
 	OtelServiceName         string
+	OtelProfile             string
 	Facade                  ports.WorkflowFacade // nil until wired via NewRootCommandWithFacade or main.go
 	SchemaFacade            ports.SchemaFacade
 	commandCleanup          func()

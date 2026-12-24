@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 
+	domainerrors "github.com/awf-project/cli/internal/domain/errors"
 	"github.com/awf-project/cli/internal/domain/pluginmodel"
 	"github.com/awf-project/cli/internal/domain/ports"
 	"github.com/awf-project/cli/internal/domain/workflow"
@@ -842,6 +843,219 @@ func TestExecutionTelemetryProjectsOpaqueProjectReference(t *testing.T) {
 	assert.Equal(t, "preserved", merged["existing"])
 	assert.Equal(t, projectReference, merged["project_reference"])
 	assert.Equal(t, map[string]string{"existing": "preserved"}, metadata)
+}
+
+type reviewedTelemetryExecutor struct {
+	delegate ports.CommandExecutor
+}
+
+func (e *reviewedTelemetryExecutor) Execute(ctx context.Context, cmd *ports.Command) (*ports.CommandResult, error) {
+	if cmd.Program == "step-failure-without-stderr" {
+		return &ports.CommandResult{ExitCode: 23}, nil
+	}
+	return e.delegate.Execute(ctx, cmd)
+}
+
+//nolint:gocognit,funlen // The frozen telemetry contract requires one discoverable fresh/resume and classification matrix.
+func TestWorkflowTelemetryProjectsReviewedSafeFields(t *testing.T) {
+	validUserError := func(message string, cause error) error {
+		return domainerrors.NewStructuredError(
+			domainerrors.ErrorCodeUserInputValidationFailed,
+			message,
+			map[string]any{"confidential": "DETAIL_CANARY"},
+			cause,
+		)
+	}
+	validSystemError := func(message string, cause error) error {
+		return domainerrors.NewStructuredError(
+			domainerrors.ErrorCodeSystemIOReadFailed,
+			message,
+			map[string]any{"confidential": "DETAIL_CANARY"},
+			cause,
+		)
+	}
+	var typedNil *domainerrors.StructuredError
+
+	tests := []struct {
+		name             string
+		resume           bool
+		command          string
+		projectReference string
+		stepErr          error
+		handleExit       bool
+		wantOutcome      workflow.WorkflowOutcome
+		wantCode         domainerrors.ErrorCode
+		wantCategory     string
+	}{
+		{name: "fresh success with opaque project reference", projectReference: " org/β ? ../path ", wantOutcome: workflow.WorkflowOutcomeSuccess},
+		{name: "resumed success without project reference", resume: true, wantOutcome: workflow.WorkflowOutcomeSuccess},
+		{name: "fresh cancellation", command: "cancel", wantOutcome: workflow.WorkflowOutcomeCancellation},
+		{name: "resumed cancellation", resume: true, command: "cancel", wantOutcome: workflow.WorkflowOutcomeCancellation},
+		{
+			name: "fresh direct cataloged failure", command: "step-failure",
+			stepErr:     validUserError("RAW_ERROR_CANARY", errors.New("CAUSE_CANARY")),
+			wantOutcome: workflow.WorkflowOutcomeFailure,
+			wantCode:    domainerrors.ErrorCodeUserInputValidationFailed, wantCategory: "USER",
+		},
+		{
+			name: "resumed wrapped cataloged failure", resume: true, command: "step-failure",
+			stepErr:     fmt.Errorf("WRAPPER_CANARY: %w", validSystemError("RAW_ERROR_CANARY", nil)),
+			wantOutcome: workflow.WorkflowOutcomeFailure,
+			wantCode:    domainerrors.ErrorCodeSystemIOReadFailed, wantCategory: "SYSTEM",
+		},
+		{
+			name: "nested cataloged failure selects outermost", command: "step-failure",
+			stepErr:     validSystemError("OUTER_ERROR_CANARY", validUserError("INNER_ERROR_CANARY", nil)),
+			wantOutcome: workflow.WorkflowOutcomeFailure,
+			wantCode:    domainerrors.ErrorCodeSystemIOReadFailed, wantCategory: "SYSTEM",
+		},
+		{
+			name: "joined cataloged failure follows join order", command: "step-failure",
+			stepErr:     errors.Join(errors.New("PLAIN_ERROR_CANARY"), validUserError("RAW_ERROR_CANARY", nil)),
+			wantOutcome: workflow.WorkflowOutcomeFailure,
+			wantCode:    domainerrors.ErrorCodeUserInputValidationFailed, wantCategory: "USER",
+		},
+		{name: "plain failure omits classification", command: "step-failure", stepErr: errors.New("RAW_ERROR_CANARY"), wantOutcome: workflow.WorkflowOutcomeFailure},
+		{name: "typed nil structured failure omits classification", command: "step-failure", stepErr: typedNil, wantOutcome: workflow.WorkflowOutcomeFailure},
+		{
+			name: "empty structured code omits classification", command: "step-failure",
+			stepErr: domainerrors.NewStructuredError("", "   ", nil, nil), wantOutcome: workflow.WorkflowOutcomeFailure,
+		},
+		{
+			name: "unknown structured code omits classification", command: "step-failure",
+			stepErr:     domainerrors.NewStructuredError("UNKNOWN.CODE.VALUE", "RAW_ERROR_CANARY", nil, nil),
+			wantOutcome: workflow.WorkflowOutcomeFailure,
+		},
+		{
+			name: "valid category prefix omits classification", command: "step-failure",
+			stepErr:     domainerrors.NewStructuredError("EXECUTION.COMMAND", "RAW_ERROR_CANARY", nil, nil),
+			wantOutcome: workflow.WorkflowOutcomeFailure,
+		},
+		{
+			name: "invalid outer structured error suppresses valid inner", command: "step-failure",
+			stepErr: domainerrors.NewStructuredError(
+				"UNKNOWN.CODE.VALUE", "OUTER_ERROR_CANARY", nil, validUserError("INNER_ERROR_CANARY", nil),
+			),
+			wantOutcome: workflow.WorkflowOutcomeFailure,
+		},
+		{
+			name: "unhandled command exit with stderr is safely classified", command: "step-failure",
+			wantOutcome: workflow.WorkflowOutcomeFailure,
+			wantCode:    domainerrors.ErrorCodeExecutionCommandFailed, wantCategory: "EXECUTION",
+		},
+		{
+			name: "unhandled command exit without stderr is safely classified", command: "step-failure-without-stderr",
+			wantOutcome: workflow.WorkflowOutcomeFailure,
+			wantCode:    domainerrors.ErrorCodeExecutionCommandFailed, wantCategory: "EXECUTION",
+		},
+		{
+			name: "handled command exit omits failure classification", command: "step-failure", handleExit: true,
+			wantOutcome: workflow.WorkflowOutcomeSuccess,
+		},
+	}
+
+	for i := range tests {
+		tt := &tests[i]
+		t.Run(tt.name, func(t *testing.T) {
+			wf := finalizationTestWorkflow(tt.command, workflow.TerminalSuccess, 0, "", "")
+			wf.Version = "version-canary"
+			if tt.handleExit {
+				wf.Steps["execute"].OnFailure = "terminal"
+			}
+			rig := newFinalizationTestRig(t, wf, tt.resume)
+			rig.trace.stepFailureErr = tt.stepErr
+			if tt.command == "step-failure-without-stderr" {
+				rig.service.executor = &reviewedTelemetryExecutor{delegate: rig.service.executor}
+			}
+			rig.service.SetProjectReference(tt.projectReference)
+			if tt.resume {
+				saved := rig.store.states["b017-resume"]
+				saved.ProjectReference = tt.projectReference
+				require.NoError(t, saved.BeginInitialHistoryAttempt("reviewed-parent-attempt"))
+				require.True(t, saved.TryBeginHistoryFinalization())
+				saved.FinishHistoryFinalization(true)
+			}
+			tracer := &correlationTestTracer{}
+			rig.service.SetTracer(tracer)
+
+			var (
+				execCtx *workflow.ExecutionContext
+				runErr  error
+			)
+			if tt.resume {
+				execCtx, runErr = rig.service.Resume(t.Context(), "b017-resume", nil, "current")
+			} else {
+				execCtx, runErr = rig.service.RunWithWorkflowAndRunID(t.Context(), wf, nil, "reviewed-telemetry-run")
+			}
+			require.NotNil(t, execCtx)
+			if tt.wantOutcome == workflow.WorkflowOutcomeSuccess {
+				require.NoError(t, runErr)
+			} else {
+				require.Error(t, runErr)
+			}
+
+			root := singleCorrelationSpanNamed(t, tracer.snapshot(), "workflow.run")
+			attributes := root.snapshot()
+			attemptID, attempt, parentAttemptID, _ := execCtx.GetHistoryAttempt()
+			assert.Equal(t, execCtx.WorkflowID, attributes["workflow_id"])
+			assert.Equal(t, attemptID, attributes["attempt_id"])
+			assert.Equal(t, attempt, attributes["workflow_attempt"])
+			assert.Equal(t, string(tt.wantOutcome), attributes["workflow.outcome"])
+			if tt.resume {
+				assert.Equal(t, parentAttemptID, attributes["parent_attempt_id"])
+			} else {
+				assert.NotContains(t, attributes, "parent_attempt_id")
+			}
+			assertProjectReferenceAttribute(t, tt.projectReference, attributes)
+			if tt.wantCode == "" {
+				assert.NotContains(t, attributes, "error.code")
+				assert.NotContains(t, attributes, "error.category")
+			} else {
+				assert.Equal(t, string(tt.wantCode), attributes["error.code"])
+				assert.Equal(t, tt.wantCategory, attributes["error.category"])
+			}
+			assertReviewedRootTelemetryConfidential(t, attributes)
+		})
+	}
+}
+
+func singleCorrelationSpanNamed(t *testing.T, spans []*correlationTestSpan, name string) *correlationTestSpan {
+	t.Helper()
+	var matches []*correlationTestSpan
+	for _, span := range spans {
+		if span.name == name {
+			matches = append(matches, span)
+		}
+	}
+	require.Len(t, matches, 1)
+	return matches[0]
+}
+
+func assertReviewedRootTelemetryConfidential(t *testing.T, attributes map[string]any) {
+	t.Helper()
+	allowed := map[string]struct{}{
+		"workflow.name": {}, "workflow.version": {}, "execution_id": {},
+		"workflow_id": {}, "attempt_id": {}, "workflow_attempt": {}, "parent_attempt_id": {},
+		"project_reference": {}, "workflow.outcome": {}, "error.code": {}, "error.category": {},
+	}
+	for key, value := range attributes {
+		assert.Contains(t, allowed, key)
+		serialized := fmt.Sprint(value)
+		for _, canary := range []string{
+			"RAW_ERROR_CANARY", "OUTER_ERROR_CANARY", "INNER_ERROR_CANARY", "PLAIN_ERROR_CANARY",
+			"WRAPPER_CANARY", "DETAIL_CANARY", "CAUSE_CANARY", "synthetic step failure",
+			"step-failure", "prompt", "completion", "provider response",
+		} {
+			assert.NotContains(t, key, canary)
+			assert.NotContains(t, serialized, canary)
+		}
+	}
+	for _, key := range []string{
+		"user", "command", "inputs", "input", "outputs", "output", "prompt", "completion",
+		"provider.response", "provider.raw_response", "error", "error.message", "error.details", "error.cause",
+	} {
+		assert.NotContains(t, attributes, key)
+	}
 }
 
 func assertExecutionTelemetryProjectCase(t *testing.T, tt executionTelemetryProjectCase) {

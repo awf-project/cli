@@ -116,27 +116,42 @@ func TestWorkflowRunRecordsTerminalOutcomeAndFailureStatus(t *testing.T) {
 		resume      bool
 		outcome     workflow.WorkflowOutcome
 		terminal    workflow.TerminalStatus
+		cancel      bool
 		wantRunErr  bool
 		wantErrored int
 	}{
 		{name: "fresh success", outcome: workflow.WorkflowOutcomeSuccess},
 		{name: "fresh failure", outcome: workflow.WorkflowOutcomeFailure, terminal: workflow.TerminalFailure, wantRunErr: true, wantErrored: 1},
+		{name: "fresh cancellation", outcome: workflow.WorkflowOutcomeCancellation, cancel: true, wantRunErr: true},
 		{name: "resumed success", resume: true, outcome: workflow.WorkflowOutcomeSuccess},
 		{name: "resumed failure", resume: true, outcome: workflow.WorkflowOutcomeFailure, terminal: workflow.TerminalFailure, wantRunErr: true, wantErrored: 1},
+		{name: "resumed cancellation", resume: true, outcome: workflow.WorkflowOutcomeCancellation, cancel: true, wantRunErr: true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			wf := &workflow.Workflow{
-				Name:    "terminal-outcome",
-				Initial: "terminal",
-				Steps: map[string]*workflow.Step{
-					"terminal": {
-						Name: "terminal", Type: workflow.StepTypeTerminal, Status: tt.terminal, ExitCode: 17,
-					},
+			initial := "terminal"
+			steps := map[string]*workflow.Step{
+				"terminal": {
+					Name: "terminal", Type: workflow.StepTypeTerminal, Status: tt.terminal, ExitCode: 17,
 				},
 			}
-			service, mocks := NewTestHarness(t).WithWorkflow(wf.Name, wf).Build()
+			if tt.cancel {
+				initial = "cancel"
+				steps["cancel"] = &workflow.Step{
+					Name: "cancel", Type: workflow.StepTypeCommand, Command: "cancel", OnSuccess: "terminal",
+				}
+			}
+			wf := &workflow.Workflow{
+				Name:    "terminal-outcome",
+				Initial: initial,
+				Steps:   steps,
+			}
+			harness := NewTestHarness(t).WithWorkflow(wf.Name, wf)
+			if tt.cancel {
+				harness.WithExecutor(&errorMockExecutor{err: context.Canceled})
+			}
+			service, mocks := harness.Build()
 			rootSpan := newMockSpan()
 			otherSpan := newMockSpan()
 			tracer := new(MockTracer)

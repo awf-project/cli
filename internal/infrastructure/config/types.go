@@ -27,6 +27,7 @@ type ProjectConfig struct {
 	Telemetry struct {
 		Exporter    string `yaml:"exporter"`
 		ServiceName string `yaml:"service_name"`
+		Profile     string `yaml:"profile"`
 	} `yaml:"telemetry"`
 }
 

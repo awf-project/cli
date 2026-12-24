@@ -2,11 +2,66 @@ package otel_test
 
 import (
 	"context"
+	"errors"
+	"reflect"
 	"testing"
 
 	"github.com/awf-project/cli/internal/domain/ports"
 	infraotel "github.com/awf-project/cli/internal/infrastructure/otel"
 )
+
+func TestTelemetryProfileParsesSupportedValuesAndRejectsUnknown(t *testing.T) {
+	tests := []struct {
+		name    string
+		value   string
+		want    infraotel.TelemetryProfile
+		wantErr bool
+	}{
+		{name: "empty selects current", want: infraotel.TelemetryProfileCurrent},
+		{name: "minimal", value: "minimal", want: infraotel.TelemetryProfileMinimal},
+		{name: "leading whitespace", value: " minimal", wantErr: true},
+		{name: "trailing whitespace", value: "minimal ", wantErr: true},
+		{name: "case variant", value: "Minimal", wantErr: true},
+		{name: "uppercase", value: "MINIMAL", wantErr: true},
+		{name: "unknown", value: "current", wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := infraotel.ParseTelemetryProfile(tt.value)
+			if !tt.wantErr {
+				if err != nil {
+					t.Fatalf("ParseTelemetryProfile(%q) error = %v", tt.value, err)
+				}
+				if got != tt.want {
+					t.Errorf("ParseTelemetryProfile(%q) = %q, want %q", tt.value, got, tt.want)
+				}
+				return
+			}
+
+			if got != infraotel.TelemetryProfileCurrent {
+				t.Errorf("ParseTelemetryProfile(%q) = %q, want zero-value current profile", tt.value, got)
+			}
+			var profileErr *infraotel.UnsupportedTelemetryProfileError
+			if !errors.As(err, &profileErr) {
+				t.Fatalf("ParseTelemetryProfile(%q) error = %T, want *UnsupportedTelemetryProfileError", tt.value, err)
+			}
+			if got := profileErr.Error(); got != "invalid telemetry profile (valid: minimal)" {
+				t.Errorf("UnsupportedTelemetryProfileError.Error() = %q", got)
+			}
+			if errors.Unwrap(profileErr) != nil {
+				t.Error("UnsupportedTelemetryProfileError unexpectedly wraps a cause")
+			}
+			if _, ok := any(profileErr).(interface{ ExitCode() int }); ok {
+				t.Error("UnsupportedTelemetryProfileError unexpectedly defines ExitCode")
+			}
+		})
+	}
+
+	if fields := reflect.TypeOf(infraotel.UnsupportedTelemetryProfileError{}).NumField(); fields != 0 {
+		t.Errorf("UnsupportedTelemetryProfileError has %d fields, want none", fields)
+	}
+}
 
 func TestNewTracerFromConfig_Empty(t *testing.T) {
 	t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "")

@@ -52,7 +52,7 @@ func (c *telemetryCollector) Export(ctx context.Context, request *collectorpb.Ex
 	}
 }
 
-func newTelemetryCollector(t *testing.T) (*telemetryCollector, string) {
+func newTelemetryCollector(t testing.TB) (*telemetryCollector, string) {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)

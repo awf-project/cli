@@ -76,6 +76,7 @@ Examples:
 	cmd.Flags().StringArrayVarP(&inputFlags, "input", "i", nil, "Override an input parameter (key=value)")
 	cmd.Flags().StringVarP(&outputMode, "output", "o", "silent", "Output mode: silent, streaming, buffered")
 	cmd.Flags().String("from", "current", "Step to resume from: current (default), previous, or <step-name>")
+	cmd.Flags().StringVar(&cfg.OtelProfile, "otel-profile", "", "OpenTelemetry telemetry profile")
 
 	return cmd
 }
@@ -238,7 +239,8 @@ func runResume(cmd *cobra.Command, cfg *Config, workflowID string, inputFlags []
 func buildResumeFacade(cmd *cobra.Command, cfg *Config, formatter *ui.Formatter) (ports.WorkflowFacade, func(), error) {
 	ctx := cmd.Context()
 	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+		var cleanup func()
+		return nil, cleanup, err
 	}
 
 	silentOutput := cfg.OutputFormat == ui.FormatJSON || cfg.OutputFormat == ui.FormatTable
@@ -249,7 +251,13 @@ func buildResumeFacade(cmd *cobra.Command, cfg *Config, formatter *ui.Formatter)
 	}
 	projectCfg, err := loadProjectConfig(logger)
 	if err != nil {
-		return nil, nil, fmt.Errorf("config error: %w", err)
+		var cleanup func()
+		return nil, cleanup, fmt.Errorf("config error: %w", err)
+	}
+	profile, err := resolveTelemetryProfile(cmd, cfg, projectCfg)
+	if err != nil {
+		var cleanup func()
+		return nil, cleanup, err
 	}
 
 	resources := &resumeResources{}
@@ -257,6 +265,7 @@ func buildResumeFacade(cmd *cobra.Command, cfg *Config, formatter *ui.Formatter)
 	tracer := resources.initTracer(ctx, logger, infraotel.TracerConfig{
 		Endpoint:    projectCfg.Telemetry.Exporter,
 		ServiceName: projectCfg.Telemetry.ServiceName,
+		Profile:     profile,
 	})
 	agentAliases, err := agents.LoadAliases(projectCfg)
 	if err != nil {

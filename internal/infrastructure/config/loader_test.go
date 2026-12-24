@@ -132,6 +132,58 @@ func TestYAMLConfigLoaderLoadsOpaqueProjectReference(t *testing.T) {
 	}
 }
 
+func TestYAMLConfigLoaderLoadsTelemetryProfile(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		profile string
+	}{
+		{
+			name: "absent",
+			content: `telemetry:
+  exporter: http://collector:4317
+  service_name: awf-test
+`,
+		},
+		{
+			name: "empty",
+			content: `telemetry:
+  exporter: http://collector:4317
+  service_name: awf-test
+  profile: ""
+`,
+		},
+		{
+			name: "minimal",
+			content: `telemetry:
+  exporter: http://collector:4317
+  service_name: awf-test
+  profile: minimal
+`,
+			profile: "minimal",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(tt.content), 0o600))
+
+			var warnings []string
+			loader := NewYAMLConfigLoader(path).WithWarningFunc(func(format string, args ...any) {
+				warnings = append(warnings, format)
+			})
+
+			cfg, err := loader.Load()
+			require.NoError(t, err)
+			assert.Equal(t, "http://collector:4317", cfg.Telemetry.Exporter)
+			assert.Equal(t, "awf-test", cfg.Telemetry.ServiceName)
+			assert.Equal(t, tt.profile, cfg.Telemetry.Profile)
+			assert.Empty(t, warnings)
+		})
+	}
+}
+
 func TestYAMLConfigLoader_Load_AllTypes(t *testing.T) {
 	path := filepath.Join(fixturesPath, "all-types.yaml")
 	loader := NewYAMLConfigLoader(path)
