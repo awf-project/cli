@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sort"
 	"strings"
@@ -33,6 +34,7 @@ import (
 	"go.opentelemetry.io/otel/codes"
 	collectorpb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
+	resourcepb "go.opentelemetry.io/proto/otlp/resource/v1"
 	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
 )
 
@@ -68,7 +70,7 @@ states:
   initial: work
   work:
     type: step
-    command: exit 3
+    command: printf %s structured-outcome-command-failure-canary >&2; exit 3
     on_success: done
   done:
     type: terminal
@@ -89,6 +91,63 @@ states:
   done:
     type: terminal
 `
+
+func BenchmarkRunTelemetryExportProfile(b *testing.B) {
+	collector, endpoint := newTelemetryCollector(b)
+	profiles := []struct {
+		name  string
+		value string
+	}{
+		{name: "current", value: ""},
+		{name: "minimal", value: "minimal"},
+	}
+	for _, profile := range profiles {
+		b.Run(profile.name, func(b *testing.B) {
+			b.StopTimer()
+			root := b.TempDir()
+			fixture := newTelemetryRunFixture(b, root, filepath.Join(root, "audit.jsonl"))
+			fixture.writeTelemetryConfig(b, endpoint)
+			fixture.writeWorkflow(b, "telemetry-correlation", correlationWorkflowSource)
+			b.ResetTimer()
+
+			for range b.N {
+				run, cleanup := fixture.prepareTelemetryRun(
+					b,
+					"--format=json",
+					"run",
+					"telemetry-correlation",
+					"--input=behavior=success",
+					"--otel-profile="+profile.value,
+					"--skip-plugins",
+				)
+				b.StartTimer()
+				output, err := run()
+				b.StopTimer()
+				cleanup()
+				if err != nil {
+					b.Fatalf("%s telemetry workflow failed: %v", profile.name, err)
+				}
+
+				var result struct {
+					WorkflowID string `json:"workflow_id"`
+					Status     string `json:"status"`
+				}
+				require.NoError(b, json.Unmarshal([]byte(output), &result), output)
+				require.NotEmpty(b, result.WorkflowID)
+				require.Equal(b, "completed", result.Status)
+				spans := receiveExportedSpans(b, collector)
+				matchingRoot := false
+				for _, span := range spans {
+					if span.name == "workflow.run" && span.attributes["workflow_id"] == result.WorkflowID {
+						matchingRoot = true
+						break
+					}
+				}
+				require.True(b, matchingRoot, "matching workflow export was not finalized")
+			}
+		})
+	}
+}
 
 type telemetryCorrelationFixture struct {
 	projectDir    string
@@ -114,15 +173,51 @@ type pluginEventRecord struct {
 }
 
 type exportedSpan struct {
+	resource          exportedResource
+	scope             exportedScope
 	name              string
+	attributeValues   []exportedKeyValue
 	attributes        map[string]string
 	integerAttributes map[string]int64
 	booleanAttributes map[string]bool
 	statusCode        codes.Code
 	statusDescription string
+	duration          time.Duration
+	events            []exportedSpanEvent
 	traceID           []byte
 	spanID            []byte
 	parentSpanID      []byte
+}
+
+type exportedResource struct {
+	attributes []exportedKeyValue
+}
+
+type exportedScope struct {
+	name       string
+	version    string
+	attributes []exportedKeyValue
+}
+
+type exportedSpanEvent struct {
+	name       string
+	attributes []exportedKeyValue
+}
+
+type exportedKeyValue struct {
+	key   string
+	value exportedValue
+}
+
+type exportedValue struct {
+	typeName     string
+	stringValue  string
+	boolValue    bool
+	intValue     int64
+	doubleValue  float64
+	bytesValue   []byte
+	arrayValue   []exportedValue
+	keyValueList []exportedKeyValue
 }
 
 type agentUsageResponse struct {
@@ -203,6 +298,9 @@ func testMeasuredAgentUsageTelemetry(t *testing.T) {
 		"tokens_total": 17, "tokens_used": 17,
 	}, boolPointer(false))
 	assertAgentSpanCanariesAbsent(t, spans, []string{promptCanary, completion, apiKeyCanary, providerCanary})
+	assertSuccessfulMinimalAgentTelemetry(t, fixture, spans, map[string]string{
+		"prompt": promptCanary, "completion": completion, "API key": apiKeyCanary, "provider error": providerCanary,
+	})
 }
 
 func testEstimatedAgentUsageTelemetry(t *testing.T) {
@@ -223,8 +321,10 @@ func testEstimatedAgentUsageTelemetry(t *testing.T) {
 		"estimated-agent-usage", stepName, promptCanary,
 	))
 
-	_, err := fixture.execute(t, "--format=json", "run", "estimated-agent-usage")
-	require.NoError(t, err, "estimated usage workflow execution failed")
+	_, err := fixture.execute(t, "--format=json", "run", "estimated-agent-usage", "--otel-profile=minimal")
+	if err != nil {
+		t.Fatal("estimated usage workflow execution failed")
+	}
 	spans := receiveExportedSpans(t, collector)
 	assertSuccessfulAgentUsageWorkflow(t, fixture, map[string]string{stepName: completion})
 	assert.Equal(t, []string{"auth", "execute"}, readInvocationLines(t, invocations))
@@ -234,6 +334,9 @@ func testEstimatedAgentUsageTelemetry(t *testing.T) {
 	}, boolPointer(true))
 	assertAgentUsageAttributesAbsent(t, span, "tokens_input", "tokens_cached_input")
 	assertAgentSpanCanariesAbsent(t, spans, []string{promptCanary, completion, apiKeyCanary, providerCanary})
+	assertSuccessfulMinimalAgentTelemetry(t, fixture, spans, map[string]string{
+		"prompt": promptCanary, "completion": completion, "API key": apiKeyCanary, "provider error": providerCanary,
+	})
 }
 
 func testMissingAgentUsageTelemetry(t *testing.T) {
@@ -258,6 +361,9 @@ func testMissingAgentUsageTelemetry(t *testing.T) {
 	assertAgentUsageAttributesAbsent(t, span,
 		"tokens_input", "tokens_cached_input", "tokens_output", "tokens_total", "tokens_used", "tokens_estimated")
 	assertAgentSpanCanariesAbsent(t, spans, []string{promptCanary, completion, apiKeyCanary, providerCanary})
+	assertSuccessfulMinimalAgentTelemetry(t, fixture, spans, map[string]string{
+		"prompt": promptCanary, "completion": completion, "API key": apiKeyCanary, "provider error": providerCanary,
+	})
 }
 
 func testConcurrentAgentUsageTelemetry(t *testing.T) {
@@ -312,6 +418,26 @@ func testConcurrentAgentUsageTelemetry(t *testing.T) {
 	assertAgentSpanCanariesAbsent(t, spans, []string{
 		firstPrompt, secondPrompt, firstCompletion, secondCompletion, apiKeyCanary, providerCanary,
 	})
+	assertSuccessfulMinimalAgentTelemetry(t, fixture, spans, map[string]string{
+		"first prompt": firstPrompt, "second prompt": secondPrompt,
+		"first completion": firstCompletion, "second completion": secondCompletion,
+		"API key": apiKeyCanary, "provider error": providerCanary,
+	})
+}
+
+func assertSuccessfulMinimalAgentTelemetry(
+	t *testing.T,
+	fixture telemetryCorrelationFixture,
+	spans []exportedSpan,
+	canaries map[string]string,
+) {
+	t.Helper()
+	audits := fixture.readAudits(t)
+	tuple := tupleFromStartedAudit(t, audits)
+	root := assertMinimalSpanCorrelation(t, spans, tuple, "agent.call")
+	assertMinimalRootSpanOutcome(t, root, workflow.WorkflowOutcomeSuccess, codes.Unset)
+	assertMinimalErrorClassificationAbsent(t, root)
+	assertMinimalTelemetryProjection(t, spans, canaries)
 }
 
 func newChatCompletionsFixture(
@@ -400,9 +526,13 @@ func (fixture *chatCompletionsFixture) assertRequests(
 	fixture.mu.Lock()
 	defer fixture.mu.Unlock()
 	assert.True(t, fixture.authorizationValid, "provider request contract was not satisfied")
-	assert.Equal(t, wantRequests, fixture.requests)
+	if !reflect.DeepEqual(wantRequests, fixture.requests) {
+		t.Error("provider request counts mismatch")
+	}
 	for model, wantPrompt := range wantPrompts {
-		assert.True(t, fixture.prompts[model] == wantPrompt, "provider prompt mismatch for model %q", model)
+		if fixture.prompts[model] != wantPrompt {
+			t.Error("provider prompt mismatch")
+		}
 	}
 }
 
@@ -416,8 +546,10 @@ func runAgentUsageWorkflow(
 	collector, endpoint := newTelemetryCollector(t)
 	fixture.writeTelemetryConfig(t, endpoint)
 	fixture.writeWorkflow(t, name, source)
-	_, err := fixture.execute(t, "--format=json", "run", name)
-	require.NoError(t, err, "agent usage workflow %q execution failed", name)
+	_, err := fixture.execute(t, "--format=json", "run", name, "--otel-profile=minimal")
+	if err != nil {
+		t.Fatal("agent usage workflow execution failed")
+	}
 	return fixture, receiveExportedSpans(t, collector)
 }
 
@@ -612,20 +744,20 @@ func assertAgentUsageAttributesAbsent(t *testing.T, span exportedSpan, names ...
 
 func assertAgentSpanCanariesAbsent(t *testing.T, spans []exportedSpan, canaries []string) {
 	t.Helper()
-	for canaryIndex, canary := range canaries {
+	for _, canary := range canaries {
 		for _, span := range spans {
-			for key, value := range span.attributes {
+			for _, value := range span.attributes {
 				if strings.Contains(value, canary) {
-					t.Errorf("scenario canary %d leaked in span %q attribute %q", canaryIndex, span.name, key)
+					t.Error("agent span attribute value channel contains sensitive marker")
 				}
 			}
 			for _, key := range agentSpanAttributeKeys(span) {
 				if strings.Contains(key, canary) {
-					t.Errorf("scenario canary %d leaked in span %q attribute key", canaryIndex, span.name)
+					t.Error("agent span attribute key channel contains sensitive marker")
 				}
 			}
 			if strings.Contains(span.statusDescription, canary) {
-				t.Errorf("scenario canary %d leaked in span %q status description", canaryIndex, span.name)
+				t.Error("agent span status description channel contains sensitive marker")
 			}
 		}
 	}
@@ -693,16 +825,25 @@ func TestRunAndResumeCorrelateAttemptsAcrossTelemetryChannels(t *testing.T) {
 	assertPluginCorrelation(t, evidence.plugins, root, resumed)
 	assertTerminalPluginOutcome(t, evidence.plugins, root, workflow.EventWorkflowFailed, workflow.WorkflowOutcomeFailure)
 	assertTerminalPluginOutcome(t, evidence.plugins, resumed, workflow.EventWorkflowCompleted, workflow.WorkflowOutcomeSuccess)
-	failedRoot := assertSpanCorrelation(t, evidence.rootSpans, root, "step.work")
-	assertRootSpanOutcome(t, failedRoot, workflow.WorkflowOutcomeFailure, codes.Error)
-	succeededRoot := assertSpanCorrelation(t, evidence.resumeSpans, resumed, "step.work")
-	assertRootSpanOutcome(t, succeededRoot, workflow.WorkflowOutcomeSuccess, codes.Unset)
+	failedRoot := assertMinimalSpanCorrelation(t, evidence.rootSpans, root, "shell.execute")
+	assertMinimalRootSpanOutcome(t, failedRoot, workflow.WorkflowOutcomeFailure, codes.Error)
+	assertMinimalErrorClassification(t, failedRoot, "EXECUTION.COMMAND.FAILED", "EXECUTION")
+	succeededRoot := assertMinimalSpanCorrelation(t, evidence.resumeSpans, resumed, "shell.execute")
+	assertMinimalRootSpanOutcome(t, succeededRoot, workflow.WorkflowOutcomeSuccess, codes.Unset)
+	assertMinimalErrorClassificationAbsent(t, succeededRoot)
 	assertHistoryCorrelation(t, evidence.history, root, resumed)
 	assertProjectReferenceAcrossOutputs(t, projectReference, evidence.audits, evidence.plugins,
 		append(evidence.rootSpans, evidence.resumeSpans...))
 
 	diagnostics, err := readSignalDiagnosticArtifacts(fixture.auditPath, fixture.pluginLog)
 	require.NoError(t, err)
+	canaries := map[string]string{
+		"argument":       "structured-outcome-input-canary",
+		"command output": "structured-outcome-command-output-canary",
+		"environment":    "structured-outcome-env-canary",
+		"raw failure":    "structured-outcome-command-failure-canary",
+	}
+	assertMinimalTelemetryProjection(t, append(evidence.rootSpans, evidence.resumeSpans...), canaries)
 	for _, canary := range []string{
 		"structured-outcome-input-canary",
 		"structured-outcome-command-output-canary",
@@ -740,8 +881,14 @@ func TestRunCancellationReportsConsistentOutcomeAcrossTelemetryChannels(t *testi
 	assertPluginCorrelation(t, plugins, tuple)
 	assertTerminalPluginOutcome(t, plugins, tuple, workflow.EventWorkflowFailed, workflow.WorkflowOutcomeCancellation)
 	spans := receiveExportedSpans(t, collector)
-	root := assertRootSpanCorrelation(t, spans, tuple)
-	assertRootSpanOutcome(t, root, workflow.WorkflowOutcomeCancellation, codes.Unset)
+	root := assertMinimalRootSpanCorrelation(t, spans, tuple)
+	assertMinimalRootSpanOutcome(t, root, workflow.WorkflowOutcomeCancellation, codes.Unset)
+	assertMinimalErrorClassificationAbsent(t, root)
+	canaries := map[string]string{
+		"argument": inputCanary, "environment": envCanary,
+		"response": responseCanary, "raw error": errorCanary,
+	}
+	assertMinimalTelemetryProjection(t, spans, canaries)
 
 	diagnostics, err := readSignalDiagnosticArtifacts(fixture.auditPath, fixture.pluginLog, fixture.storageDir)
 	require.NoError(t, err)
@@ -820,7 +967,7 @@ func (fixture telemetryCorrelationFixture) interruptBlockedRun(
 	binary := buildTelemetryCorrelationAWF(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	t.Cleanup(cancel)
-	cmd := fixture.binaryCommand(ctx, binary, "run", "signal", "--input=payload="+inputCanary)
+	cmd := fixture.binaryCommand(ctx, binary, "run", "signal", "--input=payload="+inputCanary, "--otel-profile=minimal")
 	cmd.Env = append(cmd.Env, "STRUCTURED_OUTCOME_SECRET="+envCanary)
 	var output synchronizedBuffer
 	cmd.Stdout = &output
@@ -851,15 +998,15 @@ func (fixture telemetryCorrelationFixture) interruptBlockedRun(
 	select {
 	case <-operation.started:
 	case <-time.After(10 * time.Second):
-		t.Fatalf("HTTP operation did not start before the signal deadline; output: %s", output.String())
+		t.Fatal("HTTP operation did not start before the signal deadline")
 	}
-	assert.Equal(t, inputCanary, <-operation.body)
-	assert.Equal(t, envCanary, <-operation.header)
+	assert.True(t, inputCanary == <-operation.body, "HTTP operation body did not preserve the requested input")
+	assert.True(t, envCanary == <-operation.header, "HTTP operation header did not preserve the requested environment value")
 	require.NoError(t, cmd.Process.Signal(os.Interrupt))
 	waitErr := cmd.Wait()
 	var exitErr *exec.ExitError
-	require.ErrorAs(t, waitErr, &exitErr, "output: %s", output.String())
-	assert.Equal(t, 3, exitErr.ExitCode(), "output: %s", output.String())
+	require.ErrorAs(t, waitErr, &exitErr, "SIGINT did not return an exit error")
+	assert.Equal(t, 3, exitErr.ExitCode(), "SIGINT returned the wrong exit code")
 	select {
 	case <-operation.stopped:
 	case <-time.After(2 * time.Second):
@@ -1490,36 +1637,54 @@ states:
 }
 
 func TestCorrelationIdentifiersExcludeSensitiveValues(t *testing.T) {
-	fixture := newTelemetryCorrelationFixture(t)
-	collector, endpoint := newTelemetryCollector(t)
-	fixture.writeTelemetryConfig(t, endpoint)
-	counter := filepath.Join(t.TempDir(), "attempt-counter")
-	canaries := runConfidentialityWorkflow(t, fixture, counter)
-	checkpoint := fixture.loadOnlyCheckpoint(t)
-	history := fixture.readHistory(t, checkpoint.WorkflowID)
-	plugins := fixture.readPluginEvents(t, 6)
-	audits := fixture.readAudits(t)
-	spans := receiveExportedSpans(t, collector)
+	assertDecoderCoversEveryOTLPValueType(t)
+	for index := range 5 {
+		t.Run(fmt.Sprintf("isolated_root_%d", index+1), func(t *testing.T) {
+			root := t.TempDir()
+			fixture := newTelemetryCorrelationFixtureAt(t, root, filepath.Join(root, "audit.jsonl"))
+			collector, endpoint := newTelemetryCollector(t)
+			fixture.writeTelemetryConfig(t, endpoint)
+			counter := filepath.Join(root, "attempt-counter")
+			canaries := runConfidentialityWorkflow(t, fixture, counter, index)
+			checkpoint := fixture.loadOnlyCheckpoint(t)
+			history := fixture.readHistory(t, checkpoint.WorkflowID)
+			plugins := fixture.readPluginEvents(t, 6)
+			audits := fixture.readAudits(t)
+			spans := receiveExportedSpans(t, collector)
 
-	assertOpaqueIdentifiers(t, checkpoint, history, plugins, audits, spans, canaries)
-	assertCorrelationOrdinalsAndCanaries(t, plugins, spans, canaries)
+			assertOpaqueIdentifiers(t, checkpoint, history, plugins, audits, spans, canaries)
+			assertCorrelationOrdinalsAndCanaries(t, plugins, spans, canaries)
+			assertMinimalTelemetryProjection(t, spans, canaries)
+			tuple := tupleFromStartedAudit(t, audits)
+			rootSpan := assertMinimalRootSpanCorrelation(t, spans, tuple)
+			assertMinimalRootSpanOutcome(t, rootSpan, workflow.WorkflowOutcomeSuccess, codes.Unset)
+			assertMinimalErrorClassificationAbsent(t, rootSpan)
+		})
+	}
 }
 
-func runConfidentialityWorkflow(t *testing.T, fixture telemetryCorrelationFixture, counter string) map[string]string {
+func runConfidentialityWorkflow(
+	t *testing.T,
+	fixture telemetryCorrelationFixture,
+	counter string,
+	markerIndex int,
+) map[string]string {
 	t.Helper()
-	const (
-		ordinaryCanary   = "ordinary-input-correlation-canary"
-		credentialCanary = "credential-correlation-canary"
-		promptCanary     = "prompt-correlation-canary"
-		commandCanary    = "command-text-correlation-canary"
-		stdoutCanary     = "stdout-correlation-canary"
-		stderrCanary     = "stderr-correlation-canary"
-	)
+	suffix := fmt.Sprintf("-%d", markerIndex)
+	ordinaryCanary := "argument-correlation-canary" + suffix
+	credentialCanary := "api-key-correlation-canary" + suffix
+	promptCanary := "prompt-correlation-canary" + suffix
+	commandCanary := "command-text-correlation-canary" + suffix
+	stdoutCanary := "completion-output-correlation-canary" + suffix
+	stderrCanary := "raw-error-correlation-canary" + suffix
+	accountCanary := "account-correlation-canary" + suffix
 	canaries := map[string]string{
-		"ordinary input": ordinaryCanary, "credential": credentialCanary, "prompt": promptCanary,
-		"command text": commandCanary, "stdout": stdoutCanary, "stderr": stderrCanary,
+		"argument": ordinaryCanary, "API key": credentialCanary, "prompt": promptCanary,
+		"command text": commandCanary, "completion/output": stdoutCanary,
+		"raw error": stderrCanary, "account": accountCanary,
 	}
 	t.Setenv("API_KEY", credentialCanary)
+	t.Setenv("OTEL_RESOURCE_ATTRIBUTES", "account.id="+accountCanary)
 	fixture.writeWorkflow(t, "telemetry-confidentiality", fmt.Sprintf(`name: telemetry-confidentiality
 version: "1.0.0"
 inputs:
@@ -1557,6 +1722,7 @@ states:
 	_, runErr := fixture.execute(t,
 		"run", "telemetry-confidentiality",
 		"--input=ordinary="+ordinaryCanary,
+		"--otel-profile=minimal",
 	)
 	if runErr != nil {
 		t.Fatalf("public command failed with %T", runErr)
@@ -1660,6 +1826,25 @@ func newTelemetryCorrelationFixture(t *testing.T) telemetryCorrelationFixture {
 	return newTelemetryCorrelationFixtureAt(t, root, filepath.Join(root, "audit.jsonl"))
 }
 
+func newTelemetryRunFixture(t testing.TB, root, auditPath string) telemetryCorrelationFixture {
+	t.Helper()
+	projectDir := filepath.Join(root, "project")
+	storageDir := filepath.Join(root, "storage")
+	workflowsDir := filepath.Join(projectDir, ".awf", "workflows")
+	require.NoError(t, os.MkdirAll(workflowsDir, 0o700))
+	return telemetryCorrelationFixture{
+		projectDir:    projectDir,
+		storageDir:    storageDir,
+		configPath:    filepath.Join(projectDir, ".awf", "config.yaml"),
+		auditPath:     auditPath,
+		pluginLog:     filepath.Join(projectDir, ".awf", "logs", "event-logger.log"),
+		workflowsDir:  workflowsDir,
+		pluginsDir:    filepath.Join(root, "plugins"),
+		xdgDataHome:   filepath.Join(root, "xdg-data"),
+		xdgConfigHome: filepath.Join(root, "xdg-config"),
+	}
+}
+
 func buildTelemetryCorrelationAWF(t *testing.T) string {
 	t.Helper()
 	workingDirectory, err := os.Getwd()
@@ -1675,18 +1860,14 @@ func buildTelemetryCorrelationAWF(t *testing.T) string {
 
 func newTelemetryCorrelationFixtureAt(t *testing.T, root, auditPath string) telemetryCorrelationFixture {
 	t.Helper()
-	projectDir := filepath.Join(root, "project")
-	pluginsDir := filepath.Join(root, "plugins")
-	storageDir := filepath.Join(root, "storage")
-	workflowsDir := filepath.Join(projectDir, ".awf", "workflows")
-	require.NoError(t, os.MkdirAll(workflowsDir, 0o700))
+	fixture := newTelemetryRunFixture(t, root, auditPath)
 
 	originalDir, err := os.Getwd()
 	require.NoError(t, err)
 	defer func() { require.NoError(t, os.Chdir(originalDir)) }()
 	// buildPlugin resolves example sources relative to tests/integration.
 	require.NoError(t, os.Chdir(filepath.Dir(originalDir)))
-	buildPlugin(t, pluginsDir, "awf-plugin-event-logger", "awf-plugin-event-logger")
+	buildPlugin(t, fixture.pluginsDir, "awf-plugin-event-logger", "awf-plugin-event-logger")
 	manifest, err := os.ReadFile(filepath.Join("..", "..", "examples", "plugins", "awf-plugin-event-logger", "plugin.yaml"))
 	require.NoError(t, err)
 	manifestSource := string(manifest)
@@ -1694,33 +1875,21 @@ func newTelemetryCorrelationFixtureAt(t *testing.T, root, auditPath string) tele
 	manifestSource = strings.Replace(manifestSource, "    - \"workflow.*\"\n", explicitWorkflowSubscriptions, 1)
 	require.NotContains(t, manifestSource, "workflow.*")
 	require.Contains(t, manifestSource, "step.*")
-	manifestPath := filepath.Join(pluginsDir, "awf-plugin-event-logger", "plugin.yaml")
+	manifestPath := filepath.Join(fixture.pluginsDir, "awf-plugin-event-logger", "plugin.yaml")
 	require.NoError(t, os.WriteFile(manifestPath, []byte(manifestSource), 0o600)) //nolint:gosec // G703: fixed plugin path under t.TempDir().
-	pluginState := pluginmgr.NewJSONPluginStateStore(pluginmgr.PluginStateDirectory(storageDir))
+	pluginState := pluginmgr.NewJSONPluginStateStore(pluginmgr.PluginStateDirectory(fixture.storageDir))
 	require.NoError(t, pluginState.SetEnabled(context.Background(), "event-logger", true))
 	require.NoError(t, pluginState.Save(context.Background()))
-
-	fixture := telemetryCorrelationFixture{
-		projectDir:    projectDir,
-		storageDir:    storageDir,
-		configPath:    filepath.Join(projectDir, ".awf", "config.yaml"),
-		auditPath:     auditPath,
-		pluginLog:     filepath.Join(projectDir, ".awf", "logs", "event-logger.log"),
-		workflowsDir:  workflowsDir,
-		pluginsDir:    pluginsDir,
-		xdgDataHome:   filepath.Join(root, "xdg-data"),
-		xdgConfigHome: filepath.Join(root, "xdg-config"),
-	}
 	return fixture
 }
 
-func (f telemetryCorrelationFixture) writeTelemetryConfig(t *testing.T, endpoint string) {
+func (f telemetryCorrelationFixture) writeTelemetryConfig(t testing.TB, endpoint string) {
 	t.Helper()
 	f.writeTelemetryConfigWithOptionalProjectReference(t, endpoint, nil)
 }
 
 func (f telemetryCorrelationFixture) writeTelemetryConfigWithProjectReference(
-	t *testing.T,
+	t testing.TB,
 	endpoint string,
 	projectReference string,
 ) {
@@ -1729,7 +1898,7 @@ func (f telemetryCorrelationFixture) writeTelemetryConfigWithProjectReference(
 }
 
 func (f telemetryCorrelationFixture) writeTelemetryConfigWithOptionalProjectReference(
-	t *testing.T,
+	t testing.TB,
 	endpoint string,
 	projectReference *string,
 ) {
@@ -1749,7 +1918,7 @@ func (f telemetryCorrelationFixture) writeTelemetryConfigWithOptionalProjectRefe
 	require.NoError(t, os.WriteFile(f.configPath, []byte(content.String()), 0o600))
 }
 
-func (f telemetryCorrelationFixture) writeWorkflow(t *testing.T, name, source string) {
+func (f telemetryCorrelationFixture) writeWorkflow(t testing.TB, name, source string) {
 	t.Helper()
 	path := filepath.Join(f.projectDir, ".awf", "workflows", name+".yaml")
 	require.NoError(t, os.WriteFile(path, []byte(source), 0o600))
@@ -1757,28 +1926,66 @@ func (f telemetryCorrelationFixture) writeWorkflow(t *testing.T, name, source st
 
 func (f telemetryCorrelationFixture) execute(t *testing.T, args ...string) (string, error) {
 	t.Helper()
+	run, cleanup := f.prepareTelemetryRun(t, args...)
+	defer cleanup()
+	return run()
+}
+
+func (f telemetryCorrelationFixture) prepareTelemetryRun(
+	t testing.TB,
+	args ...string,
+) (run func() (string, error), cleanup func()) {
+	t.Helper()
 	originalDir, err := os.Getwd()
 	require.NoError(t, err)
 	require.NoError(t, os.Chdir(f.projectDir))
-	defer func() { require.NoError(t, os.Chdir(originalDir)) }()
-	t.Setenv("XDG_DATA_HOME", f.xdgDataHome)
-	t.Setenv("XDG_CONFIG_HOME", f.xdgConfigHome)
-	t.Setenv("AWF_CONFIG_PATH", f.configPath)
-	t.Setenv("AWF_WORKFLOWS_PATH", f.workflowsDir)
-	t.Setenv("AWF_PLUGINS_PATH", f.pluginsDir)
-	t.Setenv("AWF_AUDIT_LOG", f.auditPath)
-	t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "")
-	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
-	t.Setenv("OTEL_SERVICE_NAME", "")
+
+	environment := map[string]string{
+		"XDG_DATA_HOME":                      f.xdgDataHome,
+		"XDG_CONFIG_HOME":                    f.xdgConfigHome,
+		"AWF_CONFIG_PATH":                    f.configPath,
+		"AWF_WORKFLOWS_PATH":                 f.workflowsDir,
+		"AWF_PLUGINS_PATH":                   f.pluginsDir,
+		"AWF_AUDIT_LOG":                      f.auditPath,
+		"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT": "",
+		"OTEL_EXPORTER_OTLP_ENDPOINT":        "",
+		"OTEL_SERVICE_NAME":                  "",
+	}
+	type priorEnvironment struct {
+		value string
+		set   bool
+	}
+	previous := make(map[string]priorEnvironment, len(environment))
+	for key, value := range environment {
+		prior, set := os.LookupEnv(key)
+		previous[key] = priorEnvironment{value: prior, set: set}
+		require.NoError(t, os.Setenv(key, value))
+	}
+
 	cmd := cli.NewRootCommand()
 	var output strings.Builder
 	cmd.SetOut(&output)
 	cmd.SetErr(&output)
 	cmd.SetArgs(append([]string{"--storage", f.storageDir, "--no-color"}, args...))
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	executeErr := cmd.ExecuteContext(ctx)
-	return output.String(), executeErr
+	var once sync.Once
+	var executeErr error
+	run = func() (string, error) {
+		once.Do(func() { executeErr = cmd.ExecuteContext(ctx) })
+		return output.String(), executeErr
+	}
+	cleanup = func() {
+		cancel()
+		for key, prior := range previous {
+			if prior.set {
+				require.NoError(t, os.Setenv(key, prior.value))
+			} else {
+				require.NoError(t, os.Unsetenv(key))
+			}
+		}
+		require.NoError(t, os.Chdir(originalDir))
+	}
+	return run, cleanup
 }
 
 func (f telemetryCorrelationFixture) binaryCommand(ctx context.Context, binary string, args ...string) *exec.Cmd {
@@ -1815,12 +2022,12 @@ func (f telemetryCorrelationFixture) runFailedThenResumeWithConfigMutation(
 	runCtx, cancelRun := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancelRun()
 	runCommand := f.binaryCommand(runCtx, binary, "run", "telemetry-correlation",
-		"--input=sensitive=structured-outcome-input-canary")
+		"--input=sensitive=structured-outcome-input-canary", "--otel-profile=minimal")
 	runCommand.Env = append(runCommand.Env, "STRUCTURED_OUTCOME_SECRET=structured-outcome-env-canary")
 	runOutput, runErr := runCommand.CombinedOutput()
 	var runExitErr *exec.ExitError
-	require.ErrorAs(t, runErr, &runExitErr, string(runOutput))
-	require.Equal(t, 3, runExitErr.ExitCode(), string(runOutput))
+	require.ErrorAs(t, runErr, &runExitErr, "intentional command failure did not return an exit error")
+	require.Equal(t, 3, runExitErr.ExitCode(), "intentional command failure returned the wrong exit code")
 	rootState := f.loadOnlyCheckpoint(t)
 	rootSpans := receiveExportedSpans(t, collector)
 	require.Len(t, f.readAudits(t), 2)
@@ -1832,11 +2039,13 @@ func (f telemetryCorrelationFixture) runFailedThenResumeWithConfigMutation(
 	resumeCtx, cancelResume := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancelResume()
 	resumeCommand := f.binaryCommand(resumeCtx, binary, "--format=json", "resume", rootState.WorkflowID,
-		"--input=sensitive=structured-outcome-input-canary")
+		"--input=sensitive=structured-outcome-input-canary", "--otel-profile=minimal")
 	resumeCommand.Env = append(resumeCommand.Env, "STRUCTURED_OUTCOME_SECRET=structured-outcome-env-canary")
 	resumeOutput, resumeErr := resumeCommand.CombinedOutput()
-	require.NoError(t, resumeErr, string(resumeOutput))
-	require.Equal(t, 0, resumeCommand.ProcessState.ExitCode(), string(resumeOutput))
+	if resumeErr != nil {
+		t.Fatal("resumed command failed")
+	}
+	require.Equal(t, 0, resumeCommand.ProcessState.ExitCode(), "resumed command returned the wrong exit code")
 	resumeState := f.loadCheckpoint(t, rootState.WorkflowID)
 	resumeSpans := receiveExportedSpans(t, collector)
 	return runResumeEvidence{
@@ -1933,7 +2142,7 @@ func parsePluginEventLog(path string) ([]pluginEventRecord, error) {
 	return records, nil
 }
 
-func receiveExportedSpans(t *testing.T, collector *telemetryCollector) []exportedSpan {
+func receiveExportedSpans(t testing.TB, collector *telemetryCollector) []exportedSpan {
 	t.Helper()
 	var request *collectorpb.ExportTraceServiceRequest
 	select {
@@ -1941,6 +2150,12 @@ func receiveExportedSpans(t *testing.T, collector *telemetryCollector) []exporte
 	case <-time.After(2 * time.Second):
 		t.Fatal("telemetry export was not flushed before command return")
 	}
+	spans := decodeExportedSpans(request)
+	require.NotEmpty(t, spans)
+	return spans
+}
+
+func decodeExportedSpans(request *collectorpb.ExportTraceServiceRequest) []exportedSpan {
 	var spans []exportedSpan
 	for _, resource := range request.ResourceSpans {
 		for _, scope := range resource.ScopeSpans {
@@ -1949,26 +2164,267 @@ func receiveExportedSpans(t *testing.T, collector *telemetryCollector) []exporte
 				integerAttributes := make(map[string]int64, len(span.Attributes))
 				booleanAttributes := make(map[string]bool, len(span.Attributes))
 				for _, attribute := range span.Attributes {
-					switch value := attribute.Value.Value.(type) {
-					case *commonpb.AnyValue_StringValue:
-						attributes[attribute.Key] = value.StringValue
-					case *commonpb.AnyValue_IntValue:
-						integerAttributes[attribute.Key] = value.IntValue
-					case *commonpb.AnyValue_BoolValue:
-						booleanAttributes[attribute.Key] = value.BoolValue
+					value := decodeExportedValue(attribute.Value)
+					switch value.typeName {
+					case "string":
+						attributes[attribute.Key] = value.stringValue
+					case "int":
+						integerAttributes[attribute.Key] = value.intValue
+					case "bool":
+						booleanAttributes[attribute.Key] = value.boolValue
 					}
 				}
+				events := make([]exportedSpanEvent, 0, len(span.Events))
+				for _, event := range span.Events {
+					events = append(events, exportedSpanEvent{
+						name: event.Name, attributes: decodeExportedKeyValues(event.Attributes),
+					})
+				}
 				spans = append(spans, exportedSpan{
-					name: span.Name, attributes: attributes, integerAttributes: integerAttributes,
+					resource: exportedResource{attributes: decodeExportedKeyValues(resource.GetResource().GetAttributes())},
+					scope: exportedScope{
+						name: scope.GetScope().GetName(), version: scope.GetScope().GetVersion(),
+						attributes: decodeExportedKeyValues(scope.GetScope().GetAttributes()),
+					},
+					name: span.Name, attributeValues: decodeExportedKeyValues(span.Attributes),
+					attributes: attributes, integerAttributes: integerAttributes,
 					booleanAttributes: booleanAttributes,
 					statusCode:        otelStatusCode(span.Status), statusDescription: span.GetStatus().GetMessage(),
+					duration: time.Duration(span.EndTimeUnixNano - span.StartTimeUnixNano), events: events,
 					traceID: span.TraceId, spanID: span.SpanId, parentSpanID: span.ParentSpanId,
 				})
 			}
 		}
 	}
-	require.NotEmpty(t, spans)
 	return spans
+}
+
+func decodeExportedValue(value *commonpb.AnyValue) exportedValue {
+	if value == nil {
+		return exportedValue{typeName: "unset"}
+	}
+	switch typed := value.Value.(type) {
+	case *commonpb.AnyValue_StringValue:
+		return exportedValue{typeName: "string", stringValue: typed.StringValue}
+	case *commonpb.AnyValue_BoolValue:
+		return exportedValue{typeName: "bool", boolValue: typed.BoolValue}
+	case *commonpb.AnyValue_IntValue:
+		return exportedValue{typeName: "int", intValue: typed.IntValue}
+	case *commonpb.AnyValue_DoubleValue:
+		return exportedValue{typeName: "double", doubleValue: typed.DoubleValue}
+	case *commonpb.AnyValue_BytesValue:
+		return exportedValue{typeName: "bytes", bytesValue: append([]byte(nil), typed.BytesValue...)}
+	case *commonpb.AnyValue_ArrayValue:
+		values := make([]exportedValue, 0, len(typed.ArrayValue.GetValues()))
+		for _, item := range typed.ArrayValue.GetValues() {
+			values = append(values, decodeExportedValue(item))
+		}
+		return exportedValue{typeName: "array", arrayValue: values}
+	case *commonpb.AnyValue_KvlistValue:
+		return exportedValue{
+			typeName: "key_value_list", keyValueList: decodeExportedKeyValues(typed.KvlistValue.GetValues()),
+		}
+	default:
+		return exportedValue{typeName: "unset"}
+	}
+}
+
+func decodeExportedKeyValues(values []*commonpb.KeyValue) []exportedKeyValue {
+	decoded := make([]exportedKeyValue, 0, len(values))
+	for _, value := range values {
+		decoded = append(decoded, exportedKeyValue{key: value.GetKey(), value: decodeExportedValue(value.GetValue())})
+	}
+	return decoded
+}
+
+func assertDecoderCoversEveryOTLPValueType(t *testing.T) {
+	t.Helper()
+	resourceValues := syntheticOTLPValues("resource")
+	scopeValues := syntheticOTLPValues("scope")
+	spanValues := syntheticOTLPValues("span")
+	eventValues := syntheticOTLPValues("event")
+	request := &collectorpb.ExportTraceServiceRequest{ResourceSpans: []*tracepb.ResourceSpans{{
+		Resource: &resourcepb.Resource{Attributes: resourceValues},
+		ScopeSpans: []*tracepb.ScopeSpans{{
+			Scope: &commonpb.InstrumentationScope{Name: "decoder-scope", Attributes: scopeValues},
+			Spans: []*tracepb.Span{{
+				Name: "decoder-span", Attributes: spanValues,
+				StartTimeUnixNano: 1, EndTimeUnixNano: 2,
+				Events: []*tracepb.Span_Event{{Name: "decoder-event", Attributes: eventValues}},
+			}},
+		}},
+	}}}
+	spans := decodeExportedSpans(request)
+	if len(spans) != 1 {
+		t.Fatal("OTLP decoder span count mismatch")
+	}
+	assertDecodedValueTypes(t, "resource", spans[0].resource.attributes)
+	assertDecodedValueTypes(t, "scope", spans[0].scope.attributes)
+	assertDecodedValueTypes(t, "span", spans[0].attributeValues)
+	if len(spans[0].events) != 1 {
+		t.Fatal("OTLP decoder event count mismatch")
+	}
+	assertDecodedValueTypes(t, "event", spans[0].events[0].attributes)
+}
+
+func syntheticOTLPValues(prefix string) []*commonpb.KeyValue {
+	stringValue := func(value string) *commonpb.AnyValue {
+		return &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: value}}
+	}
+	return []*commonpb.KeyValue{
+		{Key: prefix + ".string", Value: stringValue(prefix + "-string")},
+		{Key: prefix + ".bool", Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_BoolValue{BoolValue: true}}},
+		{Key: prefix + ".int", Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_IntValue{IntValue: 7}}},
+		{Key: prefix + ".double", Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_DoubleValue{DoubleValue: 1.5}}},
+		{Key: prefix + ".bytes", Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_BytesValue{BytesValue: []byte(prefix + "-bytes")}}},
+		{Key: prefix + ".array", Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_ArrayValue{ArrayValue: &commonpb.ArrayValue{
+			Values: []*commonpb.AnyValue{stringValue(prefix + "-array")},
+		}}}},
+		{Key: prefix + ".key_value_list", Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_KvlistValue{KvlistValue: &commonpb.KeyValueList{
+			Values: []*commonpb.KeyValue{{Key: "nested", Value: stringValue(prefix + "-nested")}},
+		}}}},
+	}
+}
+
+func assertDecodedValueTypes(t *testing.T, channel string, values []exportedKeyValue) {
+	t.Helper()
+	if len(values) != 7 {
+		t.Fatalf("OTLP decoder %s value count mismatch", channel)
+	}
+	want := map[string]bool{
+		"string": true, "bool": true, "int": true, "double": true,
+		"bytes": true, "array": true, "key_value_list": true,
+	}
+	for _, value := range values {
+		if !want[value.value.typeName] {
+			t.Fatalf("OTLP decoder %s value type mismatch", channel)
+		}
+		delete(want, value.value.typeName)
+	}
+	if len(want) != 0 {
+		t.Fatalf("OTLP decoder %s value type coverage incomplete", channel)
+	}
+}
+
+func assertMinimalTelemetryProjection(t *testing.T, spans []exportedSpan, canaries map[string]string) {
+	t.Helper()
+	allowedNames := map[string]bool{
+		"workflow.run": true, "parallel": true, "loop.for_each": true, "loop.while": true,
+		"shell.execute": true, "plugin.rpc": true, "agent.call": true,
+	}
+	allowedStrings := map[string]bool{
+		"workflow_id": true, "attempt_id": true, "parent_attempt_id": true,
+		"project_reference": true, "workflow.outcome": true, "step_occurrence_id": true,
+		"error.code": true, "error.category": true, "step.name": true, "provider": true, "model": true,
+	}
+	allowedInts := map[string]bool{
+		"workflow_attempt": true, "attempt_ordinal": true, "exit_code": true,
+		"tokens_input": true, "tokens_output": true, "tokens_cached_input": true,
+		"tokens_total": true, "tokens_used": true,
+	}
+	for _, span := range spans {
+		if !allowedNames[span.name] {
+			t.Error("minimal telemetry retained an unsupported span name")
+		}
+		if span.attributes["workflow_id"] == "" || span.attributes["attempt_id"] == "" {
+			t.Error("minimal telemetry omitted span correlation")
+		}
+		if span.duration < 0 {
+			t.Error("minimal telemetry retained a negative span duration")
+		}
+		if len(span.resource.attributes) != 1 || span.resource.attributes[0].key != "service.name" ||
+			span.resource.attributes[0].value.typeName != "string" ||
+			span.resource.attributes[0].value.stringValue != "awf" {
+			t.Error("minimal telemetry resource projection mismatch")
+		}
+		if span.scope.name != "awf" || span.scope.version != "" || len(span.scope.attributes) != 0 {
+			t.Error("minimal telemetry scope projection mismatch")
+		}
+		if len(span.events) != 0 {
+			t.Error("minimal telemetry retained span events")
+		}
+		if span.statusDescription != "" {
+			t.Error("minimal telemetry retained a status description")
+		}
+		wantStatus := codes.Unset
+		failureRoot := span.name == "workflow.run" &&
+			span.attributes["workflow.outcome"] == string(workflow.WorkflowOutcomeFailure)
+		if failureRoot {
+			wantStatus = codes.Error
+		}
+		if span.statusCode != wantStatus {
+			t.Error("minimal telemetry span status projection mismatch")
+		}
+		if failureRoot {
+			if span.attributes["error.code"] != "EXECUTION.COMMAND.FAILED" ||
+				span.attributes["error.category"] != "EXECUTION" {
+				t.Error("minimal telemetry failure classification mismatch")
+			}
+		} else {
+			if _, found := span.attributes["error.code"]; found {
+				t.Error("minimal telemetry retained an unexpected error code")
+			}
+			if _, found := span.attributes["error.category"]; found {
+				t.Error("minimal telemetry retained an unexpected error category")
+			}
+		}
+		for _, attribute := range span.attributeValues {
+			allowed := allowedStrings[attribute.key] && attribute.value.typeName == "string" ||
+				allowedInts[attribute.key] && attribute.value.typeName == "int" ||
+				attribute.key == "tokens_estimated" && attribute.value.typeName == "bool"
+			if !allowed {
+				t.Error("minimal telemetry retained an unsupported span attribute")
+			}
+		}
+		assertExportedChannelExcludesCanaries(t, "resource", span.resource.attributes, canaries)
+		assertExportedChannelExcludesCanaries(t, "scope", span.scope.attributes, canaries)
+		assertExportedChannelExcludesCanaries(t, "span", span.attributeValues, canaries)
+		assertTextExcludesCanaries(t, "span name", span.name, canaries)
+		assertTextExcludesCanaries(t, "scope name", span.scope.name, canaries)
+		assertTextExcludesCanaries(t, "scope version", span.scope.version, canaries)
+		assertTextExcludesCanaries(t, "status description", span.statusDescription, canaries)
+		for _, event := range span.events {
+			assertTextExcludesCanaries(t, "event name", event.name, canaries)
+			assertExportedChannelExcludesCanaries(t, "event", event.attributes, canaries)
+		}
+	}
+}
+
+func assertExportedChannelExcludesCanaries(
+	t *testing.T,
+	channel string,
+	values []exportedKeyValue,
+	canaries map[string]string,
+) {
+	t.Helper()
+	for _, value := range values {
+		assertTextExcludesCanaries(t, channel+" attribute key", value.key, canaries)
+		assertExportedValueExcludesCanaries(t, channel, value.value, canaries)
+	}
+}
+
+func assertExportedValueExcludesCanaries(
+	t *testing.T,
+	channel string,
+	value exportedValue,
+	canaries map[string]string,
+) {
+	t.Helper()
+	assertTextExcludesCanaries(t, channel+" "+value.typeName+" value", value.stringValue, canaries)
+	assertTextExcludesCanaries(t, channel+" "+value.typeName+" value", string(value.bytesValue), canaries)
+	for _, item := range value.arrayValue {
+		assertExportedValueExcludesCanaries(t, channel, item, canaries)
+	}
+	assertExportedChannelExcludesCanaries(t, channel, value.keyValueList, canaries)
+}
+
+func assertTextExcludesCanaries(t *testing.T, label, value string, canaries map[string]string) {
+	t.Helper()
+	for _, canary := range canaries {
+		if strings.Contains(value, canary) {
+			t.Errorf("%s contains a sensitive marker", label)
+		}
+	}
 }
 
 func otelStatusCode(status *tracepb.Status) codes.Code {
@@ -2049,6 +2505,49 @@ func assertRootSpanOutcome(t *testing.T, root exportedSpan, wantOutcome workflow
 	assert.Empty(t, root.statusDescription)
 }
 
+func assertMinimalRootSpanOutcome(
+	t *testing.T,
+	root exportedSpan,
+	wantOutcome workflow.WorkflowOutcome,
+	wantCode codes.Code,
+) {
+	t.Helper()
+	if root.attributes["workflow.outcome"] != string(wantOutcome) {
+		t.Error("minimal telemetry workflow outcome mismatch")
+	}
+	if root.statusCode != wantCode {
+		t.Error("minimal telemetry root status code mismatch")
+	}
+	if root.statusDescription != "" {
+		t.Error("minimal telemetry retained a root status description")
+	}
+}
+
+func assertMinimalErrorClassification(
+	t *testing.T,
+	root exportedSpan,
+	wantCode string,
+	wantCategory string,
+) {
+	t.Helper()
+	if root.attributes["error.code"] != wantCode {
+		t.Error("minimal telemetry error code mismatch")
+	}
+	if root.attributes["error.category"] != wantCategory {
+		t.Error("minimal telemetry error category mismatch")
+	}
+}
+
+func assertMinimalErrorClassificationAbsent(t *testing.T, root exportedSpan) {
+	t.Helper()
+	if _, found := root.attributes["error.code"]; found {
+		t.Error("minimal telemetry retained an unexpected error code")
+	}
+	if _, found := root.attributes["error.category"]; found {
+		t.Error("minimal telemetry retained an unexpected error category")
+	}
+}
+
 func assertRootSpanCorrelation(t *testing.T, spans []exportedSpan, tuple correlationTuple) exportedSpan {
 	t.Helper()
 	var roots []exportedSpan
@@ -2062,6 +2561,61 @@ func assertRootSpanCorrelation(t *testing.T, spans []exportedSpan, tuple correla
 	assert.Equal(t, tuple.workflowID, roots[0].attributes["execution_id"])
 	assert.Equal(t, tuple.attemptID, roots[0].attributes["attempt_id"])
 	return roots[0]
+}
+
+func assertMinimalRootSpanCorrelation(t *testing.T, spans []exportedSpan, tuple correlationTuple) exportedSpan {
+	t.Helper()
+	var roots []exportedSpan
+	for _, span := range spans {
+		if span.name == "workflow.run" {
+			roots = append(roots, span)
+		}
+	}
+	if len(roots) != 1 {
+		t.Fatal("minimal telemetry workflow root count mismatch")
+	}
+	if roots[0].attributes["workflow_id"] != tuple.workflowID {
+		t.Error("minimal telemetry workflow correlation mismatch")
+	}
+	if roots[0].attributes["attempt_id"] != tuple.attemptID {
+		t.Error("minimal telemetry attempt correlation mismatch")
+	}
+	if _, found := roots[0].attributes["execution_id"]; found {
+		t.Error("minimal telemetry retained an unsupported execution identifier")
+	}
+	return roots[0]
+}
+
+func assertMinimalSpanCorrelation(
+	t *testing.T,
+	spans []exportedSpan,
+	tuple correlationTuple,
+	requiredSpan string,
+) exportedSpan {
+	t.Helper()
+	seenRequired := false
+	for _, span := range spans {
+		if span.attributes["workflow_id"] != tuple.workflowID {
+			t.Error("minimal telemetry span workflow correlation mismatch")
+		}
+		if span.attributes["attempt_id"] != tuple.attemptID {
+			t.Error("minimal telemetry span attempt correlation mismatch")
+		}
+		if tuple.parentAttemptID == "" {
+			if _, found := span.attributes["parent_attempt_id"]; found {
+				t.Error("minimal telemetry retained an unexpected parent attempt")
+			}
+		} else if span.attributes["parent_attempt_id"] != tuple.parentAttemptID {
+			t.Error("minimal telemetry parent attempt correlation mismatch")
+		}
+		if span.name == requiredSpan {
+			seenRequired = true
+		}
+	}
+	if !seenRequired {
+		t.Fatal("minimal telemetry required child span is absent")
+	}
+	return assertMinimalRootSpanCorrelation(t, spans, tuple)
 }
 
 func assertStructuredOutcomeFieldsExclude(t *testing.T, evidence runResumeEvidence, canary string) {
@@ -2083,7 +2637,9 @@ func assertStructuredOutcomeFieldsExclude(t *testing.T, evidence runResumeEviden
 
 func assertConfidentialityCanaryAbsent(t *testing.T, content, canary, channel string) {
 	t.Helper()
-	assert.NotContains(t, content, canary, "%s contains a confidentiality canary", channel)
+	if strings.Contains(content, canary) {
+		t.Errorf("%s contains a confidentiality canary", channel)
+	}
 }
 
 func tupleFromStartedAudit(t *testing.T, events []workflow.AuditEvent) correlationTuple {

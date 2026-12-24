@@ -1309,6 +1309,7 @@ func TestResumeCommandWiresConfiguredTelemetry(t *testing.T) {
 		storagePath := setupResumeTelemetryFixture(t, "telemetry-success", `telemetry:
   exporter: project-collector:4317
   service_name: project-resume
+  profile: minimal
 `)
 		t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "environment-collector:4317")
 		t.Setenv("OTEL_SERVICE_NAME", "environment-resume")
@@ -1352,6 +1353,7 @@ func TestResumeCommandWiresConfiguredTelemetry(t *testing.T) {
 		assert.Equal(t, 1, factoryCalls)
 		assert.Equal(t, "project-collector:4317", capturedConfig.Endpoint)
 		assert.Equal(t, "project-resume", capturedConfig.ServiceName)
+		assert.Equal(t, infraotel.TelemetryProfileMinimal, capturedConfig.Profile)
 
 		persisted, loadErr := store.NewJSONStore(filepath.Join(storagePath, "states")).Load(context.Background(), "telemetry-success")
 		require.NoError(t, loadErr)
@@ -1386,6 +1388,38 @@ func TestResumeCommandWiresConfiguredTelemetry(t *testing.T) {
 		assertEventPrecedes(t, events, "transcript.cleanup", "tracer.shutdown")
 	})
 
+	t.Run("changed public flag overrides project profile", func(t *testing.T) {
+		storagePath := setupResumeTelemetryFixture(t, "telemetry-flag-precedence", `telemetry:
+  profile: ignored-project-profile
+`)
+		t.Setenv("AWF_AUDIT_LOG", "off")
+
+		var capturedConfig infraotel.TracerConfig
+		factoryCalls := 0
+		newResumeTracer = func(_ context.Context, cfg infraotel.TracerConfig) (ports.Tracer, func(), error) {
+			factoryCalls++
+			capturedConfig = cfg
+			return ports.NopTracer{}, func() {}, nil
+		}
+
+		cmd := newTelemetryRootCommand(resumeTelemetryExecutor{})
+		var output bytes.Buffer
+		cmd.SetOut(&output)
+		cmd.SetErr(&output)
+		cmd.SetArgs([]string{
+			"--storage", storagePath,
+			"--no-color",
+			"resume", "telemetry-flag-precedence",
+			"--otel-profile", "minimal",
+		})
+
+		require.NoError(t, cmd.Execute())
+		assert.Equal(t, 1, factoryCalls)
+		assert.Equal(t, infraotel.TelemetryProfileMinimal, capturedConfig.Profile)
+		assert.Contains(t, output.String(), "completed")
+		assertTelemetryProfileIsNotPersisted(t, storagePath)
+	})
+
 	t.Run("unset project values remain empty for environment fallback", func(t *testing.T) {
 		newResumeAuditWriter = originalAuditFactory
 		wireResumeTranscript = originalTranscriptFactory
@@ -1415,10 +1449,11 @@ func TestResumeCommandWiresConfiguredTelemetry(t *testing.T) {
 		assert.Equal(t, 1, factoryCalls)
 		assert.Empty(t, capturedConfig.Endpoint)
 		assert.Empty(t, capturedConfig.ServiceName)
+		assert.Equal(t, infraotel.TelemetryProfileCurrent, capturedConfig.Profile)
 		assert.NotEmpty(t, tracer.snapshotSpans())
 	})
 
-	initializationErr := errors.New("resume tracer initialization sentinel")
+	initializationErr := errors.New("create otlp grpc exporter: external operation failed")
 	for _, testCase := range []struct {
 		name        string
 		runID       string
@@ -1436,8 +1471,10 @@ func TestResumeCommandWiresConfiguredTelemetry(t *testing.T) {
   service_name: resume-init-failure
 `)
 			log := &resumeTelemetryEventLog{}
+			providedTracer := &countingRunTelemetryTracer{}
+			providedShutdowns := 0
 			newResumeTracer = func(context.Context, infraotel.TracerConfig) (ports.Tracer, func(), error) {
-				return nil, nil, initializationErr
+				return providedTracer, func() { providedShutdowns++ }, initializationErr
 			}
 
 			cfg, cmd, writer, formatter, output := newResumeTelemetryDependencies(t, storagePath, testCase.workflowErr, log)
@@ -1449,9 +1486,15 @@ func TestResumeCommandWiresConfiguredTelemetry(t *testing.T) {
 			defer cleanup()
 
 			runErr := runResumeViaFacade(cmd, cfg, writer, formatter, testCase.runID, nil, "")
-			assert.Contains(t, output.String(), "failed to initialize tracer, tracing disabled")
+			assert.Equal(t, 1, strings.Count(output.String(), "failed to initialize tracer, tracing disabled"))
 			assert.Contains(t, output.String(), "error="+initializationErr.Error())
+			assert.NotContains(t, output.String(), "unavailable-collector")
+			assert.NotContains(t, output.String(), "resume-init-failure")
+			assert.NotContains(t, output.String(), "marker-secret")
+			assert.NotContains(t, output.String(), "rpc error")
 			assert.NotErrorIs(t, runErr, initializationErr)
+			assert.Zero(t, providedTracer.starts.Load(), "the failed factory tracer must be replaced by NopTracer")
+			assert.Zero(t, providedShutdowns, "the failed factory shutdown must be replaced by a no-op")
 
 			if testCase.workflowErr == nil {
 				assert.NoError(t, runErr)

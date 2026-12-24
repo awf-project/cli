@@ -273,7 +273,7 @@ func (s *ExecutionService) projectTerminalOutcome(
 		)
 	}
 	s.emitWorkflowTerminalEvent(ctx, execCtx, outcome, terminal.err)
-	applyWorkflowOutcomeToSpan(rootSpan, outcome)
+	applyWorkflowOutcomeToSpan(rootSpan, outcome, terminal.err)
 }
 
 func selectWorkflowOutcome(terminal terminalOutcome) workflow.WorkflowOutcome {
@@ -790,18 +790,6 @@ func (s *ExecutionService) prepareExecution(
 	runID, parentRunID, effectivePack string,
 ) (context.Context, ports.Span, *workflow.ExecutionContext, error) {
 	ctx = withoutAttemptCorrelation(ctx)
-	ctx, span := s.startSpan(ctx, "workflow.run")
-	span.SetAttribute("workflow.name", wf.Name)
-	span.SetAttribute("workflow.version", wf.Version)
-	span.SetAttribute("user", s.resolveAuditUser())
-
-	if s.templateSvc != nil {
-		if err := s.templateSvc.ExpandWorkflow(ctx, wf); err != nil {
-			span.End()
-			return ctx, nil, nil, fmt.Errorf("expand templates: %w", err)
-		}
-	}
-
 	resolvedRunID := runID
 	if resolvedRunID == "" {
 		resolvedRunID = uuid.New().String()
@@ -813,7 +801,14 @@ func (s *ExecutionService) prepareExecution(
 	execCtx.PackName = effectivePack
 	execCtx.PackDir = PackDirFromContext(ctx)
 	execCtx.Status = workflow.StatusRunning
-	span.SetAttribute("execution_id", execCtx.WorkflowID)
+	ctx, span := s.initializeWorkflowTelemetry(ctx, wf, execCtx.WorkflowID)
+
+	if s.templateSvc != nil {
+		if err := s.templateSvc.ExpandWorkflow(ctx, wf); err != nil {
+			span.End()
+			return ctx, nil, nil, fmt.Errorf("expand templates: %w", err)
+		}
+	}
 
 	if len(parentCallStack) > 0 {
 		execCtx.CallStack = make([]string, len(parentCallStack))
@@ -2097,10 +2092,14 @@ func (s *ExecutionService) handleNonZeroExit(
 		return nextStep, nil
 	}
 
+	var exitErr error
 	if result.Stderr != "" {
-		return "", fmt.Errorf("step %s: %s", step.Name, result.Stderr)
+		exitErr = fmt.Errorf("step %s: %s", step.Name, result.Stderr)
+	} else {
+		exitErr = fmt.Errorf("step %s: exit code %d", step.Name, result.ExitCode)
 	}
-	return "", fmt.Errorf("step %s: exit code %d", step.Name, result.ExitCode)
+	var noNextStep string
+	return noNextStep, &unhandledCommandExitError{err: exitErr}
 }
 
 // handleSuccess processes successful step execution, executing post-hooks and resolving
@@ -2394,12 +2393,8 @@ func (s *ExecutionService) Resume(
 	}
 	correlation := attemptCorrelationFromExecutionContext(execCtx)
 	ctx = withAttemptCorrelation(ctx, correlation)
-	ctx, span := s.startSpan(ctx, "workflow.run")
+	ctx, span := s.initializeWorkflowTelemetry(ctx, wf, execCtx.WorkflowID)
 	defer span.End()
-	span.SetAttribute("workflow.name", wf.Name)
-	span.SetAttribute("workflow.version", wf.Version)
-	span.SetAttribute("user", s.resolveAuditUser())
-	span.SetAttribute("execution_id", execCtx.WorkflowID)
 	// 10. Execute from resolved step
 	s.logger.Info("resuming workflow", "id", workflowID, "from", execCtx.CurrentStep)
 
@@ -3278,37 +3273,6 @@ func (s *ExecutionService) executeAgentStep(
 
 	// Resolve next step using transitions or OnSuccess
 	return s.resolveNextStep(step, intCtx, true)
-}
-
-func setAgentCallResultAttributes(
-	span ports.Span,
-	stepName, provider, model string,
-	usage workflow.TokenUsage,
-) {
-	span.SetAttribute("step.name", stepName)
-	if provider != "" {
-		span.SetAttribute("provider", provider)
-	}
-	if model != "" {
-		span.SetAttribute("model", model)
-	}
-
-	if usage.Input != nil {
-		span.SetAttribute("tokens_input", *usage.Input)
-	}
-	if usage.Output != nil {
-		span.SetAttribute("tokens_output", *usage.Output)
-	}
-	if usage.CachedInput != nil {
-		span.SetAttribute("tokens_cached_input", *usage.CachedInput)
-	}
-	if usage.Total != nil {
-		span.SetAttribute("tokens_total", *usage.Total)
-		span.SetAttribute("tokens_used", *usage.Total)
-	}
-	if usage.HasKnownCounts() {
-		span.SetAttribute("tokens_estimated", usage.Estimated)
-	}
 }
 
 // executeResumableAgentCall runs a single-turn agent call with conversation

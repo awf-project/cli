@@ -33,6 +33,31 @@ import (
 	"golang.org/x/term"
 )
 
+var newRunTracer = infraotel.NewTracerFromConfig
+
+func resolveTelemetryProfile(cmd *cobra.Command, cfg *Config, projectCfg *config.ProjectConfig) (infraotel.TelemetryProfile, error) {
+	profileValue := projectCfg.Telemetry.Profile
+	if cmd.Flags().Changed("otel-profile") {
+		profileValue = cfg.OtelProfile
+	}
+
+	profile, err := infraotel.ParseTelemetryProfile(profileValue)
+	if err == nil {
+		return profile, nil
+	}
+
+	var profileErr *infraotel.UnsupportedTelemetryProfileError
+	if errors.As(err, &profileErr) {
+		return infraotel.TelemetryProfileCurrent, domerrors.NewUserError(
+			domerrors.ErrorCodeUserInputInvalidFormat,
+			profileErr.Error(),
+			nil,
+			profileErr,
+		)
+	}
+	return infraotel.TelemetryProfileCurrent, err
+}
+
 func newRunCommand(cfg *Config) *cobra.Command {
 	var inputFlags []string
 	var outputMode string
@@ -108,6 +133,7 @@ Examples:
 	cmd.Flags().BoolVar(&skipPlugins, "skip-plugins", false, "Skip plugin validators")
 	cmd.Flags().StringVar(&cfg.OtelExporter, "otel-exporter", "", "OpenTelemetry OTLP gRPC exporter endpoint (e.g. localhost:4317); defaults to telemetry.exporter, then OTEL_EXPORTER_OTLP_TRACES_ENDPOINT or OTEL_EXPORTER_OTLP_ENDPOINT")
 	cmd.Flags().StringVar(&cfg.OtelServiceName, "otel-service-name", "awf", "OpenTelemetry service name; defaults to telemetry.service_name, then OTEL_SERVICE_NAME, then awf")
+	cmd.Flags().StringVar(&cfg.OtelProfile, "otel-profile", "", "OpenTelemetry telemetry profile")
 	cmd.Flags().StringVar(&debugTranscriptMirror, "debug-transcript-mirror", "",
 		"[DEBUG] Write received transcript events to this path (subscription mirror)")
 
@@ -269,10 +295,15 @@ func runWorkflow(cmd *cobra.Command, cfg *Config, workflowName string, inputFlag
 	if cmd.Flags().Changed("otel-service-name") {
 		otelServiceName = cfg.OtelServiceName
 	}
+	profile, err := resolveTelemetryProfile(cmd, cfg, projectCfg)
+	if err != nil {
+		return writeErrorAndExit(writer, err, categorizeError(err))
+	}
 
-	tracer, tracerShutdown, tracerInitErr := infraotel.NewTracerFromConfig(ctx, infraotel.TracerConfig{
+	tracer, tracerShutdown, tracerInitErr := newRunTracer(ctx, infraotel.TracerConfig{
 		Endpoint:    cfg.OtelExporter,
 		ServiceName: otelServiceName,
+		Profile:     profile,
 	})
 	if tracerInitErr != nil {
 		logger.Warn("failed to initialize tracer, tracing disabled", "error", tracerInitErr)
@@ -681,7 +712,8 @@ func runInteractive(cmd *cobra.Command, cfg *Config, workflowName string, inputF
 		})
 		interactiveExec.SetOperationProviderFactory(func(ctx context.Context) (ports.OperationProvider, func(), error) {
 			if err := setup.ensurePlugins(ctx); err != nil {
-				return nil, nil, err
+				var cleanup func()
+				return nil, cleanup, err
 			}
 			return discoveredOperationProvider(cfg, setup.plugins), nil, nil
 		})

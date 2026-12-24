@@ -142,3 +142,13 @@
 {"ts":1797966545,"op":"assert","clause":"trigger('mark_estimated_cli_token_usage','',project)"}
 {"ts":1797966545,"op":"assert","clause":"rule('project_agent_usage_telemetry_consistently',architecture,'Always project step identity, effective model, detailed token counts, estimation status, and known-total compatibility together in agent call telemetry.',high,'implement')"}
 {"ts":1797966545,"op":"assert","clause":"trigger('project_agent_usage_telemetry_consistently','',project)"}
+{"ts":1798148541,"op":"assert","clause":"rule('enforce_otel_profile_precedence',pitfall,'Always resolve an explicit --otel-profile flag before the telemetry.profile project configuration value.',high,'implement')"}
+{"ts":1798148541,"op":"assert","clause":"trigger('enforce_otel_profile_precedence','',project)"}
+{"ts":1798148541,"op":"assert","clause":"rule('project_minimal_telemetry_at_export_boundary',architecture,'Always enforce minimal telemetry privacy at the OTLP export boundary by emitting only reviewed fields with constant service and scope identity.',high,'implement')"}
+{"ts":1798148541,"op":"assert","clause":"trigger('project_minimal_telemetry_at_export_boundary','',project)"}
+{"ts":1798148541,"op":"assert","clause":"rule('exclude_user_identity_from_telemetry',pitfall,'Never include local user identity in application tracing or exported telemetry attributes.',high,'implement')"}
+{"ts":1798148541,"op":"assert","clause":"trigger('exclude_user_identity_from_telemetry','',project)"}
+{"ts":1798148542,"op":"assert","clause":"rule('test_telemetry_privacy_through_public_root_command',test,'Always test telemetry privacy through cli.NewRootCommand with a local OTLP receiver, exhaustively asserting resources, scopes, spans, attributes, and status fields.',high,'implement')"}
+{"ts":1798148542,"op":"assert","clause":"trigger('test_telemetry_privacy_through_public_root_command','',project)"}
+{"ts":1798148542,"op":"assert","clause":"rule('benchmark_telemetry_profiles_through_public_workflow',test,'Always benchmark telemetry profiles through the same successful public-root workflow using isolated, real filesystem-backed execution.',medium,'implement')"}
+{"ts":1798148542,"op":"assert","clause":"trigger('benchmark_telemetry_profiles_through_public_workflow','',project)"}

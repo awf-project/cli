@@ -11,6 +11,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace"
+	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
@@ -114,24 +116,88 @@ func TestNewTracerProvider_WithEmptyServiceName_ReturnsError(t *testing.T) {
 	tp, err := NewTracerProvider(context.Background(), cfg)
 	require.Error(t, err)
 	assert.Nil(t, tp)
+	assert.EqualError(t, err, "service name is required")
 }
 
-// TestNewTracerProvider_WithCancelledContext_ReturnsError validates that a
-// pre-cancelled context causes exporter initialisation to fail.
-func TestNewTracerProvider_WithCancelledContext_ReturnsError(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+func TestNewTracerProviderRejectsUnsupportedProfile(t *testing.T) {
+	exporterCreated := false
+	previousExporterFactory := newOTLPGRPCExporter
+	newOTLPGRPCExporter = func(context.Context, ...otlptracegrpc.Option) (*otlptrace.Exporter, error) {
+		exporterCreated = true
+		return nil, errors.New("exporter creation must not run")
+	}
+	t.Cleanup(func() {
+		newOTLPGRPCExporter = previousExporterFactory
+	})
 
-	cfg := Config{
-		Endpoint:    "localhost:4317",
-		ServiceName: "test-service",
+	tp, err := NewTracerProvider(context.Background(), Config{
+		Endpoint:    "confidential-endpoint",
+		ServiceName: "",
 		Insecure:    true,
+		Profile:     TelemetryProfile("unsupported"),
+	})
+
+	if tp != nil {
+		t.Fatal("unsupported profile initialized provider")
+	}
+	var profileErr *UnsupportedTelemetryProfileError
+	if !errors.As(err, &profileErr) {
+		t.Fatal("unsupported profile returned wrong error type")
+	}
+	if err.Error() != "invalid telemetry profile (valid: minimal)" {
+		t.Fatal("unsupported profile returned wrong error message")
+	}
+	if exporterCreated {
+		t.Fatal("unsupported profile attempted exporter creation")
+	}
+}
+
+func TestNewTracerProvider_WithTerminatedContext_ReturnsError(t *testing.T) {
+	tests := []struct {
+		name    string
+		context func(t *testing.T) context.Context
+		want    error
+	}{
+		{
+			name: "cancelled",
+			context: func(t *testing.T) context.Context {
+				t.Helper()
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				return ctx
+			},
+			want: context.Canceled,
+		},
+		{
+			name: "deadline exceeded",
+			context: func(t *testing.T) context.Context {
+				t.Helper()
+				ctx, cancel := context.WithDeadline(context.Background(), time.Unix(1, 0))
+				t.Cleanup(cancel)
+				return ctx
+			},
+			want: context.DeadlineExceeded,
+		},
 	}
 
-	tp, err := NewTracerProvider(ctx, cfg)
-	require.Error(t, err)
-	assert.Nil(t, tp)
-	assert.ErrorIs(t, err, context.Canceled)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tp, err := NewTracerProvider(tt.context(t), Config{
+				Endpoint:    "confidential-endpoint",
+				ServiceName: "test-service",
+				Insecure:    true,
+			})
+			if tp != nil {
+				t.Fatal("terminated context initialized provider")
+			}
+			if !errors.Is(err, tt.want) {
+				t.Fatal("terminated context lost sentinel identity")
+			}
+			if err.Error() != "otel provider: "+tt.want.Error() {
+				t.Fatal("terminated context returned unsafe error text")
+			}
+		})
+	}
 }
 
 // TestTracerProvider_Shutdown_WithExpiredContext_ReturnsDeadlineExceeded
