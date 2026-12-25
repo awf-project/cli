@@ -2361,3 +2361,25 @@ func TestOpenAICompatibleProvider_HTTPErrorMapping_UnexpectedStatus_Execute(t *t
 	assert.Nil(t, result, "should not return result on error")
 	assert.EqualError(t, err, "openai_compatible: unexpected status (HTTP 418)")
 }
+
+func init() { //nolint:gochecknoinits // registers provider conformance case before tests run
+	registerProviderConformance("openai_compatible", providerConformanceCase{
+		fixture: providerConformanceFixture{
+			output:        `{"ok":true}`,
+			displayOutput: `{"object":"chat.completion.chunk","choices":[{"message":{"content":"display text"}}]}`,
+			wantText:      `{"ok":true}`,
+			wantDisplay:   "display text",
+			wantTokens:    20,
+			validModel:    "test-model",
+		},
+		build: func(t *testing.T, output string, h *conformanceHarness) conformanceProvider {
+			h.openAI = newConformanceOpenAIServer(t, output)
+			return NewOpenAICompatibleProvider(
+				WithHTTPClient(httpx.NewClient(httpx.WithDoer(h.openAI.server.Client()))),
+			)
+		},
+		defaultOptions: func(server *conformanceOpenAIServer, fixture providerConformanceFixture) map[string]any {
+			return map[string]any{"base_url": server.server.URL, "model": fixture.validModel}
+		},
+	})
+}

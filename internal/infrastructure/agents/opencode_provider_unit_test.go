@@ -873,3 +873,23 @@ func TestOpenCodeProvider_ExtractTokenUsageCostPresence(t *testing.T) {
 		})
 	}
 }
+
+func init() { //nolint:gochecknoinits // registers provider conformance case before tests run
+	registerProviderConformance("opencode", providerConformanceCase{
+		fixture: providerConformanceFixture{
+			output: `{"type":"step_start","sessionID":"session-opencode"}` + "\n" +
+				`{"type":"text","part":{"text":"{\"ok\":true}"}}` + "\n" +
+				`{"type":"step_finish","part":{"tokens":{"input":12,"output":8,"total":20},"cost":0.25}}`,
+			jsonOutput:  `{"ok":true}`,
+			sessionID:   "session-opencode",
+			wantText:    `{"ok":true}`,
+			wantDisplay: `{"ok":true}`,
+			wantTokens:  20,
+			wantCost:    0.25,
+			validModel:  "test-model",
+		},
+		build: func(_ *testing.T, _ string, h *conformanceHarness) conformanceProvider {
+			return NewOpenCodeProviderWithOptions(WithOpenCodeExecutor(h.exec))
+		},
+	})
+}

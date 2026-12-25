@@ -394,3 +394,25 @@ func TestExtractArgPreviewFromMap(t *testing.T) {
 		})
 	}
 }
+
+func init() { //nolint:gochecknoinits // registers provider conformance case before tests run
+	registerProviderConformance("gemini", providerConformanceCase{
+		fixture: providerConformanceFixture{
+			output: `{"type":"init","session_id":"session-gemini"}` + "\n" +
+				`{"type":"message","role":"assistant","content":"{\"ok\":true}"}` + "\n" +
+				`{"type":"result","stats":{"input_tokens":12,"output_tokens":8,"total_tokens":20}}`,
+			jsonOutput:  `{"ok":true}`,
+			sessionID:   "session-gemini",
+			wantText:    `{"ok":true}`,
+			wantDisplay: `{"ok":true}`,
+			wantTokens:  20,
+			validModel:  "gemini-2.5-pro",
+		},
+		build: func(_ *testing.T, _ string, h *conformanceHarness) conformanceProvider {
+			return NewGeminiProviderWithOptions(
+				WithGeminiExecutor(h.exec),
+				WithGeminiCommandExecutor(h.cmdExec),
+			)
+		},
+	})
+}
