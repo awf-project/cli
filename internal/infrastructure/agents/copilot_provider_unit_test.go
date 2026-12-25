@@ -560,3 +560,20 @@ func TestCopilotProvider_TokenEstimationOnExecuteConversation(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, result.TokensEstimated)
 }
+
+func init() { //nolint:gochecknoinits // registers provider conformance case before tests run
+	registerProviderConformance("github_copilot", providerConformanceCase{
+		fixture: providerConformanceFixture{
+			output: `{"type":"assistant.message","data":{"content":"{\"ok\":true}","outputTokens":8}}` + "\n" +
+				`{"type":"result","sessionId":"session-copilot","exitCode":0}`,
+			sessionID:   "session-copilot",
+			wantText:    `{"ok":true}`,
+			wantDisplay: `{"ok":true}`,
+			wantTokens:  8,
+			validModel:  "test-model",
+		},
+		build: func(_ *testing.T, _ string, h *conformanceHarness) conformanceProvider {
+			return NewCopilotProviderWithOptions(WithCopilotExecutor(h.exec))
+		},
+	})
+}

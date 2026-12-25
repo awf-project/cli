@@ -411,3 +411,22 @@ func (w *writingCLIExecutor) Run(_ context.Context, _ string, stdout, _ io.Write
 	}
 	return w.out, nil, nil
 }
+
+func init() { //nolint:gochecknoinits // registers provider conformance case before tests run
+	registerProviderConformance("pi", providerConformanceCase{
+		fixture: providerConformanceFixture{
+			output: `{"type":"session","id":"session-pi"}` + "\n" +
+				`{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"{\"ok\":true}"}],"usage":{"input":12,"output":8,"cacheRead":0,"cacheWrite":0,"totalTokens":20,"cost":{"total":0.25}},"stopReason":"stop"}}` + "\n" +
+				`{"type":"agent_settled","aborted":false}`,
+			sessionID:   "session-pi",
+			wantText:    `{"ok":true}`,
+			wantDisplay: `{"ok":true}`,
+			wantTokens:  20,
+			wantCost:    0.25,
+			validModel:  "test-model",
+		},
+		build: func(_ *testing.T, _ string, h *conformanceHarness) conformanceProvider {
+			return NewPiProviderWithOptions(WithPiExecutor(h.exec))
+		},
+	})
+}

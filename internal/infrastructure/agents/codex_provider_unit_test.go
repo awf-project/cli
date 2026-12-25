@@ -1475,3 +1475,21 @@ func TestCodexProvider_ExecuteConversation_ResumeJSONStructure(t *testing.T) {
 	assert.Equal(t, "--json", args[3], "fourth arg should be --json flag")
 	assert.Equal(t, "follow up", args[4], "fifth arg should be prompt")
 }
+
+func init() { //nolint:gochecknoinits // registers provider conformance case before tests run
+	registerProviderConformance("codex", providerConformanceCase{
+		fixture: providerConformanceFixture{
+			output: `{"type":"thread.started","thread_id":"session-codex"}` + "\n" +
+				ndjsonLine(`{"ok":true}`) + "\n" +
+				`{"type":"turn.completed","usage":{"input_tokens":12,"output_tokens":8}}`,
+			sessionID:   "session-codex",
+			wantText:    `{"ok":true}`,
+			wantDisplay: `{"ok":true}`,
+			wantTokens:  20,
+			validModel:  "gpt-test",
+		},
+		build: func(_ *testing.T, _ string, h *conformanceHarness) conformanceProvider {
+			return NewCodexProviderWithOptions(WithCodexExecutor(h.exec))
+		},
+	})
+}

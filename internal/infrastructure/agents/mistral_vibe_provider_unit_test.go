@@ -841,3 +841,16 @@ provider = "mistral"
 	assert.NotContains(t, got, `[[mcp_servers]]`)
 	assert.NotContains(t, got, `command = "old"`)
 }
+
+func init() { //nolint:gochecknoinits // registers provider conformance case before tests run
+	registerProviderConformance("mistral_vibe", providerConformanceCase{
+		fixture: providerConformanceFixture{
+			output:     `{"role":"assistant","content":"{\"ok\":true}"}`,
+			wantText:   `{"ok":true}`,
+			validModel: "test-model",
+		},
+		build: func(_ *testing.T, _ string, h *conformanceHarness) conformanceProvider {
+			return NewMistralVibeProviderWithOptions(WithMistralVibeExecutor(h.exec))
+		},
+	})
+}
