@@ -3,10 +3,18 @@
 package cli_test
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -36,6 +44,8 @@ import (
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	resourcepb "go.opentelemetry.io/proto/otlp/resource/v1"
 	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 )
 
 const correlationWorkflowSource = `name: telemetry-correlation
@@ -1636,6 +1646,376 @@ states:
 	assert.Equal(t, reachable, unavailable)
 }
 
+func TestWorkflowRunUsesSelectedOTLPEndpointTransport(t *testing.T) {
+	binary := buildTelemetryCorrelationAWF(t)
+	tlsServer := newTelemetryTransportTLS(t)
+	tlsCollector, tlsEndpoint := newTelemetryCollector(t, tlsServer.option)
+	plaintextCollector, plaintextEndpoint := newTelemetryCollector(t)
+
+	tests := []struct {
+		name                string
+		configuredEndpoint  string
+		environmentEndpoint string
+		certificatePath     string
+		configureProject    bool
+		winningCollector    *telemetryCollector
+		losingCollector     *telemetryCollector
+	}{
+		{
+			name:                "flag HTTPS overrides HTTP environment transport",
+			configuredEndpoint:  "https://" + tlsEndpoint,
+			environmentEndpoint: "http://" + plaintextEndpoint,
+			certificatePath:     tlsServer.certificatePath,
+			winningCollector:    tlsCollector,
+			losingCollector:     plaintextCollector,
+		},
+		{
+			name:                "project HTTPS overrides HTTP environment transport",
+			configuredEndpoint:  "https://" + tlsEndpoint,
+			environmentEndpoint: "http://" + plaintextEndpoint,
+			certificatePath:     tlsServer.certificatePath,
+			configureProject:    true,
+			winningCollector:    tlsCollector,
+			losingCollector:     plaintextCollector,
+		},
+		{
+			name:                "flag HTTP overrides HTTPS environment transport",
+			configuredEndpoint:  "http://" + plaintextEndpoint,
+			environmentEndpoint: "https://" + tlsEndpoint,
+			winningCollector:    plaintextCollector,
+			losingCollector:     tlsCollector,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fixture := newCompiledTelemetryTransportFixture(t)
+			if tt.configureProject {
+				fixture.writeTelemetryConfig(t, tt.configuredEndpoint)
+			} else {
+				fixture.writeTelemetryConfig(t, "")
+			}
+			fixture.writeWorkflow(t, "telemetry-correlation", successfulCorrelationWorkflowSource())
+			canary := "selected-transport-confidentiality-canary"
+			environment := map[string]string{
+				"AWF_TEST_CONFIDENTIALITY_CANARY":       canary,
+				"OTEL_EXPORTER_OTLP_ENDPOINT":           tt.environmentEndpoint,
+				"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT":    "",
+				"OTEL_EXPORTER_OTLP_CERTIFICATE":        tt.certificatePath,
+				"OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE": "",
+			}
+			args := []string{"--format=json", "run", "telemetry-correlation"}
+			if !tt.configureProject {
+				args = append(args, "--otel-exporter="+tt.configuredEndpoint)
+			}
+
+			result := runCompiledTelemetryWorkflow(t, binary, fixture, tt.winningCollector, nil, environment, args...)
+			assertNoTelemetryExport(t, tt.losingCollector)
+			assertCompiledTelemetryArtifactsSafe(t, fixture, result, map[string]string{
+				"confidentiality canary": canary,
+				"project path":           fixture.projectDir,
+				"storage path":           fixture.storageDir,
+				"certificate path":       tt.certificatePath,
+				"certificate material":   tlsServer.certificatePEM,
+				"private key material":   tlsServer.privateKeyPEM,
+			})
+		})
+	}
+}
+
+func TestWorkflowRunNormalizesRootOTLPEndpoints(t *testing.T) {
+	binary := buildTelemetryCorrelationAWF(t)
+	tests := []struct {
+		name        string
+		environment string
+	}{
+		{name: "generic endpoint root variants", environment: "OTEL_EXPORTER_OTLP_ENDPOINT"},
+		{name: "traces endpoint root variants", environment: "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			collector, endpoint := newTelemetryCollector(t)
+			for _, variant := range []struct {
+				name   string
+				suffix string
+			}{
+				{name: "without trailing slash"},
+				{name: "with trailing slash", suffix: "/"},
+			} {
+				t.Run(variant.name, func(t *testing.T) {
+					fixture := newCompiledTelemetryTransportFixture(t)
+					fixture.writeTelemetryConfig(t, "")
+					fixture.writeWorkflow(t, "telemetry-correlation", successfulCorrelationWorkflowSource())
+					canary := "root-endpoint-confidentiality-canary"
+					environment := map[string]string{
+						"AWF_TEST_CONFIDENTIALITY_CANARY":       canary,
+						"OTEL_EXPORTER_OTLP_ENDPOINT":           "",
+						"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT":    "",
+						"OTEL_EXPORTER_OTLP_CERTIFICATE":        "",
+						"OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE": "",
+					}
+					environment[tt.environment] = "http://" + endpoint + variant.suffix
+
+					barrier := collector.blockWorkflowRunExportResponse(t)
+					result := runCompiledTelemetryWorkflow(t, binary, fixture, collector, barrier, environment,
+						"--format=json", "run", "telemetry-correlation")
+					t.Logf("endpoint_source=%s slash_variant=%s command_elapsed=%s", tt.environment, variant.name, result.elapsed)
+					assertCompiledTelemetryArtifactsSafe(t, fixture, result, map[string]string{
+						"confidentiality canary": canary,
+						"project path":           fixture.projectDir,
+						"storage path":           fixture.storageDir,
+					})
+				})
+			}
+		})
+	}
+}
+
+type telemetryTransportTLS struct {
+	option          grpc.ServerOption
+	certificatePath string
+	certificatePEM  string
+	privateKeyPEM   string
+}
+
+type compiledTelemetryRunResult struct {
+	output     string
+	spans      []exportedSpan
+	elapsed    time.Duration
+	workflowID string
+	attemptID  string
+}
+
+type telemetryExportDrain struct {
+	collector *telemetryCollector
+	stop      chan struct{}
+	done      chan struct{}
+	stopOnce  sync.Once
+	requests  []*collectorpb.ExportTraceServiceRequest
+}
+
+func startTelemetryExportDrain(collector *telemetryCollector) *telemetryExportDrain {
+	drain := &telemetryExportDrain{
+		collector: collector,
+		stop:      make(chan struct{}),
+		done:      make(chan struct{}),
+	}
+	go drain.run()
+	return drain
+}
+
+func (d *telemetryExportDrain) run() {
+	defer close(d.done)
+	for {
+		select {
+		case request := <-d.collector.exports:
+			d.requests = append(d.requests, request)
+		case <-d.stop:
+			for {
+				select {
+				case request := <-d.collector.exports:
+					d.requests = append(d.requests, request)
+				default:
+					return
+				}
+			}
+		}
+	}
+}
+
+func (d *telemetryExportDrain) stopAndCollect() []*collectorpb.ExportTraceServiceRequest {
+	d.stopOnce.Do(func() {
+		close(d.stop)
+	})
+	<-d.done
+	return d.requests
+}
+
+func newTelemetryTransportTLS(t *testing.T) telemetryTransportTLS {
+	t.Helper()
+	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	template := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "localhost"},
+		NotBefore:             time.Now().Add(-time.Minute),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+		DNSNames:              []string{"localhost"},
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &privateKey.PublicKey, privateKey)
+	require.NoError(t, err)
+	certificatePEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	privateKeyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(privateKey)})
+	directory := t.TempDir()
+	certificatePath := filepath.Join(directory, "server-cert.pem")
+	privateKeyPath := filepath.Join(directory, "server-key.pem")
+	require.NoError(t, os.WriteFile(certificatePath, certificatePEM, 0o600))
+	require.NoError(t, os.WriteFile(privateKeyPath, privateKeyPEM, 0o600))
+	certificate, err := tls.LoadX509KeyPair(certificatePath, privateKeyPath)
+	require.NoError(t, err)
+	return telemetryTransportTLS{
+		option: grpc.Creds(credentials.NewTLS(&tls.Config{
+			Certificates: []tls.Certificate{certificate},
+			MinVersion:   tls.VersionTLS12,
+		})),
+		certificatePath: certificatePath,
+		certificatePEM:  string(certificatePEM),
+		privateKeyPEM:   string(privateKeyPEM),
+	}
+}
+
+func newCompiledTelemetryTransportFixture(t *testing.T) telemetryCorrelationFixture {
+	t.Helper()
+	root := t.TempDir()
+	return newTelemetryRunFixture(t, root, filepath.Join(root, "audit.jsonl"))
+}
+
+func runCompiledTelemetryWorkflow(
+	t *testing.T,
+	binary string,
+	fixture telemetryCorrelationFixture,
+	collector *telemetryCollector,
+	exportBarrier *telemetryExportBarrier,
+	environment map[string]string,
+	args ...string,
+) compiledTelemetryRunResult {
+	t.Helper()
+	exportDrain := startTelemetryExportDrain(collector)
+	defer exportDrain.stopAndCollect()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	command := fixture.binaryCommandWithEnvironment(ctx, binary, environment, args...)
+	var outputBuffer bytes.Buffer
+	command.Stdout = &outputBuffer
+	command.Stderr = &outputBuffer
+	startedAt := time.Now()
+	require.NoError(t, command.Start())
+	commandDone := make(chan error, 1)
+	go func() {
+		commandDone <- command.Wait()
+	}()
+	if exportBarrier != nil {
+		defer exportBarrier.releaseExport()
+		exportContext, cancelExportWait := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancelExportWait()
+		select {
+		case request := <-exportBarrier.received:
+			rootSpanReceived := false
+			for _, span := range decodeExportedSpans(request) {
+				if span.name == "workflow.run" {
+					rootSpanReceived = true
+					break
+				}
+			}
+			require.True(t, rootSpanReceived, "collector export before command return must contain workflow.run")
+			select {
+			case commandErr := <-commandDone:
+				t.Fatalf("compiled telemetry workflow returned before collector received workflow.run: %T", commandErr)
+			default:
+			}
+			exportBarrier.releaseExport()
+		case commandErr := <-commandDone:
+			t.Fatalf("compiled telemetry workflow returned before collector received workflow.run: %T", commandErr)
+		case <-exportContext.Done():
+			t.Fatal("timed out waiting for collector to receive workflow.run before command return")
+		}
+	}
+	commandErr := <-commandDone
+	elapsed := time.Since(startedAt)
+	outputBytes := outputBuffer.Bytes()
+	output := string(outputBytes)
+	if commandErr != nil {
+		t.Fatalf("compiled telemetry workflow failed: %T", commandErr)
+	}
+	require.NotNil(t, command.ProcessState)
+	assert.Zero(t, command.ProcessState.ExitCode())
+
+	checkpoint := fixture.loadOnlyCheckpoint(t)
+	assert.Equal(t, workflow.StatusCompleted, checkpoint.Status)
+	assert.Zero(t, checkpoint.ExitCode)
+	var result struct {
+		WorkflowID string `json:"workflow_id"`
+		Status     string `json:"status"`
+		Error      string `json:"error"`
+		DurationMS *int64 `json:"duration_ms"`
+	}
+	require.NoError(t, json.Unmarshal(outputBytes, &result))
+	assert.Equal(t, checkpoint.WorkflowID, result.WorkflowID)
+	assert.Equal(t, "completed", result.Status)
+	assert.Empty(t, result.Error)
+	require.NotNil(t, result.DurationMS)
+	assert.GreaterOrEqual(t, *result.DurationMS, int64(0))
+
+	requests := exportDrain.stopAndCollect()
+	spans := make([]exportedSpan, 0)
+	for _, request := range requests {
+		spans = append(spans, decodeExportedSpans(request)...)
+	}
+	require.NotEmpty(t, spans, "telemetry export was not flushed before command return")
+	rootSpans := make([]exportedSpan, 0, 1)
+	for _, span := range spans {
+		if span.name == "workflow.run" {
+			rootSpans = append(rootSpans, span)
+		}
+	}
+	require.NotEmpty(t, rootSpans)
+	for _, span := range rootSpans {
+		assert.Equal(t, checkpoint.WorkflowID, span.attributes["workflow_id"])
+		assert.Equal(t, checkpoint.HistoryRecordID, span.attributes["attempt_id"])
+	}
+	return compiledTelemetryRunResult{
+		output: output, spans: spans, elapsed: elapsed,
+		workflowID: checkpoint.WorkflowID, attemptID: checkpoint.HistoryRecordID,
+	}
+}
+
+func assertNoTelemetryExport(t *testing.T, collector *telemetryCollector) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+	defer cancel()
+	for {
+		select {
+		case request := <-collector.exports:
+			if len(decodeExportedSpans(request)) > 0 {
+				t.Fatal("losing telemetry receiver received spans")
+			}
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func assertCompiledTelemetryArtifactsSafe(
+	t *testing.T,
+	fixture telemetryCorrelationFixture,
+	result compiledTelemetryRunResult,
+	forbidden map[string]string,
+) {
+	t.Helper()
+	channels := map[string]string{"command output": result.output, "exported spans": fmt.Sprint(result.spans)}
+	if audit, err := os.ReadFile(fixture.auditPath); err == nil {
+		channels["audit log"] = string(audit)
+	} else {
+		t.Error("failed to read telemetry audit log")
+	}
+	for label, value := range forbidden {
+		if value == "" {
+			continue
+		}
+		for channel, content := range channels {
+			if strings.Contains(content, value) {
+				t.Errorf("%s contains %s", channel, label)
+			}
+		}
+	}
+}
+
 func TestCorrelationIdentifiersExcludeSensitiveValues(t *testing.T) {
 	assertDecoderCoversEveryOTLPValueType(t)
 	for index := range 5 {
@@ -1989,21 +2369,55 @@ func (f telemetryCorrelationFixture) prepareTelemetryRun(
 }
 
 func (f telemetryCorrelationFixture) binaryCommand(ctx context.Context, binary string, args ...string) *exec.Cmd {
+	return f.binaryCommandWithEnvironment(ctx, binary, nil, args...)
+}
+
+func (f telemetryCorrelationFixture) binaryCommandWithEnvironment(
+	ctx context.Context,
+	binary string,
+	environmentOverrides map[string]string,
+	args ...string,
+) *exec.Cmd {
 	commandArgs := append([]string{"--storage", f.storageDir, "--no-color"}, args...)
 	command := exec.CommandContext(ctx, binary, commandArgs...) //nolint:gosec // Binary and arguments are test-owned values.
 	command.Dir = f.projectDir
-	command.Env = append(os.Environ(),
-		"XDG_DATA_HOME="+f.xdgDataHome,
-		"XDG_CONFIG_HOME="+f.xdgConfigHome,
-		"AWF_CONFIG_PATH="+f.configPath,
-		"AWF_WORKFLOWS_PATH="+f.workflowsDir,
-		"AWF_PLUGINS_PATH="+f.pluginsDir,
-		"AWF_AUDIT_LOG="+f.auditPath,
-		"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=",
-		"OTEL_EXPORTER_OTLP_ENDPOINT=",
-		"OTEL_SERVICE_NAME=",
-	)
+	replacements := map[string]string{
+		"XDG_DATA_HOME":                         f.xdgDataHome,
+		"XDG_CONFIG_HOME":                       f.xdgConfigHome,
+		"AWF_CONFIG_PATH":                       f.configPath,
+		"AWF_WORKFLOWS_PATH":                    f.workflowsDir,
+		"AWF_PLUGINS_PATH":                      f.pluginsDir,
+		"AWF_AUDIT_LOG":                         f.auditPath,
+		"OTEL_EXPORTER_OTLP_TRACES_ENDPOINT":    "",
+		"OTEL_EXPORTER_OTLP_ENDPOINT":           "",
+		"OTEL_EXPORTER_OTLP_TRACES_CERTIFICATE": "",
+		"OTEL_EXPORTER_OTLP_CERTIFICATE":        "",
+		"OTEL_SERVICE_NAME":                     "",
+	}
+	for key, value := range environmentOverrides {
+		replacements[key] = value
+	}
+	command.Env = replaceEnvironment(os.Environ(), replacements)
 	return command
+}
+
+func replaceEnvironment(environment []string, replacements map[string]string) []string {
+	result := make([]string, 0, len(environment)+len(replacements))
+	for _, entry := range environment {
+		key, _, _ := strings.Cut(entry, "=")
+		if _, replace := replacements[key]; !replace {
+			result = append(result, entry)
+		}
+	}
+	keys := make([]string, 0, len(replacements))
+	for key := range replacements {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		result = append(result, key+"="+replacements[key])
+	}
+	return result
 }
 
 func (f telemetryCorrelationFixture) runFailedThenResume(t *testing.T, collector *telemetryCollector) runResumeEvidence {

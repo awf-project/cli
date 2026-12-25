@@ -152,3 +152,11 @@
 {"ts":1798148542,"op":"assert","clause":"trigger('test_telemetry_privacy_through_public_root_command','',project)"}
 {"ts":1798148542,"op":"assert","clause":"rule('benchmark_telemetry_profiles_through_public_workflow',test,'Always benchmark telemetry profiles through the same successful public-root workflow using isolated, real filesystem-backed execution.',medium,'implement')"}
 {"ts":1798148542,"op":"assert","clause":"trigger('benchmark_telemetry_profiles_through_public_workflow','',project)"}
+{"ts":1798165594,"op":"assert","clause":"rule('resolve_otlp_endpoint_once_with_transport_preserved',architecture,'Always resolve OTLP endpoint precedence once and normalize its terminal root slash while preserving explicit HTTP, HTTPS, and legacy bare-host transport semantics.',high,'implement')"}
+{"ts":1798165594,"op":"assert","clause":"trigger('resolve_otlp_endpoint_once_with_transport_preserved','',project)"}
+{"ts":1798165594,"op":"assert","clause":"rule('enforce_configured_otlp_transport_at_provider_boundary',architecture,'Always translate normalized OTLP provider configuration into a scheme-aware programmatic gRPC endpoint without rereading endpoint environment variables.',high,'implement')"}
+{"ts":1798165594,"op":"assert","clause":"trigger('enforce_configured_otlp_transport_at_provider_boundary','',project)"}
+{"ts":1798165594,"op":"assert","clause":"rule('isolate_cli_telemetry_endpoint_environment',test,'Always clear both standard OTLP endpoint environment variables in no-endpoint CLI telemetry tests so ambient configuration cannot affect results.',high,'implement')"}
+{"ts":1798165594,"op":"assert","clause":"trigger('isolate_cli_telemetry_endpoint_environment','',project)"}
+{"ts":1798165594,"op":"assert","clause":"rule('test_public_cli_otlp_transport_delivery',test,'Always test public CLI telemetry delivery through plaintext and trusted-TLS OTLP collectors, asserting receiver selection and endpoint-root behavior.',high,'implement')"}
+{"ts":1798165595,"op":"assert","clause":"trigger('test_public_cli_otlp_transport_delivery','',project)"}
