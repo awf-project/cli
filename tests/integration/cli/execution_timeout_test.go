@@ -35,29 +35,72 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	collectorpb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
+	resourcepb "go.opentelemetry.io/proto/otlp/resource/v1"
+	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
 	"google.golang.org/grpc"
 )
 
 type telemetryCollector struct {
 	collectorpb.UnimplementedTraceServiceServer
-	exports chan *collectorpb.ExportTraceServiceRequest
+	exports       chan *collectorpb.ExportTraceServiceRequest
+	barrierMu     sync.RWMutex
+	exportBarrier *telemetryExportBarrier
+}
+
+type telemetryExportBarrier struct {
+	received    chan *collectorpb.ExportTraceServiceRequest
+	release     chan struct{}
+	blockOnce   sync.Once
+	releaseOnce sync.Once
 }
 
 func (c *telemetryCollector) Export(ctx context.Context, request *collectorpb.ExportTraceServiceRequest) (*collectorpb.ExportTraceServiceResponse, error) {
+	c.barrierMu.RLock()
+	barrier := c.exportBarrier
+	c.barrierMu.RUnlock()
+	if barrier != nil && telemetryRequestContainsSpan(request, "workflow.run") {
+		barrier.blockOnce.Do(func() {
+			barrier.received <- request
+			select {
+			case <-barrier.release:
+			case <-ctx.Done():
+			}
+		})
+	}
 	select {
 	case c.exports <- request:
-		return &collectorpb.ExportTraceServiceResponse{}, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+
+	return &collectorpb.ExportTraceServiceResponse{}, nil
 }
 
-func newTelemetryCollector(t testing.TB) (*telemetryCollector, string) {
+func (c *telemetryCollector) blockWorkflowRunExportResponse(t testing.TB) *telemetryExportBarrier {
+	t.Helper()
+	barrier := &telemetryExportBarrier{
+		received: make(chan *collectorpb.ExportTraceServiceRequest, 1),
+		release:  make(chan struct{}),
+	}
+	c.barrierMu.Lock()
+	c.exportBarrier = barrier
+	c.barrierMu.Unlock()
+	t.Cleanup(barrier.releaseExport)
+	return barrier
+}
+
+func (b *telemetryExportBarrier) releaseExport() {
+	b.releaseOnce.Do(func() {
+		close(b.release)
+	})
+}
+
+func newTelemetryCollector(t testing.TB, options ...grpc.ServerOption) (*telemetryCollector, string) {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	collector := &telemetryCollector{exports: make(chan *collectorpb.ExportTraceServiceRequest, 1)}
-	server := grpc.NewServer()
+	server := grpc.NewServer(options...)
 	collectorpb.RegisterTraceServiceServer(server, collector)
 	go func() {
 		_ = server.Serve(listener)
@@ -67,6 +110,65 @@ func newTelemetryCollector(t testing.TB) (*telemetryCollector, string) {
 		_ = listener.Close()
 	})
 	return collector, listener.Addr().String()
+}
+
+func TestTelemetryCollectorWorkflowRunBarrierIgnoresEarlierBatches(t *testing.T) {
+	collector := &telemetryCollector{exports: make(chan *collectorpb.ExportTraceServiceRequest, 2)}
+	barrier := collector.blockWorkflowRunExportResponse(t)
+
+	childRequest := telemetryExportRequest("shell.execute")
+	_, err := collector.Export(t.Context(), childRequest)
+	require.NoError(t, err)
+	select {
+	case <-barrier.received:
+		t.Fatal("child-only export triggered workflow.run barrier")
+	default:
+	}
+
+	rootRequest := telemetryExportRequest("workflow.run")
+	exportDone := make(chan error, 1)
+	go func() {
+		_, exportErr := collector.Export(t.Context(), rootRequest)
+		exportDone <- exportErr
+	}()
+	select {
+	case received := <-barrier.received:
+		assert.Same(t, rootRequest, received)
+	case <-time.After(time.Second):
+		t.Fatal("workflow.run export did not trigger barrier")
+	}
+	select {
+	case <-exportDone:
+		t.Fatal("workflow.run export returned before barrier release")
+	default:
+	}
+
+	barrier.releaseExport()
+	require.NoError(t, <-exportDone)
+}
+
+func telemetryExportRequest(spanNames ...string) *collectorpb.ExportTraceServiceRequest {
+	spans := make([]*tracepb.Span, 0, len(spanNames))
+	for _, name := range spanNames {
+		spans = append(spans, &tracepb.Span{Name: name})
+	}
+	return &collectorpb.ExportTraceServiceRequest{ResourceSpans: []*tracepb.ResourceSpans{{
+		Resource:   &resourcepb.Resource{},
+		ScopeSpans: []*tracepb.ScopeSpans{{Spans: spans}},
+	}}}
+}
+
+func telemetryRequestContainsSpan(request *collectorpb.ExportTraceServiceRequest, name string) bool {
+	for _, resource := range request.ResourceSpans {
+		for _, scope := range resource.ScopeSpans {
+			for _, span := range scope.Spans {
+				if span.Name == name {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func TestRunCommand_CompletesWorkWithoutConfiguredTimeout(t *testing.T) {

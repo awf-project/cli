@@ -74,14 +74,13 @@ func NewTracerProvider(ctx context.Context, cfg Config) (*TracerProvider, error)
 		return nil, fmt.Errorf("otel provider: %w", httpx.RedactError(err))
 	}
 
-	opts := []otlptracegrpc.Option{
-		otlptracegrpc.WithEndpoint(cfg.Endpoint),
-	}
+	scheme := "https"
 	if cfg.Insecure {
-		opts = append(opts, otlptracegrpc.WithInsecure())
+		scheme = "http"
 	}
+	endpointURL := scheme + "://" + cfg.Endpoint
 
-	exp, err := newOTLPGRPCExporter(ctx, opts...)
+	exp, err := newOTLPGRPCExporter(ctx, otlptracegrpc.WithEndpointURL(endpointURL))
 	if err != nil {
 		return nil, fmt.Errorf("create otlp grpc exporter: %w", httpx.RedactError(err))
 	}

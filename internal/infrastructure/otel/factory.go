@@ -95,6 +95,9 @@ func providerConfigFromTracerConfig(cfg TracerConfig) Config {
 	} else if strings.HasPrefix(endpoint, "http://") {
 		endpoint = strings.TrimPrefix(endpoint, "http://")
 	}
+	if root, ok := strings.CutSuffix(endpoint, "/"); ok && !strings.ContainsAny(root, "/?#") {
+		endpoint = root
+	}
 
 	return Config{
 		Endpoint:    endpoint,
