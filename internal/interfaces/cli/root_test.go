@@ -2,15 +2,214 @@ package cli_test
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/awf-project/cli/internal/application"
+	"github.com/awf-project/cli/internal/domain/pluginmodel"
+	"github.com/awf-project/cli/internal/domain/workflow"
+	"github.com/awf-project/cli/internal/infrastructure/store"
 	"github.com/awf-project/cli/internal/interfaces/cli"
 	"github.com/spf13/cobra"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
+
+type rootOptionEventRecorder struct {
+	mu     sync.Mutex
+	events []*pluginmodel.DomainEvent
+}
+
+func (r *rootOptionEventRecorder) Publish(_ context.Context, event *pluginmodel.DomainEvent) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, event)
+	return nil
+}
+
+func (*rootOptionEventRecorder) Close() error { return nil }
+
+func (r *rootOptionEventRecorder) count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.events)
+}
+
+func TestExecutionSetupOptionsApplyThroughRootCommands(t *testing.T) {
+	const (
+		projectCanary    = "root-option-project-reference-canary"
+		pluginCanary     = "root-option-plugin-canary"
+		inputCanary      = "root-option-workflow-input-canary"
+		transcriptCanary = "root-option-transcript-canary"
+	)
+
+	root := t.TempDir()
+	workflowDir := filepath.Join(root, "workflows")
+	storagePath := filepath.Join(root, "storage-path-canary")
+	require.NoError(t, os.MkdirAll(workflowDir, 0o700))
+	workflowYAML := `name: root-option-events
+version: "1.0.0"
+inputs:
+  - name: secret
+    type: string
+    required: false
+states:
+  initial: work
+  work:
+    type: step
+    command: "true"
+    on_success: done
+  done:
+    type: terminal
+    status: success
+`
+	require.NoError(t, os.WriteFile(filepath.Join(workflowDir, "root-option-events.yaml"), []byte(workflowYAML), 0o600))
+	configPath := filepath.Join(root, "config.yaml")
+	require.NoError(t, os.WriteFile(configPath, []byte("project_reference: "+projectCanary+"\n"), 0o600))
+	t.Setenv("AWF_CONFIG_HOME", filepath.Join(root, "config-home"))
+	t.Setenv("AWF_CONFIG_PATH", configPath)
+	t.Setenv("AWF_WORKFLOWS_PATH", workflowDir)
+	t.Setenv("XDG_DATA_HOME", filepath.Join(root, "data"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
+	t.Setenv("XDG_STATE_HOME", filepath.Join(root, "state"))
+	t.Setenv("AWF_PLUGINS_DIR", filepath.Join(root, pluginCanary))
+
+	assertOutputSafe := func(t *testing.T, output string) {
+		t.Helper()
+		for _, canary := range []string{projectCanary, pluginCanary, inputCanary, transcriptCanary, storagePath} {
+			assert.NotContains(t, output, canary)
+		}
+	}
+
+	for _, mode := range []string{"run", "resume", "serve"} {
+		t.Run(mode, func(t *testing.T) {
+			recorder := &rootOptionEventRecorder{}
+			cmd := cli.NewRootCommand(cli.WithExecutionSetupOptions(application.WithEventPublisher(recorder)))
+			output := new(bytes.Buffer)
+			cmd.SetOut(output)
+			cmd.SetErr(output)
+			switch mode {
+			case "run":
+				cmd.SetArgs([]string{"--storage", storagePath, "run", "root-option-events", "--input", "secret=" + inputCanary})
+				require.NoError(t, cmd.ExecuteContext(t.Context()))
+			case "resume":
+				stateStore := store.NewJSONStore(filepath.Join(storagePath, "states"))
+				state := workflow.NewExecutionContext("root-option-resume", "root-option-events")
+				state.Status = workflow.StatusFailed
+				state.CurrentStep = "work"
+				require.NoError(t, stateStore.Save(t.Context(), state))
+				cmd.SetArgs([]string{"--storage", storagePath, "resume", state.WorkflowID})
+				require.NoError(t, cmd.ExecuteContext(t.Context()))
+			case "serve":
+				exerciseRootServeOptions(t, cmd, storagePath, inputCanary, recorder)
+			}
+			assert.Positive(t, recorder.count())
+			assertOutputSafe(t, output.String())
+		})
+	}
+}
+
+func exerciseRootServeOptions(t *testing.T, cmd *cobra.Command, storagePath, inputCanary string, recorder *rootOptionEventRecorder) {
+	t.Helper()
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := listener.Addr().(*net.TCPAddr).Port
+	require.NoError(t, listener.Close())
+
+	cmd.SetArgs([]string{"--storage", storagePath, "serve", "--host", "127.0.0.1", "--port", fmt.Sprint(port)})
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- cmd.ExecuteContext(ctx) }()
+	stopped := false
+	t.Cleanup(func() {
+		if stopped {
+			return
+		}
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("serve command did not stop")
+		}
+	})
+
+	// Keep spare connections from the shared transport out of server shutdown.
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 5 * time.Second}
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+	require.Eventually(t, func() bool {
+		req, reqErr := http.NewRequestWithContext(t.Context(), http.MethodGet, baseURL+"/docs", http.NoBody)
+		if reqErr != nil {
+			return false
+		}
+		resp, reqErr := client.Do(req)
+		if reqErr != nil {
+			return false
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode == http.StatusOK
+	}, 10*time.Second, 50*time.Millisecond)
+
+	req, err := http.NewRequestWithContext(
+		t.Context(), http.MethodPost, baseURL+"/api/workflows/local/root-option-events/run",
+		strings.NewReader(`{"inputs":{"secret":"`+inputCanary+`"}}`),
+	)
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	require.NoError(t, err)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.Equal(t, http.StatusAccepted, resp.StatusCode, string(body))
+	var runResponse struct {
+		Body struct {
+			ExecutionID string `json:"execution_id"`
+		} `json:"body"`
+	}
+	require.NoError(t, json.Unmarshal(body, &runResponse))
+	require.NotEmpty(t, runResponse.Body.ExecutionID)
+
+	require.Eventually(t, func() bool {
+		statusReq, reqErr := http.NewRequestWithContext(
+			t.Context(), http.MethodGet, baseURL+"/api/executions/"+runResponse.Body.ExecutionID, http.NoBody,
+		)
+		if reqErr != nil {
+			return false
+		}
+		statusResp, reqErr := client.Do(statusReq)
+		if reqErr != nil {
+			return false
+		}
+		defer statusResp.Body.Close()
+		var status struct {
+			Body struct {
+				Status string `json:"status"`
+			} `json:"body"`
+		}
+		return json.NewDecoder(statusResp.Body).Decode(&status) == nil && status.Body.Status == "completed"
+	}, 10*time.Second, 50*time.Millisecond)
+
+	require.Eventually(t, func() bool { return recorder.count() > 0 }, time.Second, 10*time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+		stopped = true
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve command did not stop")
+	}
+}
 
 func TestRootCommand_InvalidFormatPreservesDiagnosticAndExitCode(t *testing.T) {
 	for _, autoFacade := range []bool{false, true} {

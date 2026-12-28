@@ -173,20 +173,12 @@ func TestSubscribeRegistersAndStartsGoroutine(t *testing.T) {
 	bus := NewEventBus(logger)
 	defer bus.Close()
 
-	baseGoroutines := runtime.NumGoroutine()
-
-	deliverer := &mockEventDeliverer{
-		deliverFunc: func(ctx context.Context, event *pluginmodel.DomainEvent) ([]*pluginmodel.DomainEvent, error) {
-			return nil, nil
-		},
-	}
-
+	deliverer := &mockEventDeliverer{}
 	bus.Subscribe("plugin-1", []string{"test.*"}, deliverer)
-
-	time.Sleep(50 * time.Millisecond)
-	afterGoroutines := runtime.NumGoroutine()
-
-	assert.Greater(t, afterGoroutines, baseGoroutines, "goroutine should be started for delivery")
+	require.NoError(t, bus.Publish(t.Context(), &pluginmodel.DomainEvent{Type: "test.started"}))
+	require.Eventually(t, func() bool {
+		return deliverer.getCallCount() == 1
+	}, time.Second, time.Millisecond)
 }
 
 func TestPublishDeliversToMatchingPatterns(t *testing.T) {
@@ -313,26 +305,17 @@ func TestUnsubscribeStopsGoroutineAndRemovesSubscription(t *testing.T) {
 	bus := NewEventBus(logger)
 	defer bus.Close()
 
-	baseGoroutines := runtime.NumGoroutine()
-
-	deliverer := &mockEventDeliverer{
-		deliverFunc: func(ctx context.Context, event *pluginmodel.DomainEvent) ([]*pluginmodel.DomainEvent, error) {
-			return nil, nil
-		},
-	}
-
-	bus.Subscribe("plugin-1", []string{"test.*"}, deliverer)
-	time.Sleep(50 * time.Millisecond)
-
-	afterSubscribeGoroutines := runtime.NumGoroutine()
-	assert.Greater(t, afterSubscribeGoroutines, baseGoroutines)
+	bus.Subscribe("plugin-1", []string{"test.*"}, &mockEventDeliverer{})
+	sub := bus.subscriptions["plugin-1"]
+	require.NotNil(t, sub)
 
 	bus.Unsubscribe("plugin-1")
-	time.Sleep(50 * time.Millisecond)
-
-	afterUnsubscribeGoroutines := runtime.NumGoroutine()
-
-	assert.Equal(t, baseGoroutines, afterUnsubscribeGoroutines, "goroutine should be stopped after unsubscribe")
+	assert.NotContains(t, bus.subscriptions, "plugin-1")
+	select {
+	case <-sub.stopped:
+	default:
+		t.Fatal("Unsubscribe returned before the delivery goroutine stopped")
+	}
 }
 
 func TestGoroutineCountReturnsToBaselineAfterUnsubscribeAll(t *testing.T) {
