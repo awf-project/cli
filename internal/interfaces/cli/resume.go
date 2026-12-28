@@ -237,10 +237,22 @@ func runResume(cmd *cobra.Command, cfg *Config, workflowID string, inputFlags []
 // buildResumeFacade returns a run-capable facade and its idempotent cleanup.
 // On setup failure it releases any resources acquired before the error.
 func buildResumeFacade(cmd *cobra.Command, cfg *Config, formatter *ui.Formatter) (ports.WorkflowFacade, func(), error) {
+	return buildResumeFacadeWithHistoryStore(cmd, cfg, formatter, func(path string) (ports.HistoryStore, error) {
+		return store.NewSQLiteHistoryStore(path)
+	})
+}
+
+// buildResumeFacadeWithHistoryStore keeps lifecycle observability local to the
+// CLI composition boundary while buildResumeFacade retains production defaults.
+func buildResumeFacadeWithHistoryStore(
+	cmd *cobra.Command,
+	cfg *Config,
+	formatter *ui.Formatter,
+	openHistory func(string) (ports.HistoryStore, error),
+) (ports.WorkflowFacade, func(), error) {
 	ctx := cmd.Context()
 	if err := ctx.Err(); err != nil {
-		var cleanup func()
-		return nil, cleanup, err
+		return nil, nil, err
 	}
 
 	silentOutput := cfg.OutputFormat == ui.FormatJSON || cfg.OutputFormat == ui.FormatTable
@@ -251,13 +263,11 @@ func buildResumeFacade(cmd *cobra.Command, cfg *Config, formatter *ui.Formatter)
 	}
 	projectCfg, err := loadProjectConfig(logger)
 	if err != nil {
-		var cleanup func()
-		return nil, cleanup, fmt.Errorf("config error: %w", err)
+		return nil, nil, fmt.Errorf("config error: %w", err)
 	}
 	profile, err := resolveTelemetryProfile(cmd, cfg, projectCfg)
 	if err != nil {
-		var cleanup func()
-		return nil, cleanup, err
+		return nil, nil, err
 	}
 
 	resources := &resumeResources{}
@@ -273,7 +283,16 @@ func buildResumeFacade(cmd *cobra.Command, cfg *Config, formatter *ui.Formatter)
 		return nil, cleanup, fmt.Errorf("config error: %w", err)
 	}
 
-	facade, err := resources.build(ctx, cfg, logger, tracer, agentAliases, projectCfg.ProjectReference)
+	facade, err := resources.build(
+		ctx,
+		cfg,
+		logger,
+		tracer,
+		agentAliases,
+		application.NotifyConfig{DefaultBackend: projectCfg.Notify.DefaultBackend},
+		projectCfg.ProjectReference,
+		openHistory,
+	)
 	if err != nil {
 		cleanup()
 	}
@@ -323,9 +342,11 @@ func (r *resumeResources) build(
 	logger ports.Logger,
 	tracer ports.Tracer,
 	aliases map[string]agents.Alias,
+	notifyConfig application.NotifyConfig,
 	projectReference string,
+	openHistory func(string) (ports.HistoryStore, error),
 ) (ports.WorkflowFacade, error) {
-	historyStore, err := store.NewSQLiteHistoryStore(filepath.Join(cfg.StoragePath, "history.db"))
+	historyStore, err := openHistory(filepath.Join(cfg.StoragePath, "history.db"))
 	if err != nil {
 		return nil, fmt.Errorf("failed to open history store: %w", err)
 	}
@@ -344,24 +365,11 @@ func (r *resumeResources) build(
 	}
 
 	opts := []application.SetupOption{
-		application.WithAgentAliases(aliases),
-		application.WithProjectReference(projectReference),
-		application.WithHistoryStore(historyStore),
-		application.WithAgentRoleRepository(roles.NewFilesystemAgentRoleRepository(logger)),
 		application.WithUserInputReader(ui.NewStdinInputReader(os.Stdin, os.Stdout)),
-		application.WithPluginState(plugins.Service),
-		application.WithPluginService(plugins.Service),
-		// Resume reads the pack name from the saved state.
-		application.WithPackContext("", newPackResolver(newPackDiscoverer())),
-		application.WithPluginProviders(resumePluginProviders(cfg, plugins, logger)),
+		application.WithTracer(tracer),
 	}
-	if plugins.EventPublisher != nil {
-		opts = append(opts, application.WithEventPublisher(plugins.EventPublisher))
-	}
-	opts = append(opts, application.WithTracer(tracer))
 	opts = r.withAudit(opts, logger)
 	opts, recorder := r.withTranscript(opts, logger, cfg.StoragePath)
-	opts = append(opts, cfg.ExecutionSetupOptions...)
 
 	repo := NewWorkflowRepository()
 	stateStore := store.NewJSONStore(cfg.StoragePath + "/states")
@@ -369,7 +377,30 @@ func (r *resumeResources) build(
 	if shellExecutor == nil {
 		shellExecutor = executor.NewShellExecutor()
 	}
-	result, err := application.NewExecutionSetup(repo, stateStore, shellExecutor, logger, opts...).Build(ctx)
+	result, err := assembleExecutionWiring(ctx, executionWiringParams{
+		Repository:          repo,
+		StateStore:          stateStore,
+		CommandExecutor:     shellExecutor,
+		Logger:              logger,
+		AgentAliases:        aliases,
+		NotifyConfig:        notifyConfig,
+		ProjectReference:    projectReference,
+		HistoryStore:        historyStore,
+		TemplatePaths:       []string{".awf/templates", filepath.Join(cfg.StoragePath, "templates")},
+		AgentRoleRepository: roles.NewFilesystemAgentRoleRepository(logger),
+		CLIExecutor:         agents.NewExecCLIExecutor(),
+		// Resume restores the authoritative pack name from persisted state.
+		PackName:           "",
+		PackWorkflowLoader: newPackResolver(newPackDiscoverer()),
+		PluginProviders:    terminalPluginProviders(cfg, plugins, logger),
+		PluginState:        plugins.Service,
+		PluginService:      plugins.Service,
+		EventPublisher:     plugins.EventPublisher,
+		RecorderFactory:    NewRecorderFactory(),
+		TranscriptDir:      filepath.Join(cfg.StoragePath, "transcripts"),
+		ModeOptions:        opts,
+		InjectedOptions:    cfg.ExecutionSetupOptions,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize execution: %w", err)
 	}
@@ -380,16 +411,6 @@ func (r *resumeResources) build(
 		return nil, fmt.Errorf("resume: failed to construct run-capable facade")
 	}
 	return facade, nil
-}
-
-// Resume validates operations before running, so it needs the same providers as run.
-func resumePluginProviders(cfg *Config, plugins *PluginSystemResult, logger ports.Logger) application.PluginProviders {
-	providers := application.PluginProviders{Operations: discoveredOperationProvider(cfg, plugins)}
-	if plugins.RPCManager != nil {
-		providers.Validators = plugins.RPCManager.ValidatorProvider(0)
-		providers.StepTypes = plugins.RPCManager.StepTypeProvider(logger)
-	}
-	return providers
 }
 
 func (r *resumeResources) withAudit(opts []application.SetupOption, logger ports.Logger) []application.SetupOption {
@@ -416,11 +437,7 @@ func (r *resumeResources) withTranscript(
 		return opts, nil
 	}
 	r.transcriptCleanup = cleanup
-	return append(opts,
-		application.WithRecorder(recorder),
-		application.WithRecorderFactory(NewRecorderFactory()),
-		application.WithTranscriptDir(filepath.Join(storagePath, "transcripts")),
-	), recorder
+	return append(opts, application.WithRecorder(recorder)), recorder
 }
 
 // runResumeViaFacade resumes a run through ports.WorkflowFacade.Resume (T069).

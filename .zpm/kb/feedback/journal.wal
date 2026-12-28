@@ -160,3 +160,5 @@
 {"ts":1798165594,"op":"assert","clause":"trigger('isolate_cli_telemetry_endpoint_environment','',project)"}
 {"ts":1798165594,"op":"assert","clause":"rule('test_public_cli_otlp_transport_delivery',test,'Always test public CLI telemetry delivery through plaintext and trusted-TLS OTLP collectors, asserting receiver selection and endpoint-root behavior.',high,'implement')"}
 {"ts":1798165595,"op":"assert","clause":"trigger('test_public_cli_otlp_transport_delivery','',project)"}
+{"ts":1798432735,"op":"assert","clause":"rule('centralize_cli_execution_dependency_wiring',architecture,'Always centralize fresh, resumed, and HTTP execution dependency wiring in one CLI-local assembler while preserving mode-specific lifecycle ownership.',high,'implement')"}
+{"ts":1798432735,"op":"assert","clause":"trigger('centralize_cli_execution_dependency_wiring','',project)"}

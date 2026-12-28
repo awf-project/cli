@@ -16,6 +16,13 @@ func TestMain(m *testing.M) {
 	flag.Parse()
 	verifyAudit := isUnfilteredTestRun()
 
+	// CLI tests must not inspect or remove registrations from the developer's
+	// Gemini or OpenCode installation. The agents package tests purge separately.
+	if err := os.Setenv("AWF_MCP_PROXY_NO_PURGE", "1"); err != nil {
+		fmt.Fprintln(os.Stderr, "isolate MCP registrations:", err)
+		os.Exit(1)
+	}
+
 	dataHome, err := os.MkdirTemp("", "awf-cli-test-xdg-")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "create test XDG data root: %v\n", err)

@@ -40,7 +40,7 @@ func NewApp(cfg *Config) *App {
 // RootOption configures dependencies for an embedded root command.
 type RootOption func(*Config)
 
-// WithExecutionSetupOptions extends execution wiring for fresh and resumed runs.
+// WithExecutionSetupOptions extends execution wiring for fresh, served, and resumed execution.
 func WithExecutionSetupOptions(opts ...application.SetupOption) RootOption {
 	return func(cfg *Config) { cfg.ExecutionSetupOptions = append(cfg.ExecutionSetupOptions, opts...) }
 }
@@ -163,7 +163,7 @@ Examples:
 	cmd.AddCommand(newErrorCommand(cfg))
 	cmd.AddCommand(newUpgradeCommand(cfg))
 	cmd.AddCommand(tui.NewCommand())
-	cmd.AddCommand(NewServeCommand())
+	cmd.AddCommand(newServeCommand(cfg))
 	cmd.AddCommand(newMCPServeCommand(Deps{}))
 	cmd.AddCommand(newACPServeCommand(Deps{}))
 
