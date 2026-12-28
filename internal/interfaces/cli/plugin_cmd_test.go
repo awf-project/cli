@@ -210,25 +210,26 @@ func TestPluginInitCommand_ForceIsPassedThroughToRepositoryGeneration(t *testing
 	assert.NotContains(t, string(readPluginInitTestFile(t, filepath.Join(outputDir, "go.mod"))), "module stale")
 }
 
-func TestPluginInitCommand_UnsupportedKindValidatorReturnsAnExplicitUnsupportedKindErrorNamingOperation(t *testing.T) {
+func TestPluginInitCommand_UnsupportedKindReturnsAllSupportedKinds(t *testing.T) {
 	outputDir := filepath.Join(t.TempDir(), "awf-plugin-example")
 
 	out, err := executePluginInitCommand(
 		t,
 		[]string{
 			"plugin", "init", "awf-plugin-example",
-			"--kind", "validator",
+			"--kind", "adapter",
 			"--output", outputDir,
 		}...,
 	)
 
 	require.Error(t, err, "plugin init output:\n%s", out)
-	structErr := requirePluginInitCommandValidationError(t, err, "kind", "validator", "unsupported-kind")
+	structErr := requirePluginInitCommandValidationError(t, err, "kind", "adapter", "unsupported-kind")
 	assert.Equal(
 		t,
-		`USER.INPUT.VALIDATION_FAILED: invalid plugin init kind "validator" violates unsupported-kind: unsupported plugin init kind "validator"; supported kind is "operation"`,
+		`USER.INPUT.VALIDATION_FAILED: invalid plugin init kind "adapter" violates unsupported-kind: unsupported plugin init kind "adapter"; supported kinds are "operation" and "canonical-port"`,
 		structErr.Message,
 	)
+	assert.Empty(t, out)
 	assert.NoDirExists(t, outputDir)
 }
 
@@ -241,27 +242,31 @@ func TestPluginInitCommand_RepeatedKindAndCommaSeparatedKindFailWithSingleKindGu
 	}{
 		{
 			name:      "repeated --kind",
-			args:      []string{"plugin", "init", "awf-plugin-example", "--kind", "operation", "--kind", "validator"},
-			wantValue: []string{"operation", "validator"},
-			wantMessage: `USER.INPUT.VALIDATION_FAILED: invalid plugin init kind ["operation" "validator"] violates single-kind: ` +
+			args:      []string{"plugin", "init", "awf-plugin-example", "--kind", "operation", "--kind", "canonical-port"},
+			wantValue: []string{"operation", "canonical-port"},
+			wantMessage: `USER.INPUT.VALIDATION_FAILED: invalid plugin init kind ["operation" "canonical-port"] violates single-kind: ` +
 				`choose exactly one --kind value; awf plugin init supports a single scaffold kind`,
 		},
 		{
 			name:      "comma-separated --kind",
-			args:      []string{"plugin", "init", "awf-plugin-example", "--kind", "operation,validator"},
-			wantValue: "operation,validator",
-			wantMessage: `USER.INPUT.VALIDATION_FAILED: invalid plugin init kind "operation,validator" violates single-kind: ` +
-				`choose exactly one --kind value; supported kind is "operation"`,
+			args:      []string{"plugin", "init", "awf-plugin-example", "--kind", "operation,canonical-port"},
+			wantValue: "operation,canonical-port",
+			wantMessage: `USER.INPUT.VALIDATION_FAILED: invalid plugin init kind "operation,canonical-port" violates single-kind: ` +
+				`choose exactly one --kind value; supported kinds are "operation" and "canonical-port"`,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			out, err := executePluginInitCommand(t, tt.args...)
+			outputDir := filepath.Join(t.TempDir(), "awf-plugin-example")
+			args := append(append([]string{}, tt.args...), "--output", outputDir)
+			out, err := executePluginInitCommand(t, args...)
 
 			require.Error(t, err, "plugin init output:\n%s", out)
 			structErr := requirePluginInitCommandValidationError(t, err, "kind", tt.wantValue, "single-kind")
 			assert.Equal(t, tt.wantMessage, structErr.Message)
+			assert.Empty(t, out)
+			assert.NoDirExists(t, outputDir)
 		})
 	}
 }
@@ -287,16 +292,47 @@ func TestPluginInitCommand_InvalidPluginNamesReturnUserFacingValidationErrorsBef
 	assert.NoDirExists(t, outputDir)
 }
 
-func TestPluginInitCommand_HelpListsOnlyImplementedOperationKind(t *testing.T) {
+func TestPluginInitCommand_HelpListsAllImplementedKinds(t *testing.T) {
 	out, err := executePluginInitCommand(t, "plugin", "init", "--help")
 
 	require.NoError(t, err, "plugin init help output:\n%s", out)
-	assert.Contains(t, out, "operation")
+	assert.Contains(t, out, "operation       Generate an operation plugin scaffold.")
+	assert.Contains(t, out, "canonical-port  Generate a backend-neutral canonical-port plugin scaffold.")
 	assert.Contains(t, strings.ToLower(out), "supported")
-	assert.Contains(t, out, "plugin scaffold kind (supported: operation)")
+	assert.Contains(t, out, "plugin scaffold kind (supported: operation, canonical-port)")
 	assert.NotContains(t, strings.ToLower(out), "future")
 	assert.NotContains(t, strings.ToLower(out), "deferred")
 	assert.NotContains(t, out, "validator")
+}
+
+func TestPluginInitCommand_CanonicalPortCreatesPortableContractScaffold(t *testing.T) {
+	outputDir := filepath.Join(t.TempDir(), "awf-plugin-notifier")
+
+	out, err := executePluginInitCommand(
+		t,
+		[]string{
+			"plugin", "init", "awf-plugin-notifier",
+			"--kind", "canonical-port",
+			"--output", outputDir,
+		}...,
+	)
+
+	require.NoError(t, err, "plugin init output:\n%s", out)
+	assertPluginInitGeneratedFileSet(t, outputDir)
+	assert.Contains(
+		t,
+		string(readPluginInitTestFile(t, filepath.Join(outputDir, "README.md"))),
+		"This scaffold is a backend-neutral canonical notification port.",
+	)
+	assert.Equal(t, []string{
+		"cd " + outputDir,
+		"make test",
+		"make build",
+		"make install-local",
+		"awf plugin enable awf-plugin-notifier",
+		"awf plugin list --operations",
+		"awf run examples/demo.yaml",
+	}, nonEmptyPluginInitOutputLines(out))
 }
 
 func TestPluginListCommand_HasLsAlias(t *testing.T) {
@@ -1210,6 +1246,9 @@ capabilities:
 
 func executePluginInitCommand(t *testing.T, args ...string) (string, error) {
 	t.Helper()
+	dataRoot := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", dataRoot)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dataRoot, "config"))
 
 	cmd := cli.NewRootCommand()
 	var out bytes.Buffer
@@ -1228,9 +1267,12 @@ func requirePluginInitCommandValidationError(t *testing.T, err error, field stri
 	require.True(t, errors.As(err, &structErr), "error must be a *domerrors.StructuredError; got %T: %v", err, err)
 	assert.Equal(t, domerrors.ErrorCodeUserInputValidationFailed, structErr.Code)
 	assert.Equal(t, 1, structErr.ExitCode())
-	assert.Equal(t, field, structErr.Details["field"])
-	assert.Equal(t, value, structErr.Details["value"])
-	assert.Equal(t, rule, structErr.Details["rule"])
+	assert.Equal(t, map[string]any{
+		"field": field,
+		"value": value,
+		"rule":  rule,
+	}, structErr.Details)
+	assert.Nil(t, structErr.Cause)
 
 	return structErr
 }

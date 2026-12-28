@@ -13,6 +13,7 @@ const (
 	pluginInitDistributionPrefix = "awf-plugin-"
 	pluginInitExampleName        = "awf-plugin-example"
 	pluginInitKindOperation      = "operation"
+	pluginInitKindCanonicalPort  = "canonical-port"
 )
 
 var pluginInitDistributionNamePattern = regexp.MustCompile(`^awf-plugin-[a-z0-9]+(?:-[a-z0-9]+)*$`)
@@ -96,24 +97,25 @@ func validatePluginInitKind(rawValue string) (kind string, err error) {
 	if rawValue == "" {
 		return pluginInitKindOperation, nil
 	}
+	supportedKinds := formatPluginInitSupportedKinds()
 	if strings.Contains(rawValue, ",") {
 		return kind, newPluginInitValidationError(
 			"kind",
 			rawValue,
 			"single-kind",
-			fmt.Sprintf("choose exactly one --kind value; supported kind is %q", pluginInitKindOperation),
+			fmt.Sprintf("choose exactly one --kind value; supported kinds are %s", supportedKinds),
 		)
 	}
-	if rawValue != pluginInitKindOperation {
+	if _, ok := pluginInitTemplateRegistryEntryForKind(rawValue); !ok {
 		return kind, newPluginInitValidationError(
 			"kind",
 			rawValue,
 			"unsupported-kind",
-			fmt.Sprintf("unsupported plugin init kind %q; supported kind is %q", rawValue, pluginInitKindOperation),
+			fmt.Sprintf("unsupported plugin init kind %q; supported kinds are %s", rawValue, supportedKinds),
 		)
 	}
 
-	return pluginInitKindOperation, nil
+	return rawValue, nil
 }
 
 func normalizePluginInitOutput(distributionName, output string) (outputDir string, err error) {
