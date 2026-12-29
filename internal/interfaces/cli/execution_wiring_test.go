@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -171,17 +172,8 @@ func executeResumeFixture(t *testing.T, endpoint, _ string, events *executionWir
 	return execCtx
 }
 
-func checkTerminalWiring(t *testing.T, wantPack string, build func(*testing.T, string, string, *executionWiringEventPublisher, *executionWiringRecorderFactory) *workflow.ExecutionContext) {
+func startExecutionWiringAgent(t *testing.T) (*httptest.Server, <-chan map[string]any) {
 	t.Helper()
-	const roleCanary = "terminal-wiring-role-canary"
-	t.Setenv("AWF_CONFIG_HOME", t.TempDir())
-	dataRoot := t.TempDir()
-	t.Setenv("XDG_DATA_HOME", dataRoot)
-	rolesDir := t.TempDir()
-	require.NoError(t, os.MkdirAll(filepath.Join(rolesDir, "expert"), 0o700))
-	require.NoError(t, os.WriteFile(filepath.Join(rolesDir, "expert", "AGENTS.md"), []byte(roleCanary), 0o600))
-	t.Setenv("AWF_ROLES_PATH", rolesDir)
-
 	requests := make(chan map[string]any, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		defer request.Body.Close()
@@ -193,6 +185,21 @@ func checkTerminalWiring(t *testing.T, wantPack string, build func(*testing.T, s
 		_, _ = io.WriteString(writer, `{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop","index":0}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2},"model":"probe-model"}`)
 	}))
 	t.Cleanup(server.Close)
+	return server, requests
+}
+
+func checkTerminalWiring(t *testing.T, wantPack string, build func(*testing.T, string, string, *executionWiringEventPublisher, *executionWiringRecorderFactory) *workflow.ExecutionContext) {
+	t.Helper()
+	const roleCanary = "terminal-wiring-role-canary"
+	t.Setenv("AWF_CONFIG_HOME", t.TempDir())
+	dataRoot := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", dataRoot)
+	rolesDir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(rolesDir, "expert"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(rolesDir, "expert", "AGENTS.md"), []byte(roleCanary), 0o600))
+	t.Setenv("AWF_ROLES_PATH", rolesDir)
+
+	server, requests := startExecutionWiringAgent(t)
 
 	events := &executionWiringEventPublisher{}
 	recorders := &executionWiringRecorderFactory{}
@@ -225,17 +232,7 @@ func TestServeExecutionWiringPreservesCapabilities(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(rolesDir, "expert", "AGENTS.md"), []byte(roleCanary), 0o600))
 	t.Setenv("AWF_ROLES_PATH", rolesDir)
 
-	requests := make(chan map[string]any, 1)
-	agentServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		defer request.Body.Close()
-		var payload map[string]any
-		if err := json.NewDecoder(request.Body).Decode(&payload); err == nil {
-			requests <- payload
-		}
-		writer.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(writer, `{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop","index":0}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2},"model":"probe-model"}`)
-	}))
-	t.Cleanup(agentServer.Close)
+	agentServer, requests := startExecutionWiringAgent(t)
 
 	configPath := filepath.Join(root, "project", "config.yaml")
 	require.NoError(t, os.MkdirAll(filepath.Dir(configPath), 0o700))
@@ -290,8 +287,15 @@ func TestServeExecutionWiringPreservesCapabilities(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("served agent provider did not receive a request")
 	}
-	require.Eventually(t, func() bool { return deliverer.count() > 0 }, time.Second, 10*time.Millisecond)
+	// Shutdown drains queued callbacks, including any late duplicates.
 	stop()
+	var lifecycle []string
+	for _, event := range deliverer.snapshot() {
+		if event.Metadata["workflow_id"] == parentRunID && strings.HasPrefix(event.Type, "workflow.") {
+			lifecycle = append(lifecycle, event.Type)
+		}
+	}
+	require.Equal(t, []string{workflow.EventWorkflowStarted, workflow.EventWorkflowCompleted}, lifecycle)
 	assertExecutionWiringOutputSafe(t, output.String(), transcriptDir, roleCanary)
 	assertServeChildTranscript(t, transcriptDir, parentRunID)
 }
@@ -407,20 +411,48 @@ func TestServeExecutionWiringPreservesFailureContracts(t *testing.T) {
 		assert.NotContains(t, output.String(), "serve: failed to initialize plugins:")
 	})
 
-	t.Run("service-only initialization remains valid", func(t *testing.T) {
-		root := t.TempDir()
-		configureExecutionWiringServeEnvironment(t, root)
-		originalInit := serveInitPluginSystem
-		serveInitPluginSystem = func(context.Context, []string, string, string, ports.Logger) (*pluginmgr.SystemResult, error) {
-			return &pluginmgr.SystemResult{
-				Service: application.NewPluginService(nil, nil, testmocks.NewMockLogger()),
-				Cleanup: func() {},
-			}, nil
-		}
-		t.Cleanup(func() { serveInitPluginSystem = originalInit })
-		_, _, stop := startExecutionWiringServe(t, NewServeCommand())
-		stop()
-	})
+	for _, scenario := range []struct {
+		name        string
+		serviceOnly bool
+	}{
+		{name: "service-only initialization remains valid", serviceOnly: true},
+		{name: "absent plugin directory"},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			root := t.TempDir()
+			configureExecutionWiringServeEnvironment(t, root)
+			t.Setenv("AWF_WORKFLOWS_PATH", root)
+			pluginDir := filepath.Join(root, "plugins")
+			t.Setenv("AWF_PLUGINS_PATH", pluginDir)
+			require.NoError(t, os.WriteFile(filepath.Join(root, "child.yaml"), []byte(terminalWiringChildYAML), 0o600))
+			var initializedDirs []string
+			cleanupCalls := 0
+			if scenario.serviceOnly {
+				require.NoError(t, os.Mkdir(pluginDir, 0o700))
+				originalInit := serveInitPluginSystem
+				serveInitPluginSystem = func(_ context.Context, dirs []string, _, _ string, logger ports.Logger) (*pluginmgr.SystemResult, error) {
+					initializedDirs = slices.Clone(dirs)
+					return &pluginmgr.SystemResult{
+						Service: application.NewPluginService(nil, nil, logger),
+						Cleanup: func() { cleanupCalls++ },
+					}, nil
+				}
+				t.Cleanup(func() { serveInitPluginSystem = originalInit })
+			} else {
+				require.NoDirExists(t, pluginDir)
+			}
+			cfg := DefaultConfig()
+			cfg.StoragePath = filepath.Join(root, "storage")
+			base, client, stop := startExecutionWiringServe(t, newServeCommand(cfg))
+			id := postExecutionWiringRun(t, client, base, "local/child", map[string]any{})
+			require.Equal(t, string(ports.RunStateCompleted), waitExecutionWiringStatus(t, client, base, id))
+			stop()
+			if scenario.serviceOnly {
+				require.Equal(t, []string{pluginDir}, initializedDirs)
+				require.Equal(t, 1, cleanupCalls)
+			}
+		})
+	}
 
 	t.Run("post-acquisition alias error preserves identity and cleanup", func(t *testing.T) {
 		root := t.TempDir()
@@ -848,10 +880,10 @@ func (d *executionWiringEventDeliverer) DeliverEvent(_ context.Context, event *p
 	return []*pluginmodel.DomainEvent{}, nil
 }
 
-func (d *executionWiringEventDeliverer) count() int {
+func (d *executionWiringEventDeliverer) snapshot() []*pluginmodel.DomainEvent {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return len(d.events)
+	return slices.Clone(d.events)
 }
 
 func configureExecutionWiringServeEnvironment(t *testing.T, root string) {
@@ -1464,8 +1496,9 @@ func TestExecutionWiringBuildsSharedCapabilities(t *testing.T) {
 		assertExecutionWiringOutputSafe(t, runErr.Error(), "role-content", secretCanary)
 		assertExecutionWiringOutputSafe(t, fmt.Sprint(logger.GetMessages()), "role-content", secretCanary)
 		assert.Equal(t, []string{"expert"}, roleNames)
-		require.Len(t, cliExecutor.GetStartCalls(), 1)
-		assert.Equal(t, "mcp-serve", cliExecutor.GetStartCalls()[0].Args[0])
+		calls := cliExecutor.GetStartCalls()
+		require.Len(t, calls, 1)
+		assert.Equal(t, "mcp-serve", calls[0].Args[0])
 	})
 
 	t.Run("mode and injected options override shared capabilities in order", func(t *testing.T) {
@@ -1521,10 +1554,12 @@ func TestExecutionWiringBuildsSharedCapabilities(t *testing.T) {
 		_, runErr := result.ExecService.RunWithWorkflowAndRunID(t.Context(), wf, nil, "plugin-run")
 
 		require.NoError(t, runErr)
-		require.Len(t, operationProvider.GetExecuteCalls(), 1)
-		assert.Equal(t, "fixture.run", operationProvider.GetExecuteCalls()[0].Name)
-		require.NotEmpty(t, eventPublisher.GetEvents())
-		for _, event := range eventPublisher.GetEvents() {
+		calls := operationProvider.GetExecuteCalls()
+		require.Len(t, calls, 1)
+		assert.Equal(t, "fixture.run", calls[0].Name)
+		events := eventPublisher.GetEvents()
+		require.NotEmpty(t, events)
+		for _, event := range events {
 			assert.Equal(t, secretCanary, event.Metadata["project_reference"])
 		}
 	})
@@ -1638,6 +1673,31 @@ func TestExecutionWiringOmitsUnavailablePluginCapabilities(t *testing.T) {
 }
 
 func TestExecutionWiringKeepsModeSpecificStateExplicit(t *testing.T) {
+	t.Run("injected publisher replaces configured publisher", func(t *testing.T) {
+		configured := testmocks.NewMockEventPublisher()
+		override := testmocks.NewMockEventPublisher()
+		wiring, err := assembleExecutionWiring(t.Context(), executionWiringParams{
+			Repository:      testmocks.NewMockWorkflowRepository(),
+			StateStore:      testmocks.NewMockStateStore(),
+			CommandExecutor: testmocks.NewMockCommandExecutor(),
+			Logger:          testmocks.NewMockLogger(),
+			EventPublisher:  configured,
+			InjectedOptions: []application.SetupOption{application.WithEventPublisher(override)},
+		})
+		require.NoError(t, err)
+		t.Cleanup(wiring.Cleanup)
+		const id = "override-run"
+		_, err = wiring.ExecService.RunWithWorkflowAndRunID(t.Context(), executionWiringTerminalWorkflow("override"), nil, id)
+		require.NoError(t, err)
+		require.Empty(t, configured.GetEvents())
+		events := override.GetEvents()
+		require.Len(t, events, 2)
+		for i, kind := range []string{workflow.EventWorkflowStarted, workflow.EventWorkflowCompleted} {
+			require.Equal(t, kind, events[i].Type)
+			require.Equal(t, id, events[i].Metadata["workflow_id"])
+		}
+	})
+
 	modeRecorder := &executionWiringRecorder{}
 	reader := &executionWiringInputReader{}
 	sharedFactory := &executionWiringRecorderFactory{}
