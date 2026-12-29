@@ -1,6 +1,5 @@
 //go:build integration
 
-// Feature: F111
 package cli_test
 
 import (
@@ -25,6 +24,15 @@ import (
 )
 
 func TestPluginInitReleasePackaging(t *testing.T) {
+	for _, scaffold := range pluginInitScaffolds {
+		t.Run(scaffold.kind, func(t *testing.T) {
+			testPluginInitReleasePackaging(t, scaffold)
+		})
+	}
+}
+
+func testPluginInitReleasePackaging(t *testing.T, scaffold pluginInitScaffold) {
+	t.Helper()
 	if testing.Short() {
 		t.Skip("skipping integration test")
 	}
@@ -35,8 +43,8 @@ func TestPluginInitReleasePackaging(t *testing.T) {
 	awfBin := buildPluginInitReleasePackagingAWF(t, ctx)
 	env := pluginInitReleasePackagingEnv(t)
 	workspace := t.TempDir()
-	outputDir := filepath.Join(workspace, "awf-plugin-example")
-	distributionName := "awf-plugin-example"
+	outputDir := filepath.Join(workspace, scaffold.distributionName)
+	distributionName := scaffold.distributionName
 	expectedArchiveName := fmt.Sprintf("%s_0.1.0_%s_%s.tar.gz", distributionName, runtime.GOOS, runtime.GOARCH)
 	expectedArchivePath := filepath.Join(outputDir, "dist", expectedArchiveName)
 	alternateGOOS, alternateGOARCH := alternatePluginInitReleasePackagingPlatform()
@@ -46,7 +54,7 @@ func TestPluginInitReleasePackaging(t *testing.T) {
 			t, ctx, workspace, env, awfBin,
 			[]string{
 				"plugin", "init", distributionName,
-				"--kind", "operation",
+				"--kind", scaffold.kind,
 				"--output", outputDir,
 			},
 		)
@@ -124,13 +132,14 @@ func buildPluginInitReleasePackagingAWF(t *testing.T, ctx context.Context) strin
 
 	repoRoot := pluginInitReleasePackagingRepoRoot(t)
 	binPath := filepath.Join(t.TempDir(), "awf")
-	runPluginInitReleasePackagingCommand(t, ctx, repoRoot, os.Environ(), "go", []string{"build", "-o", binPath, "./cmd/awf"})
+	runPluginInitReleasePackagingCommand(t, ctx, repoRoot, os.Environ(), "go", []string{"build", "-buildvcs=false", "-o", binPath, "./cmd/awf"})
 	return binPath
 }
 
 func pluginInitReleasePackagingEnv(t *testing.T) []string {
 	t.Helper()
-	return pluginInitIntegrationEnv(t)
+	env, _ := pluginInitIntegrationEnv(t, rootGoDirective(t, pluginInitReleasePackagingRepoRoot(t)))
+	return env
 }
 
 func pluginInitReleasePackagingRepoRoot(t *testing.T) string {

@@ -13,6 +13,8 @@ import (
 
 const awfPluginSDKModulePath = "github.com/awf-project/cli"
 
+const emptyPluginInitValue = ""
+
 var awfModuleVersionPattern = regexp.MustCompile(`^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$`)
 
 type pluginInitFile struct {
@@ -56,6 +58,15 @@ func newPluginInitReleaseTemplateData(options pluginInitOptions) pluginInitRelea
 }
 
 func renderPluginInitTemplate(options pluginInitOptions) ([]pluginInitFile, error) {
+	entry, ok := pluginInitTemplateRegistryEntryForKind(options.kind)
+	if !ok {
+		return nil, fmt.Errorf("render plugin init template: unsupported kind %q", options.kind)
+	}
+
+	return renderPluginInitTemplateDescriptors(options, entry.descriptors)
+}
+
+func renderPluginInitTemplateDescriptors(options pluginInitOptions, descriptors []pluginInitTemplateDescriptor) ([]pluginInitFile, error) {
 	localAWFModulePath, hasLocalAWFModule := currentAWFModulePath()
 	awfModuleVersion, err := currentAWFModuleVersion(hasLocalAWFModule)
 	if err != nil {
@@ -71,7 +82,6 @@ func renderPluginInitTemplate(options pluginInitOptions) ([]pluginInitFile, erro
 		Release:            newPluginInitReleaseTemplateData(options),
 	}
 
-	descriptors := operationPluginInitTemplates
 	files := make([]pluginInitFile, 0, len(descriptors))
 	for _, descriptor := range descriptors {
 		tmpl, err := template.New(descriptor.path).Parse(descriptor.template)
@@ -125,7 +135,7 @@ func currentAWFModuleVersion(hasLocalAWFModule bool) (string, error) {
 		return version, nil
 	}
 
-	return "", fmt.Errorf(
+	return emptyPluginInitValue, fmt.Errorf(
 		"cannot scaffold plugin SDK dependency: run awf plugin init from an AWF source checkout or use a released awf binary with a semantic version",
 	)
 }
@@ -145,7 +155,7 @@ func currentAWFModulePath() (string, bool) {
 		}
 	}
 
-	return "", false
+	return emptyPluginInitValue, false
 }
 
 func findAWFModuleRoot(start string) (string, bool) {

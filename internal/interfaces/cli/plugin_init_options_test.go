@@ -102,6 +102,13 @@ func TestPluginInitKind_ValidatePluginInitKindOperationSucceeds(t *testing.T) {
 	assert.Equal(t, "operation", got)
 }
 
+func TestPluginInitKind_ValidatePluginInitKindCanonicalPortSucceeds(t *testing.T) {
+	got, err := validatePluginInitKind("canonical-port")
+
+	require.NoError(t, err)
+	assert.Equal(t, "canonical-port", got)
+}
+
 func TestPluginInitKind_ValidatePluginInitKindEmptyResolvesToOperation(t *testing.T) {
 	got, err := validatePluginInitKind("")
 
@@ -109,32 +116,49 @@ func TestPluginInitKind_ValidatePluginInitKindEmptyResolvesToOperation(t *testin
 	assert.Equal(t, "operation", got)
 }
 
-func TestPluginInitKind_ValidatePluginInitKindValidatorReturnsUnsupportedKindErrorNamingOperationAsSupportedKind(t *testing.T) {
-	_, err := validatePluginInitKind("validator")
+func TestPluginInitKind_ValidatePluginInitKindUnsupportedValueNamesAllSupportedKinds(t *testing.T) {
+	got, err := validatePluginInitKind("adapter")
 
-	structErr := requirePluginInitValidationError(t, err, "kind", "validator")
-	assert.Contains(t, structErr.Error(), "unsupported")
-	assert.Contains(t, structErr.Error(), `supported kind is "operation"`)
+	assert.Empty(t, got)
+	structErr := requirePluginInitValidationError(t, err, "kind", "adapter")
+	assert.Equal(t, map[string]any{
+		"field": "kind",
+		"value": "adapter",
+		"rule":  "unsupported-kind",
+	}, structErr.Details)
+	assert.Nil(t, structErr.Cause)
+	assert.Equal(t, `USER.INPUT.VALIDATION_FAILED: invalid plugin init kind "adapter" violates unsupported-kind: unsupported plugin init kind "adapter"; supported kinds are "operation" and "canonical-port"`, structErr.Error())
 }
 
-func TestPluginInitKind_ValidatePluginInitKindOperationValidatorRejectsCommaSeparatedKindsWithSingleKindGuidance(t *testing.T) {
-	_, err := validatePluginInitKind("operation,validator")
+func TestPluginInitKind_ValidatePluginInitKindCommaSeparatedValuesFailWithSingleKindGuidance(t *testing.T) {
+	got, err := validatePluginInitKind("operation,canonical-port")
 
-	structErr := requirePluginInitValidationError(t, err, "kind", "operation,validator")
-	assert.Contains(t, structErr.Error(), "choose exactly one --kind value")
-	assert.Contains(t, structErr.Error(), `supported kind is "operation"`)
-	assert.NotContains(t, structErr.Error(), "future")
-	assert.NotContains(t, structErr.Error(), "MVP")
+	assert.Empty(t, got)
+	structErr := requirePluginInitValidationError(t, err, "kind", "operation,canonical-port")
+	assert.Equal(t, map[string]any{
+		"field": "kind",
+		"value": "operation,canonical-port",
+		"rule":  "single-kind",
+	}, structErr.Details)
+	assert.Nil(t, structErr.Cause)
+	assert.Equal(t, `USER.INPUT.VALIDATION_FAILED: invalid plugin init kind "operation,canonical-port" violates single-kind: choose exactly one --kind value; supported kinds are "operation" and "canonical-port"`, structErr.Error())
 }
 
 func TestPluginInitKind_RepeatedKindValuesAreRejectedAsSingleKindViolation(t *testing.T) {
-	_, err := parsePluginInitOptions([]string{"awf-plugin-example"}, pluginInitFlags{
-		kind: []string{"operation", "validator"},
+	values := []string{"operation", "canonical-port"}
+	got, err := parsePluginInitOptions([]string{"awf-plugin-example"}, pluginInitFlags{
+		kind: values,
 	})
 
-	structErr := requirePluginInitValidationError(t, err, "kind", []string{"operation", "validator"})
-	assert.Contains(t, structErr.Error(), "single")
-	assert.Contains(t, structErr.Error(), "kind")
+	assert.Empty(t, got.kind)
+	structErr := requirePluginInitValidationError(t, err, "kind", values)
+	assert.Equal(t, map[string]any{
+		"field": "kind",
+		"value": values,
+		"rule":  "single-kind",
+	}, structErr.Details)
+	assert.Nil(t, structErr.Cause)
+	assert.Equal(t, `USER.INPUT.VALIDATION_FAILED: invalid plugin init kind ["operation" "canonical-port"] violates single-kind: choose exactly one --kind value; awf plugin init supports a single scaffold kind`, structErr.Error())
 }
 
 func TestPluginInitOptions_NormalizePluginInitOutputDefaultsAndCleansWithoutAcceptingTraversalThroughPluginName(t *testing.T) {

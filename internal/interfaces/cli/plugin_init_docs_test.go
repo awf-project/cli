@@ -12,6 +12,14 @@ import (
 )
 
 func TestPluginInitGeneratedDocs(t *testing.T) {
+	xdgRoot := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", filepath.Join(xdgRoot, "data"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(xdgRoot, "config"))
+	help := pluginInitHelpOutput(t)
+	assert.Contains(t, help, "operation       Generate an operation plugin scaffold.")
+	assert.Contains(t, help, "canonical-port  Generate a backend-neutral canonical-port plugin scaffold.")
+	assert.Contains(t, help, "plugin scaffold kind (supported: operation, canonical-port)")
+
 	pluginDir := scaffoldPluginWithCLI(t)
 	readme := readGeneratedFile(t, pluginDir, "README.md")
 
@@ -116,7 +124,7 @@ func TestPluginInitGeneratedDocs(t *testing.T) {
 	)
 	assert.NotContains(t, readme, "future")
 	assert.NotContains(t, readme, "planned")
-	for _, kind := range futurePluginInitKinds() {
+	for _, kind := range unsupportedPluginInitKinds() {
 		assert.NotContains(t, readme, kind)
 	}
 }
@@ -125,34 +133,31 @@ func TestPluginInitHelp(t *testing.T) {
 	help := pluginInitHelpOutput(t)
 
 	assert.Contains(t, help, "Supported kinds:")
-	assert.Contains(t, help, "operation")
-	assert.Contains(t, help, "plugin scaffold kind (supported: operation)")
+	assert.Contains(t, help, "operation       Generate an operation plugin scaffold.")
+	assert.Contains(t, help, "canonical-port  Generate a backend-neutral canonical-port plugin scaffold.")
+	assert.Contains(t, help, "plugin scaffold kind (supported: operation, canonical-port)")
 
 	assert.NotContains(t, help, "Future/deferred kinds:")
 	assert.NotContains(t, help, "planned")
 	assert.NotContains(t, help, "deferred")
-	for _, kind := range futurePluginInitKinds() {
+	for _, kind := range unsupportedPluginInitKinds() {
 		assert.NotContains(t, help, kind)
 	}
 }
 
 func TestPluginInitUnsupportedKindReturnsError(t *testing.T) {
 	outputDir := filepath.Join(t.TempDir(), "awf-plugin-example")
-
 	out, err := executePluginInitCommand(
 		t,
 		"plugin", "init", "awf-plugin-example",
-		"--kind", "canonical-port",
+		"--kind", "adapter",
 		"--output", outputDir,
 	)
 
-	require.Error(t, err, "plugin init output:\n%s", out)
-	structErr := requirePluginInitCommandValidationError(t, err, "kind", "canonical-port", "unsupported-kind")
-	assert.Equal(
-		t,
-		`USER.INPUT.VALIDATION_FAILED: invalid plugin init kind "canonical-port" violates unsupported-kind: unsupported plugin init kind "canonical-port"; supported kind is "operation"`,
-		structErr.Message,
-	)
+	require.Error(t, err)
+	assert.Empty(t, out)
+	assert.ErrorContains(t, err, `unsupported plugin init kind "adapter"`)
+	assert.ErrorContains(t, err, `supported kinds are "operation" and "canonical-port"`)
 	assert.NoDirExists(t, outputDir)
 }
 
@@ -169,9 +174,8 @@ func pluginInitHelpOutput(t *testing.T) string {
 	return out.String()
 }
 
-func futurePluginInitKinds() []string {
+func unsupportedPluginInitKinds() []string {
 	return []string{
-		"canonical-port",
 		"adapter",
 		"direct-integration",
 		"hybrid",
