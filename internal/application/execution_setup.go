@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"os"
 
 	"github.com/awf-project/cli/internal/application/tools"
 	"github.com/awf-project/cli/internal/domain/pluginmodel"
@@ -94,29 +95,30 @@ type OutputWriterPair struct {
 type SetupOption func(*setupConfig)
 
 type setupConfig struct {
-	httpClientOptions      []httpx.Option
-	notifyConfig           NotifyConfig
-	pluginChecker          PluginStateChecker
-	pluginProviders        PluginProviders
-	tracer                 ports.Tracer
-	auditWriter            ports.AuditTrailWriter
-	recorder               ports.Recorder
-	recorderFactory        ports.RecorderFactory
-	transcriptDir          string
-	projectReference       string
-	packName               string
-	packResolver           PackWorkflowLoader
-	outputWriters          *OutputWriterPair
-	stepOutputFactory      StepOutputFactory
-	userInputReader        ports.UserInputReader
-	historyStore           ports.HistoryStore
-	templatePaths          []string
-	pluginService          *PluginService
-	eventPublisher         ports.EventPublisher
-	agentRoleRepo          ports.AgentRoleRepository
-	toolProxyCLIExec       ports.CLIExecutor
-	agentAliases           map[string]agents.Alias
-	displayRendererFactory func(stepID string) display.EventRenderer
+	httpClientOptions       []httpx.Option
+	notifyConfig            NotifyConfig
+	pluginChecker           PluginStateChecker
+	pluginProviders         PluginProviders
+	tracer                  ports.Tracer
+	auditWriter             ports.AuditTrailWriter
+	recorder                ports.Recorder
+	recorderFactory         ports.RecorderFactory
+	transcriptDir           string
+	projectReference        string
+	packName                string
+	packResolver            PackWorkflowLoader
+	outputWriters           *OutputWriterPair
+	stepOutputFactory       StepOutputFactory
+	userInputReader         ports.UserInputReader
+	historyStore            ports.HistoryStore
+	templatePaths           []string
+	pluginService           *PluginService
+	eventPublisher          ports.EventPublisher
+	agentRoleRepo           ports.AgentRoleRepository
+	toolProxyCLIExec        ports.CLIExecutor
+	httpToolRouterDecorator tools.HTTPToolRouterDecorator
+	agentAliases            map[string]agents.Alias
+	displayRendererFactory  func(stepID string) display.EventRenderer
 }
 
 // WithExecutionHTTPClientOptions configures the HTTP clients used by operations and agents.
@@ -244,6 +246,11 @@ func WithToolProxy(cliExec ports.CLIExecutor) SetupOption {
 	}
 }
 
+// WithHTTPToolRouterDecorator wraps each bound HTTP router and its cleanup for this setup.
+func WithHTTPToolRouterDecorator(decorator func(runID string, router ports.ToolRouter, cleanup func() error) (ports.ToolRouter, func() error)) SetupOption {
+	return func(c *setupConfig) { c.httpToolRouterDecorator = decorator }
+}
+
 // ExecutionSetup centralizes ExecutionService wiring.
 // It is the single authoritative place where all Set*() calls on ExecutionService
 // are performed, so both CLI runWorkflow and TUI buildBridge share an identical
@@ -349,6 +356,7 @@ func (s *ExecutionSetup) Build(_ context.Context) (*SetupResult, error) {
 		if cfg.toolProxyCLIExec != nil {
 			proxyFactory := buildToolProxyFactory(s.shellExecutor, compositeProvider)
 			proxySvc = tools.NewProxyService(cfg.toolProxyCLIExec, cfg.tracer, s.logger, proxyFactory)
+			proxySvc.SetHTTPToolRouterDecorator(cfg.httpToolRouterDecorator)
 			execSvc.SetToolProxyService(proxySvc)
 		}
 
@@ -534,7 +542,14 @@ func buildToolProxyFactory(shellExec ports.CommandExecutor, operationProvider po
 		var providers []ports.ToolProvider
 
 		if cfg.InterceptBuiltins {
-			providers = append(providers, builtins.NewProvider(builtins.WithExecutor(shellExec)))
+			rootDir, err := os.Getwd()
+			if err != nil {
+				return nil, fmt.Errorf("tool proxy: cannot determine working directory for builtin sandboxing: %w", err)
+			}
+			providers = append(providers, builtins.NewProvider(
+				builtins.WithExecutor(shellExec),
+				builtins.WithRootDir(rootDir),
+			))
 		}
 
 		if len(cfg.PluginTools) > 0 {

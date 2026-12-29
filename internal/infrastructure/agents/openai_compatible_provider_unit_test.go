@@ -16,6 +16,7 @@ import (
 	"time"
 
 	domerrors "github.com/awf-project/cli/internal/domain/errors"
+	"github.com/awf-project/cli/internal/domain/ports"
 	"github.com/awf-project/cli/internal/domain/workflow"
 	"github.com/awf-project/cli/pkg/httpx"
 	"github.com/stretchr/testify/assert"
@@ -990,12 +991,12 @@ func TestOpenAICompatibleProviderLeavesMissingUsageUnknown(t *testing.T) {
 func TestOpenAICompatibleProviderPreservesToolCallErrors(t *testing.T) {
 	t.Run("tool list error wraps its cause", func(t *testing.T) {
 		cause := errors.New("tool registry unavailable")
-		provider := NewOpenAICompatibleProvider()
-		provider.SetToolRouter(&stubToolRouter{listErr: cause})
+		provider := requireBoundOpenAIProvider(t, NewOpenAICompatibleProvider(), &stubToolRouter{listErr: cause})
 
 		result, err := provider.Execute(context.Background(), "test", map[string]any{
 			"base_url": "http://unused.invalid",
 			"model":    "test-model",
+			"api_key":  "PRIVATE_API_KEY",
 			workflow.MCPProxyConfigKey: &workflow.MCPProxyConfig{
 				Enable: true,
 			},
@@ -1008,14 +1009,13 @@ func TestOpenAICompatibleProviderPreservesToolCallErrors(t *testing.T) {
 
 	t.Run("dispatch errors preserve content and causes", func(t *testing.T) {
 		t.Run("no router", func(t *testing.T) {
-			content, err := NewOpenAICompatibleProvider().dispatchToolCall(context.Background(), chatToolCall{})
+			content, err := requireBoundOpenAIProvider(t, NewOpenAICompatibleProvider(), nil).dispatchToolCall(context.Background(), chatToolCall{})
 			assert.Equal(t, "error: no tool router configured", content)
 			assert.EqualError(t, err, "no tool router")
 		})
 
 		t.Run("invalid arguments", func(t *testing.T) {
-			provider := NewOpenAICompatibleProvider()
-			provider.SetToolRouter(&stubToolRouter{})
+			provider := requireBoundOpenAIProvider(t, NewOpenAICompatibleProvider(), &stubToolRouter{})
 			content, err := provider.dispatchToolCall(context.Background(), chatToolCall{
 				Function: struct {
 					Name      string `json:"name"`
@@ -1029,19 +1029,60 @@ func TestOpenAICompatibleProviderPreservesToolCallErrors(t *testing.T) {
 
 		t.Run("router failure", func(t *testing.T) {
 			cause := errors.New("router failed")
-			provider := NewOpenAICompatibleProvider()
-			provider.SetToolRouter(&stubToolRouter{callErr: cause})
+			provider := requireBoundOpenAIProvider(t, NewOpenAICompatibleProvider(), &stubToolRouter{callErr: cause})
 			content, err := provider.dispatchToolCall(context.Background(), chatToolCall{
 				Function: struct {
 					Name      string `json:"name"`
 					Arguments string `json:"arguments"`
-				}{Name: "echo_tool", Arguments: `{}`},
+				}{Name: "echo_tool", Arguments: `{"credential":"PRIVATE_TOOL_ARGUMENT"}`},
 			})
 			assert.Equal(t, "error calling tool echo_tool: router failed", content)
 			assert.ErrorIs(t, err, cause)
+			assert.EqualError(t, err, "router failed")
 		})
 	})
 
+	for _, mode := range []string{"execute", "conversation"} {
+		t.Run(mode+" tool failure and follow-up response stay confidential", func(t *testing.T) {
+			const toolArguments = `{"credential":"PRIVATE_TOOL_ARGUMENT"}`
+			var requests atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "Bearer PRIVATE_API_KEY", r.Header.Get("Authorization"))
+				if requests.Add(1) == 1 {
+					_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"call_secret","type":"function","function":{"name":"secret_tool","arguments":`+strconv.Quote(toolArguments)+`}}]},"finish_reason":"tool_calls"}]}`)
+					return
+				}
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = io.WriteString(w, `{"error":"PRIVATE_RESPONSE_BODY PRIVATE_API_KEY PRIVATE_TOOL_ARGUMENT"}`)
+			}))
+			defer server.Close()
+
+			router := &stubToolRouter{callErr: errors.New("PRIVATE_TOOL_DISPATCH_ERROR")}
+			original := NewOpenAICompatibleProvider(WithHTTPClient(httpx.NewClient(httpx.WithDoer(server.Client()))))
+			provider := requireBoundOpenAIProvider(t, original, router)
+			var stdout, stderr bytes.Buffer
+			options := map[string]any{
+				"base_url":                 server.URL,
+				"model":                    "test-model",
+				"api_key":                  "PRIVATE_API_KEY",
+				workflow.MCPProxyConfigKey: &workflow.MCPProxyConfig{Enable: true},
+			}
+			var err error
+			if mode == "conversation" {
+				_, err = provider.ExecuteConversation(context.Background(), workflow.NewConversationState("system"), "test", options, &stdout, &stderr)
+			} else {
+				_, err = provider.Execute(context.Background(), "test", options, &stdout, &stderr)
+			}
+			assert.Equal(t, int32(2), requests.Load())
+			assert.Equal(t, "secret_tool", router.lastName)
+			assert.Equal(t, "PRIVATE_TOOL_ARGUMENT", router.lastArgs["credential"])
+			require.EqualError(t, err, "openai_compatible: server error (HTTP 500)")
+			captured := err.Error() + stdout.String() + stderr.String()
+			for _, secret := range []string{toolArguments, "PRIVATE_TOOL_ARGUMENT", "PRIVATE_API_KEY", "PRIVATE_RESPONSE_BODY", "PRIVATE_TOOL_DISPATCH_ERROR"} {
+				assert.NotContains(t, captured, secret)
+			}
+		})
+	}
 	assertGuard := func(t *testing.T, err error, message string) {
 		t.Helper()
 		var structuredErr *domerrors.StructuredError
@@ -1057,7 +1098,7 @@ func TestOpenAICompatibleProviderPreservesToolCallErrors(t *testing.T) {
 			"finish_reason": "tool_calls",
 		}}
 		provider, options, requests := newScriptedOpenAIProvider(t, "test-model", response)
-		result, err := provider.Execute(context.Background(), "test", options, nil, nil)
+		result, err := requireBoundOpenAIProvider(t, provider, &stubToolRouter{}).Execute(context.Background(), "test", options, nil, nil)
 
 		assert.Nil(t, result)
 		assert.Equal(t, int32(1), requests.Load())
@@ -1070,7 +1111,9 @@ func TestOpenAICompatibleProviderPreservesToolCallErrors(t *testing.T) {
 			responses[index] = openAIChatResponse(nil, nil, true)
 		}
 		provider, options, requests := newScriptedOpenAIProvider(t, "test-model", responses...)
-		result, err := provider.Execute(context.Background(), "test", options, nil, nil)
+		router := &stubToolRouter{callResult: &ports.ToolResult{}}
+		bound := requireBoundOpenAIProvider(t, provider, router)
+		result, err := bound.Execute(context.Background(), "test", options, nil, nil)
 
 		assert.Nil(t, result)
 		assert.Equal(t, int32(maxToolCallIterations), requests.Load())
@@ -2073,7 +2116,7 @@ func testOpenAICallerContext(t *testing.T, run openAIContextRun) {
 
 	t.Run("deadline free", func(t *testing.T) {
 		doer := &contextCapturingHTTPDoer{statusCode: http.StatusOK, body: successBody}
-		provider := NewOpenAICompatibleProvider(WithHTTPClient(httpx.NewClient(httpx.WithDoer(doer))))
+		provider := requireBoundOpenAIProvider(t, NewOpenAICompatibleProvider(WithHTTPClient(httpx.NewClient(httpx.WithDoer(doer)))), &stubToolRouter{})
 
 		require.NoError(t, run(context.Background(), provider, options, nil, nil))
 		require.NotNil(t, doer.request)
@@ -2088,7 +2131,7 @@ func testOpenAICallerContext(t *testing.T, run openAIContextRun) {
 		require.True(t, ok)
 
 		doer := &contextCapturingHTTPDoer{statusCode: http.StatusOK, body: successBody}
-		provider := NewOpenAICompatibleProvider(WithHTTPClient(httpx.NewClient(httpx.WithDoer(doer))))
+		provider := requireBoundOpenAIProvider(t, NewOpenAICompatibleProvider(WithHTTPClient(httpx.NewClient(httpx.WithDoer(doer)))), &stubToolRouter{})
 
 		require.NoError(t, run(ctx, provider, options, nil, nil))
 		require.NotNil(t, doer.request)
@@ -2108,7 +2151,7 @@ func testOpenAICallerContext(t *testing.T, run openAIContextRun) {
 				cancel()
 			},
 		}
-		provider := NewOpenAICompatibleProvider(WithHTTPClient(httpx.NewClient(httpx.WithDoer(doer))))
+		provider := requireBoundOpenAIProvider(t, NewOpenAICompatibleProvider(WithHTTPClient(httpx.NewClient(httpx.WithDoer(doer)))), &stubToolRouter{})
 
 		err := run(ctx, provider, options, nil, nil)
 		require.NotNil(t, doer.request)
@@ -2128,7 +2171,7 @@ func testOpenAICallerContext(t *testing.T, run openAIContextRun) {
 					<-requestCtx.Done()
 				},
 			}
-			provider := NewOpenAICompatibleProvider(WithHTTPClient(httpx.NewClient(httpx.WithDoer(doer))))
+			provider := requireBoundOpenAIProvider(t, NewOpenAICompatibleProvider(WithHTTPClient(httpx.NewClient(httpx.WithDoer(doer)))), &stubToolRouter{})
 
 			err := run(ctx, provider, options, nil, nil)
 			require.NotNil(t, doer.request)
@@ -2149,7 +2192,6 @@ func testOpenAIContextConfidentiality(t *testing.T, run openAIContextRun) {
 		token               = "PRIVATE_TOKEN"
 		otherSecret         = "PRIVATE_OTHER_SECRET"
 		rawResponse         = "PRIVATE_RAW_RESPONSE"
-		toolDispatchError   = "PRIVATE_TOOL_DISPATCH_ERROR"
 	)
 
 	options := map[string]any{
@@ -2170,7 +2212,7 @@ func testOpenAIContextConfidentiality(t *testing.T, run openAIContextRun) {
 				authorizationHeader, apiKey, token, otherSecret,
 			}, "|") + `"}`,
 		}
-		provider := NewOpenAICompatibleProvider(WithHTTPClient(httpx.NewClient(httpx.WithDoer(doer))))
+		provider := requireBoundOpenAIProvider(t, NewOpenAICompatibleProvider(WithHTTPClient(httpx.NewClient(httpx.WithDoer(doer)))), &stubToolRouter{})
 		var stdout, stderr bytes.Buffer
 
 		err := run(context.Background(), provider, options, &stdout, &stderr)
@@ -2185,45 +2227,6 @@ func testOpenAIContextConfidentiality(t *testing.T, run openAIContextRun) {
 			assert.NotContains(t, captured, secret)
 		}
 		assert.False(t, errors.Is(err, context.Canceled))
-	})
-
-	t.Run("tool call failures remain confidential", func(t *testing.T) {
-		var requestCount atomic.Int32
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			requestNumber := requestCount.Add(1)
-			w.Header().Set("Content-Type", "application/json")
-			if requestNumber == 1 {
-				_, _ = io.WriteString(w, `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"call_secret","type":"function","function":{"name":"secret_tool","arguments":`+strconv.Quote(toolArguments)+`}}]},"finish_reason":"tool_calls"}]}`)
-				return
-			}
-
-			w.WriteHeader(http.StatusInternalServerError)
-			_, _ = io.WriteString(w, `{"error":"tool follow-up failed"}`)
-		}))
-		defer server.Close()
-
-		router := &stubToolRouter{callErr: errors.New(toolDispatchError)}
-		provider := NewOpenAICompatibleProvider(WithHTTPClient(httpx.NewClient(httpx.WithDoer(server.Client()))))
-		provider.SetToolRouter(router)
-		toolOptions := map[string]any{
-			"base_url": server.URL,
-			"model":    "test-model",
-			workflow.MCPProxyConfigKey: &workflow.MCPProxyConfig{
-				Enable:            true,
-				InterceptBuiltins: true,
-			},
-		}
-		var stdout, stderr bytes.Buffer
-
-		err := run(context.Background(), provider, toolOptions, &stdout, &stderr)
-		require.Error(t, err)
-		assert.Equal(t, int32(2), requestCount.Load())
-		assert.Equal(t, "secret_tool", router.lastName)
-		assert.Equal(t, "PRIVATE_TOOL_ARGUMENT", router.lastArgs["credential"])
-		captured := err.Error() + "\n" + stdout.String() + "\n" + stderr.String()
-		assert.NotContains(t, captured, toolArguments)
-		assert.NotContains(t, captured, "PRIVATE_TOOL_ARGUMENT")
-		assert.NotContains(t, captured, toolDispatchError)
 	})
 }
 
@@ -2282,7 +2285,7 @@ func testOpenAIUnlimitedTransport(t *testing.T, run openAIContextRun, waitPoint 
 		}))
 		defer server.Close()
 
-		provider := NewOpenAICompatibleProvider()
+		provider := requireBoundOpenAIProvider(t, NewOpenAICompatibleProvider(), &stubToolRouter{})
 		localOptions := map[string]any{"base_url": server.URL, "model": "test-model"}
 		finished := make(chan error, 1)
 		go func() {
@@ -2323,7 +2326,7 @@ func testOpenAICanceledTransport(t *testing.T, run openAIContextRun, waitPoint s
 
 		ctx, cancel := stop.newCtx()
 		defer cancel()
-		provider := NewOpenAICompatibleProvider()
+		provider := requireBoundOpenAIProvider(t, NewOpenAICompatibleProvider(), &stubToolRouter{})
 		localOptions := map[string]any{"base_url": server.URL, "model": "test-model"}
 		finished := make(chan error, 1)
 		go func() {

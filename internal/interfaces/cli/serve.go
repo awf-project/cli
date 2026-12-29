@@ -16,7 +16,6 @@ import (
 	"github.com/awf-project/cli/internal/infrastructure/executor"
 	infraotel "github.com/awf-project/cli/internal/infrastructure/otel"
 	"github.com/awf-project/cli/internal/infrastructure/pluginmgr"
-	"github.com/awf-project/cli/internal/infrastructure/roles"
 	"github.com/awf-project/cli/internal/infrastructure/store"
 	infraTranscript "github.com/awf-project/cli/internal/infrastructure/transcript"
 	"github.com/awf-project/cli/internal/infrastructure/workflowpkg"
@@ -133,21 +132,18 @@ func runServeWithDependencies(cmd *cobra.Command, cfg *Config, host string, port
 	// call_workflow inside a pack fails with "pack workflow loader not configured".
 	packDiscoverer := newPackDiscoverer()
 	params := executionWiringParams{
-		Repository:          repo,
-		StateStore:          stateStore,
-		CommandExecutor:     shellExecutor,
-		Logger:              logger,
-		AgentAliases:        agentAliases,
-		HistoryStore:        historyStore,
-		TemplatePaths:       []string{".awf/templates", filepath.Join(storagePath, "templates")},
-		AgentRoleRepository: roles.NewFilesystemAgentRoleRepository(logger),
-		CLIExecutor:         agents.NewExecCLIExecutor(),
-		PackName:            "",
-		PackWorkflowLoader:  newPackResolver(packDiscoverer),
-		RecorderFactory:     NewRecorderFactory(),
-		TranscriptDir:       filepath.Join(storagePath, "transcripts"),
-		ModeOptions:         []application.SetupOption{application.WithTracer(tracer)},
-		InjectedOptions:     cfg.ExecutionSetupOptions,
+		Repository:         repo,
+		StateStore:         stateStore,
+		CommandExecutor:    shellExecutor,
+		Logger:             logger,
+		AgentAliases:       agentAliases,
+		HistoryStore:       historyStore,
+		TemplatePaths:      []string{".awf/templates", filepath.Join(storagePath, "templates")},
+		PackWorkflowLoader: newPackResolver(packDiscoverer),
+		RecorderFactory:    NewRecorderFactory(),
+		TranscriptDir:      filepath.Join(storagePath, "transcripts"),
+		ModeOptions:        []application.SetupOption{application.WithTracer(tracer)},
+		InjectedOptions:    cfg.ExecutionSetupOptions,
 	}
 	if projectCfg != nil {
 		params.NotifyConfig = application.NotifyConfig{DefaultBackend: projectCfg.Notify.DefaultBackend}
@@ -196,6 +192,10 @@ func runServeWithDependencies(cmd *cobra.Command, cfg *Config, host string, port
 		api.WithWorkflowReader(httpFacade),
 		api.WithRegistryImpl(httpRegistry),
 	)
+
+	if cfg.ObserveHTTPRegistry != nil {
+		cfg.ObserveHTTPRegistry(httpRegistry)
+	}
 
 	cmd.Printf("AWF API server listening on http://%s\n", addr)
 	cmd.Printf("Swagger UI: http://%s/docs\n", addr)

@@ -2,6 +2,7 @@ package application
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -256,6 +257,12 @@ func (s *RunSession) StatusSnapshot() ports.RunStatus {
 	for i := 0; i < s.size; i++ {
 		ev := s.replayBuffer[(s.head+i)%s.replayBufferSize]
 		acc.apply(&snap, &ev)
+	}
+
+	// Cancellation shares the failure event. Only expose it after the terminal
+	// event has been recorded, once execution has persisted its outcome.
+	if snap.Status == ports.RunStateFailed && (s.cancelReason != "" || errors.Is(s.err, context.Canceled)) {
+		snap.Status = ports.RunStateCancelled
 	}
 
 	stepOrder := acc.order

@@ -23,7 +23,6 @@ import (
 	infraexpression "github.com/awf-project/cli/internal/infrastructure/expression"
 	infraotel "github.com/awf-project/cli/internal/infrastructure/otel"
 	"github.com/awf-project/cli/internal/infrastructure/repository"
-	"github.com/awf-project/cli/internal/infrastructure/roles"
 	"github.com/awf-project/cli/internal/infrastructure/store"
 	infraTranscript "github.com/awf-project/cli/internal/infrastructure/transcript"
 	"github.com/awf-project/cli/internal/infrastructure/xdg"
@@ -504,21 +503,19 @@ func (s *runSetup) build(
 	}
 
 	params := executionWiringParams{
-		Repository:          repo,
-		StateStore:          stateStore,
-		CommandExecutor:     shellExecutor,
-		Logger:              s.logger,
-		AgentAliases:        agentAliases,
-		NotifyConfig:        application.NotifyConfig{DefaultBackend: projectCfg.Notify.DefaultBackend},
-		ProjectReference:    projectCfg.ProjectReference,
-		HistoryStore:        s.historyStore,
-		TemplatePaths:       s.templatePaths,
-		AgentRoleRepository: roles.NewFilesystemAgentRoleRepository(s.logger),
-		CLIExecutor:         agents.NewExecCLIExecutor(),
-		PackName:            packName,
-		PackWorkflowLoader:  newPackResolver(newPackDiscoverer()),
-		RecorderFactory:     newRunRecorderFactory(),
-		TranscriptDir:       filepath.Join(s.cfg.StoragePath, "transcripts"),
+		Repository:         repo,
+		StateStore:         stateStore,
+		CommandExecutor:    shellExecutor,
+		Logger:             s.logger,
+		AgentAliases:       agentAliases,
+		NotifyConfig:       application.NotifyConfig{DefaultBackend: projectCfg.Notify.DefaultBackend},
+		ProjectReference:   projectCfg.ProjectReference,
+		HistoryStore:       s.historyStore,
+		TemplatePaths:      s.templatePaths,
+		PackName:           packName,
+		PackWorkflowLoader: newPackResolver(newPackDiscoverer()),
+		RecorderFactory:    newRunRecorderFactory(),
+		TranscriptDir:      filepath.Join(s.cfg.StoragePath, "transcripts"),
 		ModeOptions: append(
 			[]application.SetupOption{application.WithUserInputReader(ui.NewStdinInputReader(os.Stdin, os.Stdout))},
 			modeOptions...,

@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -113,6 +114,13 @@ func (e *ParseError) ToStructuredError() *domerrors.StructuredError {
 	// Add field if specified (for required field validation errors)
 	if e.Field != "" {
 		details["field"] = e.Field
+	}
+
+	// Step decoding joins errors. Preserve the full diagnostic and file context
+	// when an MCP proxy key failed validation during decoding.
+	var validation *domerrors.StructuredError
+	if errors.As(e.Cause, &validation) && validation.Code == domerrors.ErrorCodeUserMCPProxyUnknownKey {
+		return domerrors.NewUserError(validation.Code, e.Message, details, e.Cause)
 	}
 
 	return domerrors.NewWorkflowError(

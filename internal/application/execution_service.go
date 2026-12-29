@@ -3147,18 +3147,12 @@ func (s *ExecutionService) executeAgentStep(
 		opts["system_prompt"] = composedPrompt
 	}
 
-	// F099: Start MCP tool proxy if configured for this step. Injects the temp config
-	// path into opts so the provider's MCP injector can reference it; cleanup runs after
-	// provider.Execute / executeResumableAgentCall returns.
-	proxyCleanup, proxyErr := s.startToolProxy(stepCtx, step, opts, resolvedProvider, provider, execCtx)
+	// Use the execution-local provider for both ordinary and resumable calls.
+	provider, proxyCleanup, proxyErr := s.startToolProxy(stepCtx, step, opts, resolvedProvider, provider, execCtx)
 	if proxyErr != nil {
 		return "", fmt.Errorf("step %s: %w", step.Name, proxyErr)
 	}
-	defer func() {
-		if cleanupErr := proxyCleanup(); cleanupErr != nil {
-			s.logger.Warn("tool proxy cleanup failed", "step", step.Name, "error", cleanupErr)
-		}
-	}()
+	defer cleanupToolProxy(s.logger, step.Name, proxyCleanup)
 
 	// Record step state
 	state := workflow.StepState{
@@ -3426,7 +3420,7 @@ func (s *ExecutionService) executeConversationStep(
 	// 5. Delegate to ConversationManager
 	s.logger.Debug("executing conversation step", "step", step.Name, "provider", step.Agent.Provider)
 	result, err := s.conversationMgr.ExecuteConversation(
-		ctx,
+		withRecorder(ctx, s.recorderFor(ctx)),
 		step,
 		step.Agent.Conversation,
 		execCtx,

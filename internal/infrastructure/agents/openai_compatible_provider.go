@@ -33,7 +33,7 @@ var _ ports.AgentProvider = (*OpenAICompatibleProvider)(nil)
 //
 // Instead, MCP integration is HTTP-native and lives entirely in this file:
 //
-//   - SetToolRouter installs an application/tools.Router implementation;
+//   - BindToolRouter attaches the execution router to a provider copy;
 //   - buildToolList reads the MCPProxyConfig from options and advertises
 //     tools (respecting cfg.InterceptBuiltins) in the `tools` request field;
 //   - dispatchToolCall routes the model's tool_calls back through the
@@ -135,8 +135,11 @@ func NewOpenAICompatibleProvider(opts ...OpenAICompatibleProviderOption) *OpenAI
 	return p
 }
 
-func (p *OpenAICompatibleProvider) SetToolRouter(r ports.ToolRouter) {
-	p.toolRouter = r
+// BindToolRouter returns a provider for one execution. A nil router clears the binding.
+func (p *OpenAICompatibleProvider) BindToolRouter(r ports.ToolRouter) ports.AgentProvider {
+	bound := *p
+	bound.toolRouter = r
+	return &bound
 }
 
 func (p *OpenAICompatibleProvider) Name() string {

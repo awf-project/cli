@@ -62,7 +62,9 @@ func ParseOutputMode(s string) (OutputMode, error) {
 
 // Config holds CLI configuration.
 type Config struct {
-	ExecutionSetupOptions   []application.SetupOption
+	ExecutionSetupOptions []application.SetupOption
+	// ObserveHTTPRegistry receives the shared session registry before serve starts listening.
+	ObserveHTTPRegistry     func(*application.SessionRegistry)
 	CommandExecutor         ports.CommandExecutor
 	DiscoveredOperations    ports.OperationProvider
 	pluginSystemInitializer PluginSystemInitializer
