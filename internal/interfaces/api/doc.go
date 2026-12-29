@@ -13,6 +13,7 @@
 // The api package provides a REST API surface for AWF with the following
 // capabilities:
 //
+//   - HTTP server liveness (GET /api/health), independent of workflow dependencies
 //   - Workflow discovery and validation (GET /api/workflows, GET /api/workflows/{scope}/{name},
 //     POST /api/workflows/{scope}/{name}/validate)
 //   - Asynchronous workflow execution (POST /api/workflows/{scope}/{name}/run)

@@ -24,6 +24,13 @@ import (
 
 func TestMain(m *testing.M) {
 	if os.Getenv("AWF_PLUGIN") == "awf-plugin-v1" {
+		if dir := os.Getenv(probeDirEnv); dir != "" {
+			sdk.Serve(&lifecycleProbe{
+				BasePlugin: sdk.BasePlugin{PluginName: probeName, PluginVersion: probeVersion},
+				dir:        dir,
+			})
+			return
+		}
 		if os.Getenv("AWF_TIMEOUT_FIXTURE_DIR") != "" {
 			serveTimeoutPlugin()
 			return
@@ -46,12 +53,15 @@ type validationOperationPlugin struct {
 }
 
 func (p *validationOperationPlugin) Operations() []string {
-	if p.PluginName == validationPluginName {
-		if configured := os.Getenv("AWF_VALIDATION_OPERATIONS"); configured != "" {
-			return strings.Split(configured, ",")
-		}
+	defaults := []string{"echo", "send"}
+	if p.PluginName != validationPluginName {
+		return defaults
 	}
-	return []string{"echo", "send"}
+	configured := os.Getenv("AWF_VALIDATION_OPERATIONS")
+	if configured == "" {
+		return defaults
+	}
+	return strings.Split(configured, ",")
 }
 
 func (*validationOperationPlugin) HandleOperation(
@@ -285,8 +295,7 @@ func TestPluginSecurity_Integration_VerifyCommand(t *testing.T) {
 	assert.NoError(t, verifyErr, "verify should PASS for untampered binary (US2)")
 
 	// Tamper with binary
-	tamperedPath := tamperedPluginBinary(t, pluginPath)
-	_ = tamperedPath // Use tampered binary
+	tamperedPluginBinary(t, pluginPath)
 
 	// Reload manager
 	manager = createTestPluginManager(t, logger, tempDir)

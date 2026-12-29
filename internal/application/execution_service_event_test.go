@@ -34,8 +34,6 @@ func TestExecutionService_SetEventPublisher(t *testing.T) {
 
 		svc.SetEventPublisher(publisher)
 
-		// Verify publisher is set by attempting to use it indirectly
-		// (no public getter, so we verify through event emission behavior)
 		assert.NotNil(t, publisher)
 	})
 
@@ -43,33 +41,56 @@ func TestExecutionService_SetEventPublisher(t *testing.T) {
 		svc, _ := NewTestHarness(t).Build()
 
 		svc.SetEventPublisher(nil)
-		// Should not panic or error when set to nil
 	})
 }
 
 func TestExecutionServiceEmitsStructuredWorkflowOutcomes(t *testing.T) {
+	const workflowName = "structured-outcome"
+	const runID = "structured-outcome-run"
+	const confidentialInput = "CONFIDENTIAL_INPUT_CANARY"
+
 	tests := []struct {
-		name          string
-		command       string
-		wantOutcome   workflow.WorkflowOutcome
-		wantEventType string
+		name        string
+		command     string
+		wantStatus  workflow.ExecutionStatus
+		wantOutcome workflow.WorkflowOutcome
+		wantEvents  []string
 	}{
 		{
-			name:          "success",
-			wantOutcome:   workflow.WorkflowOutcomeSuccess,
-			wantEventType: workflow.EventWorkflowCompleted,
+			name:        "success",
+			wantStatus:  workflow.StatusCompleted,
+			wantOutcome: workflow.WorkflowOutcomeSuccess,
+			wantEvents:  []string{workflow.EventWorkflowStarted, workflow.EventWorkflowCompleted},
 		},
 		{
-			name:          "failure",
-			command:       "step-failure",
-			wantOutcome:   workflow.WorkflowOutcomeFailure,
-			wantEventType: workflow.EventWorkflowFailed,
+			name:        "command success",
+			command:     "success",
+			wantStatus:  workflow.StatusCompleted,
+			wantOutcome: workflow.WorkflowOutcomeSuccess,
+			wantEvents: []string{
+				workflow.EventWorkflowStarted, workflow.EventStepStarted,
+				workflow.EventStepCompleted, workflow.EventWorkflowCompleted,
+			},
 		},
 		{
-			name:          "cancellation",
-			command:       "cancel",
-			wantOutcome:   workflow.WorkflowOutcomeCancellation,
-			wantEventType: workflow.EventWorkflowFailed,
+			name:        "failure",
+			command:     "step-failure",
+			wantStatus:  workflow.StatusFailed,
+			wantOutcome: workflow.WorkflowOutcomeFailure,
+			wantEvents: []string{
+				workflow.EventWorkflowStarted, workflow.EventStepStarted,
+				workflow.EventStepFailed, workflow.EventWorkflowFailed,
+			},
+		},
+		{
+			name:        "cancellation",
+			command:     "cancel",
+			wantStatus:  workflow.StatusCancelled,
+			wantOutcome: workflow.WorkflowOutcomeCancellation,
+			wantEvents: []string{
+				workflow.EventWorkflowStarted, workflow.EventStepStarted,
+				workflow.EventStepFailed, workflow.EventWorkflowFailed,
+			},
 		},
 	}
 
@@ -85,7 +106,7 @@ func TestExecutionServiceEmitsStructuredWorkflowOutcomes(t *testing.T) {
 					Name: initial, Type: workflow.StepTypeCommand, Command: tt.command, OnSuccess: "terminal",
 				}
 			}
-			wf := &workflow.Workflow{Name: "structured-outcome", Initial: initial, Steps: steps}
+			wf := &workflow.Workflow{Name: workflowName, Initial: initial, Steps: steps}
 			service, _ := NewTestHarness(t).
 				WithWorkflow(wf.Name, wf).
 				WithExecutor(&structuredOutcomeExecutor{}).
@@ -93,35 +114,64 @@ func TestExecutionServiceEmitsStructuredWorkflowOutcomes(t *testing.T) {
 			publisher := testmocks.NewMockEventPublisher()
 			service.SetEventPublisher(publisher)
 
-			execCtx, _ := service.RunWithWorkflowAndRunID(
-				context.Background(), wf, map[string]any{"PASSWORD": "CONFIDENTIAL_INPUT_CANARY"}, "structured-outcome-run",
+			execCtx, err := service.RunWithWorkflowAndRunID(
+				context.Background(), wf, map[string]any{"PASSWORD": confidentialInput}, runID,
 			)
 
 			require.NotNil(t, execCtx)
-			var terminalEvents []*pluginmodel.DomainEvent
-			for _, event := range publisher.GetEvents() {
-				if event.Type == workflow.EventWorkflowCompleted || event.Type == workflow.EventWorkflowFailed {
-					terminalEvents = append(terminalEvents, event)
+			assert.Equal(t, runID, execCtx.WorkflowID)
+			assert.Equal(t, tt.wantStatus, execCtx.Status)
+			switch tt.wantOutcome {
+			case workflow.WorkflowOutcomeSuccess:
+				assert.NoError(t, err)
+			case workflow.WorkflowOutcomeFailure:
+				assert.ErrorContains(t, err, "stable command failure")
+				assert.Equal(t, 23, execCtx.ExitCode)
+			case workflow.WorkflowOutcomeCancellation:
+				assert.ErrorIs(t, err, context.Canceled)
+			}
+
+			events := publisher.GetEvents()
+			require.Len(t, events, len(tt.wantEvents))
+			for i, event := range events {
+				require.NotNil(t, event, "event %d", i)
+				require.Equal(t, tt.wantEvents[i], event.Type, "event %d", i)
+			}
+			for _, event := range events {
+				assert.Equal(t, "core", event.Source)
+				assert.Equal(t, runID, event.Metadata["workflow_id"])
+				assert.False(t, event.Timestamp.IsZero())
+				switch event.Type {
+				case workflow.EventWorkflowStarted, workflow.EventWorkflowCompleted, workflow.EventWorkflowFailed:
+					assert.Equal(t, workflowName, event.Metadata["workflow_name"])
+				case workflow.EventStepStarted, workflow.EventStepCompleted, workflow.EventStepFailed:
+					assert.Equal(t, "execute", event.Metadata["step_name"])
+				}
+				for key, value := range event.Metadata {
+					assert.NotContains(t, value, confidentialInput, "%s metadata %s", event.Type, key)
 				}
 			}
-			require.Len(t, terminalEvents, 1)
-			event := terminalEvents[0]
-			assert.Equal(t, tt.wantEventType, event.Type)
-			assert.Equal(t, string(tt.wantOutcome), event.Metadata["outcome"])
-			assert.Equal(t, execCtx.WorkflowID, event.Metadata["workflow_id"])
-			assert.Equal(t, wf.Name, event.Metadata["workflow_name"])
-			assert.Equal(t, "core", event.Source)
-			assert.False(t, event.Timestamp.IsZero())
+
+			terminal := events[len(events)-1]
+			assert.Equal(t, string(tt.wantOutcome), terminal.Metadata["outcome"])
 			if tt.wantOutcome == workflow.WorkflowOutcomeSuccess {
-				assert.NotEmpty(t, event.Metadata["duration"])
-				assert.Empty(t, event.Metadata["error"])
+				assert.NotEmpty(t, terminal.Metadata["duration"])
+				assert.Empty(t, terminal.Metadata["error"])
 			} else {
-				assert.NotEmpty(t, event.Metadata["error"])
-				assert.Empty(t, event.Metadata["duration"])
+				assert.NotEmpty(t, terminal.Metadata["error"])
+				assert.Empty(t, terminal.Metadata["duration"])
 			}
-			assert.NotContains(t, event.Metadata["outcome"], "CONFIDENTIAL_INPUT_CANARY")
 		})
 	}
+}
+
+func firstEventOfType(events []*pluginmodel.DomainEvent, kind string) *pluginmodel.DomainEvent {
+	for _, event := range events {
+		if event.Type == kind {
+			return event
+		}
+	}
+	return nil
 }
 
 func TestExecutionService_EmitEvent_WorkflowStarted(t *testing.T) {
@@ -150,14 +200,7 @@ func TestExecutionService_EmitEvent_WorkflowStarted(t *testing.T) {
 		events := publisher.GetEvents()
 		require.Greater(t, len(events), 0, "should emit at least one event")
 
-		// Find workflow.started event
-		var startedEvent *pluginmodel.DomainEvent
-		for _, e := range events {
-			if e.Type == workflow.EventWorkflowStarted {
-				startedEvent = e
-				break
-			}
-		}
+		startedEvent := firstEventOfType(events, workflow.EventWorkflowStarted)
 
 		require.NotNil(t, startedEvent, "should emit workflow.started event")
 		assert.Equal(t, workflow.EventWorkflowStarted, startedEvent.Type)
@@ -189,7 +232,6 @@ func TestExecutionService_EmitEvent_WorkflowStarted(t *testing.T) {
 
 		require.NoError(t, err)
 		assert.Equal(t, workflow.StatusCompleted, execCtx.Status)
-		// If publisher is nil, no panic should occur
 	})
 }
 
@@ -218,14 +260,7 @@ func TestExecutionService_EmitEvent_WorkflowCompleted(t *testing.T) {
 		require.NoError(t, err)
 		events := publisher.GetEvents()
 
-		// Find workflow.completed event
-		var completedEvent *pluginmodel.DomainEvent
-		for _, e := range events {
-			if e.Type == workflow.EventWorkflowCompleted {
-				completedEvent = e
-				break
-			}
-		}
+		completedEvent := firstEventOfType(events, workflow.EventWorkflowCompleted)
 
 		require.NotNil(t, completedEvent, "should emit workflow.completed event")
 		assert.Equal(t, workflow.EventWorkflowCompleted, completedEvent.Type)
@@ -267,14 +302,7 @@ func TestExecutionService_EmitEvent_WorkflowFailed(t *testing.T) {
 		// Workflow run may error due to no terminal step, which is expected
 		events := publisher.GetEvents()
 
-		// Find workflow.failed event
-		var failedEvent *pluginmodel.DomainEvent
-		for _, e := range events {
-			if e.Type == workflow.EventWorkflowFailed {
-				failedEvent = e
-				break
-			}
-		}
+		failedEvent := firstEventOfType(events, workflow.EventWorkflowFailed)
 
 		if failedEvent != nil {
 			assert.Equal(t, workflow.EventWorkflowFailed, failedEvent.Type)
@@ -370,6 +398,15 @@ func TestLoopFailureEmitsFailureEvents(t *testing.T) {
 	}
 }
 
+func firstStepEvent(events []*pluginmodel.DomainEvent, kind, step string) *pluginmodel.DomainEvent {
+	for _, event := range events {
+		if event.Type == kind && event.Metadata["step_name"] == step {
+			return event
+		}
+	}
+	return nil
+}
+
 func TestExecutionService_EmitEvent_StepStarted(t *testing.T) {
 	t.Run("emits step.started event before step execution", func(t *testing.T) {
 		wf := &workflow.Workflow{
@@ -400,22 +437,14 @@ func TestExecutionService_EmitEvent_StepStarted(t *testing.T) {
 		publisher := testmocks.NewMockEventPublisher()
 		svc.SetEventPublisher(publisher)
 
-		execCtx, err := svc.RunWithWorkflowAndRunID(context.Background(), wf, nil, "test-workflow-run")
+		_, err := svc.RunWithWorkflowAndRunID(context.Background(), wf, nil, "test-workflow-run")
 
 		require.NoError(t, err)
 		events := publisher.GetEvents()
 
-		// Find step.started event for "start" step
-		var stepStartedEvent *pluginmodel.DomainEvent
-		for _, e := range events {
-			if e.Type == workflow.EventStepStarted && e.Metadata["step_name"] == "start" {
-				stepStartedEvent = e
-				break
-			}
-		}
+		stepStartedEvent := firstStepEvent(events, workflow.EventStepStarted, "start")
 
 		require.NotNil(t, stepStartedEvent, "should emit step.started event")
-		_ = execCtx
 		assert.Equal(t, workflow.EventStepStarted, stepStartedEvent.Type)
 		assert.Equal(t, "core", stepStartedEvent.Source)
 		assert.Equal(t, "start", stepStartedEvent.Metadata["step_name"])
@@ -458,14 +487,7 @@ func TestExecutionService_EmitEvent_StepCompleted(t *testing.T) {
 		require.NoError(t, err)
 		events := publisher.GetEvents()
 
-		// Find step.completed event for "start" step
-		var stepCompletedEvent *pluginmodel.DomainEvent
-		for _, e := range events {
-			if e.Type == workflow.EventStepCompleted && e.Metadata["step_name"] == "start" {
-				stepCompletedEvent = e
-				break
-			}
-		}
+		stepCompletedEvent := firstStepEvent(events, workflow.EventStepCompleted, "start")
 
 		require.NotNil(t, stepCompletedEvent, "should emit step.completed event")
 		assert.Equal(t, workflow.EventStepCompleted, stepCompletedEvent.Type)
@@ -511,14 +533,7 @@ func TestExecutionService_EmitEvent_StepFailed(t *testing.T) {
 		require.NoError(t, err)
 		events := publisher.GetEvents()
 
-		// Find step.failed event for "start" step
-		var stepFailedEvent *pluginmodel.DomainEvent
-		for _, e := range events {
-			if e.Type == workflow.EventStepFailed && e.Metadata["step_name"] == "start" {
-				stepFailedEvent = e
-				break
-			}
-		}
+		stepFailedEvent := firstStepEvent(events, workflow.EventStepFailed, "start")
 
 		require.NotNil(t, stepFailedEvent, "should emit step.failed event")
 		assert.Equal(t, workflow.EventStepFailed, stepFailedEvent.Type)
@@ -568,14 +583,7 @@ func TestExecutionService_EmitEvent_StepRetrying(t *testing.T) {
 		require.NoError(t, err)
 		events := publisher.GetEvents()
 
-		// Find step.retrying event (if retry occurs)
-		var stepRetryingEvent *pluginmodel.DomainEvent
-		for _, e := range events {
-			if e.Type == workflow.EventStepRetrying {
-				stepRetryingEvent = e
-				break
-			}
-		}
+		stepRetryingEvent := firstEventOfType(events, workflow.EventStepRetrying)
 
 		if stepRetryingEvent != nil {
 			assert.Equal(t, workflow.EventStepRetrying, stepRetryingEvent.Type)
@@ -662,7 +670,6 @@ func TestExecutionService_EmitEvent_PublishError(t *testing.T) {
 
 		execCtx, err := svc.RunWithWorkflowAndRunID(context.Background(), wf, nil, "test-workflow-run")
 
-		// Workflow should still complete despite publish error
 		require.NoError(t, err)
 		assert.Equal(t, workflow.StatusCompleted, execCtx.Status)
 	})
@@ -736,17 +743,16 @@ func TestExecutionService_EmitEvent_SecretMasking(t *testing.T) {
 			require.NoError(t, err)
 			events := publisher.GetEvents()
 
-			// Check if any event has the key in metadata
 			for _, event := range events {
-				if val, ok := event.Metadata[tt.key]; ok {
-					if tt.shouldMask {
-						// Masked values should not contain the original value
-						assert.NotEqual(t, tt.value, val, "secret value should be masked")
-						assert.Equal(t, "***", val, "secret value should be masked with ***")
-					} else {
-						// Non-secret values should remain unchanged
-						assert.Equal(t, tt.value, val, "non-secret value should not be masked")
-					}
+				val, ok := event.Metadata[tt.key]
+				if !ok {
+					continue
+				}
+				if tt.shouldMask {
+					assert.NotEqual(t, tt.value, val, "secret value should be masked")
+					assert.Equal(t, "***", val, "secret value should be masked with ***")
+				} else {
+					assert.Equal(t, tt.value, val, "non-secret value should not be masked")
 				}
 			}
 		})

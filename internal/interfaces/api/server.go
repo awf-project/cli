@@ -106,6 +106,14 @@ func NewServer(bridge *Bridge, addr string, opts ...Option) *Server {
 	config.Info.Description = "AWF workflow execution and management API"
 	s.api = humachi.New(s.mux, config)
 
+	huma.Register(s.api, huma.Operation{
+		Method:      http.MethodGet,
+		Path:        "/api/health",
+		OperationID: "get-health",
+		Summary:     "Check HTTP server liveness without probing workflow dependencies",
+		Tags:        []string{"Health"},
+	}, getHealth)
+
 	RegisterWorkflowRoutes(s.api, NewWorkflowHandlers(s.facade, s.reader))
 	execHandlers := NewExecutionHandlers(bridge)
 	if s.facade != nil {
@@ -137,6 +145,18 @@ func NewServer(bridge *Bridge, addr string, opts ...Option) *Server {
 	}
 
 	return s
+}
+
+type healthOutput struct {
+	Body struct {
+		Status string `json:"status" enum:"ok"`
+	}
+}
+
+func getHealth(_ context.Context, _ *struct{}) (*healthOutput, error) {
+	out := &healthOutput{}
+	out.Body.Status = "ok"
+	return out, nil
 }
 
 // Start sets the server's BaseContext to ctx and calls ListenAndServe.

@@ -26,6 +26,19 @@ func newTestServer(t *testing.T) (*Server, *Bridge) {
 	return srv, bridge
 }
 
+func TestServer_HealthWithoutDependencies(t *testing.T) {
+	srv, _ := newTestServer(t)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/health", http.NoBody)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Contains(t, rec.Header().Get("Content-Type"), "application/json")
+	var body map[string]string
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	assert.Equal(t, "ok", body["status"])
+}
+
 func TestServer_RegistersAllRoutes(t *testing.T) {
 	srv, bridge := newTestServer(t)
 	ts := httptest.NewServer(srv.Handler())
@@ -41,6 +54,7 @@ func TestServer_RegistersAllRoutes(t *testing.T) {
 		// wantNot404 asserts that the route is registered; handler-returned 404s
 		// are excluded by using a known execution ID for execution-scoped routes.
 	}{
+		{"GET", "/api/health"},
 		{"GET", "/api/workflows"},
 		{"GET", "/api/workflows/local/wf-1"},
 		{"POST", "/api/workflows/local/wf-1/validate"},
@@ -99,6 +113,7 @@ func TestServer_OpenAPISpec_ValidatesAgainst31(t *testing.T) {
 	require.True(t, ok, "paths field must be an object")
 
 	expectedPaths := []string{
+		"/api/health",
 		"/api/workflows",
 		"/api/workflows/{scope}/{name}",
 		"/api/workflows/{scope}/{name}/run",
