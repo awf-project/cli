@@ -4,7 +4,7 @@ go 1.26.10
 
 require (
 	charm.land/bubbles/v2 v2.2.2
-	charm.land/bubbletea/v2 v2.4.1
+	charm.land/bubbletea/v2 v2.4.2
 	charm.land/lipgloss/v2 v2.1.2
 	github.com/coder/acp-go-sdk v0.20.0
 	github.com/containerd/errdefs v1.0.0
