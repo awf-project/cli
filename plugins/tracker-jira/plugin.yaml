@@ -1,0 +1,29 @@
+name: tracker-jira
+version: 1.0.0
+description: Jira adapter for the AWF tracker port
+awf_version: ">=0.7.0"
+author: AWF Project
+license: MIT
+capabilities:
+  - operations
+config:
+  base_url:
+    type: string
+    required: true
+    description: "Jira instance URL (ex: https://company.atlassian.net)"
+  auth_mode:
+    type: string
+    required: false
+    description: "basic par défaut, bearer pour un PAT Jira Server/Data Center"
+  email:
+    type: string
+    required: false
+    description: "Email du compte Jira, obligatoire en mode basic"
+  api_token:
+    type: string
+    required: true
+    description: "Jeton API Jira ou PAT en mode bearer"
+  default_project:
+    type: string
+    required: false
+    description: "Projet par defaut pour la creation d'issues"

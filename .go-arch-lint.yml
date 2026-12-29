@@ -306,6 +306,12 @@ components:
   plugin-tracker:
     in: plugins/tracker
 
+  plugin-tracker-linear:
+    in: plugins/tracker-linear
+
+  plugin-tracker-jira:
+    in: plugins/tracker-jira
+
   infra-expression:
     in: internal/infrastructure/expression
 
@@ -628,6 +634,20 @@ deps:
   plugin-tracker:
     mayDependOn:
       - pkg-plugin-sdk
+    canUse:
+      - go-stdlib
+
+  plugin-tracker-jira:
+    mayDependOn:
+      - pkg-plugin-sdk
+      - pkg-httpx
+    canUse:
+      - go-stdlib
+
+  plugin-tracker-linear:
+    mayDependOn:
+      - pkg-plugin-sdk
+      - pkg-httpx
     canUse:
       - go-stdlib
 

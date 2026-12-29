@@ -46,6 +46,14 @@ func TestOfficialPluginSourcesHaveOneAuthoritativeLocation(t *testing.T) {
 	}
 	assertNoLegacyNotifierSources(t, filepath.Join(repoRoot, "examples/plugins/awf-plugin-notifier"))
 
+	for _, name := range []string{"tracker-jira", "tracker-linear"} {
+		dir := filepath.Join(repoRoot, "plugins", name)
+		assertPackageSource(t, dir)
+		assert.FileExists(t, filepath.Join(dir, "plugin.yaml"))
+		assert.NoDirExists(t, filepath.Join(repoRoot, "internal", "infrastructure", name))
+		assert.NoDirExists(t, filepath.Join(repoRoot, "examples", "plugins", "awf-plugin-"+name))
+	}
+
 	for _, root := range []string{"cmd", "internal", "pkg", "plugins"} {
 		assertNoLegacyPluginImports(t, filepath.Join(repoRoot, root))
 	}
