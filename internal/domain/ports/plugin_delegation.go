@@ -31,3 +31,7 @@ type PluginOperationDelegator interface {
 type PluginOperationLookup interface {
 	HasOperation(ctx context.Context, op pluginmodel.QualifiedOperation) (bool, error)
 }
+
+type PluginEvaluationScopeVerifier interface {
+	VerifyPluginEvaluationScope(caller string, id pluginmodel.DelegationScopeID) bool
+}

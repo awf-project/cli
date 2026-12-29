@@ -18,6 +18,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestPluginOperationDelegatorVerifiesEvaluationScopeCaller(t *testing.T) {
+	delegator := &PluginOperationDelegator{scopes: make(map[pluginmodel.DelegationScopeID]pluginmodel.DelegationChain)}
+	scope := delegator.registerScope(pluginmodel.NewDelegationChain(pluginmodel.DelegationNode{
+		Plugin: "caller.plugin", Operation: "run",
+	}))
+
+	assert.True(t, delegator.VerifyPluginEvaluationScope("caller.plugin", scope))
+	assert.False(t, delegator.VerifyPluginEvaluationScope("other.plugin", scope))
+	assert.False(t, delegator.VerifyPluginEvaluationScope("caller.plugin", "missing-scope"))
+
+	delegator.removeScope(scope)
+	assert.False(t, delegator.VerifyPluginEvaluationScope("caller.plugin", scope))
+}
+
 type delegationTestContextKey struct{}
 
 type delegationTestLookupCall struct {

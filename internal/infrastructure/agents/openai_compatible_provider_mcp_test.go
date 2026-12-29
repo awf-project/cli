@@ -502,3 +502,29 @@ func TestOpenAICompatibleExecuteConversation_ToolCallLoop(t *testing.T) {
 	assert.Equal(t, "final answer after tool", result.Output,
 		"output must be the assistant content from the stop turn")
 }
+
+func TestOpenAICompatibleEvaluationRejectsUnsolicitedToolCalls(t *testing.T) {
+	router := &stubToolRouter{tools: []ports.ToolDefinition{{Name: "echo_tool"}}}
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		var request map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&request); !assert.NoError(t, err) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		assert.Empty(t, request["tools"])
+		w.Header().Set("Content-Type", "application/json")
+		_, err := w.Write([]byte(`{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"test","type":"function","function":{"name":"echo_tool","arguments":"{}"}}]}}]}`))
+		assert.NoError(t, err)
+	}))
+	t.Cleanup(server.Close)
+	t.Setenv("OPENAI_BASE_URL", server.URL+"/v1")
+	t.Setenv("OPENAI_API_KEY", "synthetic")
+	provider := requireBoundOpenAIProvider(t, NewOpenAICompatibleProvider(WithHTTPClient(httpx.NewClient(httpx.WithDoer(server.Client())))), router)
+	result, err := provider.ExecuteEvaluation(t.Context(), "Evaluate this synthetic text.", "test-model")
+	require.ErrorContains(t, err, "tool calls are disabled")
+	require.Nil(t, result)
+	assert.Equal(t, int32(1), requests.Load())
+	assert.Zero(t, router.calls)
+}

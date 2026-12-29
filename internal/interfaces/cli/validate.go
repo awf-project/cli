@@ -101,9 +101,15 @@ func runValidate(cmd *cobra.Command, cfg *Config, workflowName string, skipPlugi
 // while a report carrying validation errors is mapped to ExitWorkflow — matching the
 // legacy path's exit-code taxonomy.
 func runValidateViaFacade(cmd *cobra.Command, cfg *Config, writer *ui.OutputWriter, ctx context.Context, workflowName string, skipPlugins bool, validatorTimeout time.Duration) error { //nolint:revive // context.Context not first param: writer is a pre-built dependency, not a new chain
+	var warnings []string
 	report, err := cfg.Facade.Validate(ctx, ports.RunRequest{
-		Identifier:   workflowName,
-		ValidateOpts: ports.ValidateOptions{SkipPlugins: skipPlugins, ValidatorTimeout: validatorTimeout},
+		Identifier: workflowName,
+		ValidateOpts: ports.ValidateOptions{
+			SkipPlugins: skipPlugins, ValidatorTimeout: validatorTimeout,
+			OnPluginWarning: func(result ports.ValidationResult) {
+				warnings = append(warnings, pluginWarningMessage(result))
+			},
+		},
 	})
 	if err != nil {
 		return writeErrorAndExit(writer, err, ExitUser)
@@ -130,6 +136,7 @@ func runValidateViaFacade(cmd *cobra.Command, cfg *Config, writer *ui.OutputWrit
 		result := ui.ValidationResult{
 			Valid:    validationErr == nil,
 			Workflow: workflowName,
+			Warnings: warnings,
 		}
 		if validationErr != nil {
 			result.Errors = errMessages
@@ -147,6 +154,7 @@ func runValidateViaFacade(cmd *cobra.Command, cfg *Config, writer *ui.OutputWrit
 		result := ui.ValidationResultTable{
 			Valid:    validationErr == nil,
 			Workflow: workflowName,
+			Warnings: warnings,
 		}
 		if validationErr != nil {
 			result.Errors = errMessages
@@ -168,8 +176,18 @@ func runValidateViaFacade(cmd *cobra.Command, cfg *Config, writer *ui.OutputWrit
 	if validationErr != nil {
 		return writeErrorAndExit(writer, validationErr, ExitWorkflow)
 	}
+	for _, warning := range warnings {
+		formatter.Warning(warning)
+	}
 	formatter.Success(fmt.Sprintf("Workflow '%s' is valid", workflowName))
 	return nil
+}
+
+func pluginWarningMessage(result ports.ValidationResult) string {
+	if result.Step == "" {
+		return result.Message
+	}
+	return fmt.Sprintf("%s: %s", result.Step, result.Message)
 }
 
 // runValidateDir validates all .yaml workflow files in a directory by routing
@@ -186,7 +204,12 @@ func runValidateDir(cmd *cobra.Command, cfg *Config, dir string, skipPlugins boo
 		NoColor: cfg.NoColor,
 	})
 
-	opts := ports.ValidateOptions{SkipPlugins: skipPlugins, ValidatorTimeout: validatorTimeout}
+	opts := ports.ValidateOptions{
+		SkipPlugins: skipPlugins, ValidatorTimeout: validatorTimeout,
+		OnPluginWarning: func(result ports.ValidationResult) {
+			formatter.Warning(pluginWarningMessage(result))
+		},
+	}
 
 	if bv, ok := cfg.Facade.(ports.BatchValidator); ok {
 		results, err := bv.ValidateDir(ctx, dir, opts)
@@ -215,7 +238,12 @@ func runValidatePack(cmd *cobra.Command, cfg *Config, packName string, skipPlugi
 		NoColor: cfg.NoColor,
 	})
 
-	opts := ports.ValidateOptions{SkipPlugins: skipPlugins, ValidatorTimeout: validatorTimeout}
+	opts := ports.ValidateOptions{
+		SkipPlugins: skipPlugins, ValidatorTimeout: validatorTimeout,
+		OnPluginWarning: func(result ports.ValidationResult) {
+			formatter.Warning(pluginWarningMessage(result))
+		},
+	}
 
 	if bv, ok := cfg.Facade.(ports.BatchValidator); ok {
 		results, err := bv.ValidatePack(ctx, packName, opts)

@@ -31,6 +31,22 @@ type mockHostOperationServiceClient struct {
 	) (*pluginv1.DelegateOperationResponse, error)
 }
 
+type mockHostAgentServiceClient struct {
+	evaluateFunc func(
+		ctx context.Context,
+		in *pluginv1.EvaluateAgentRequest,
+		opts ...grpc.CallOption,
+	) (*pluginv1.EvaluateAgentResponse, error)
+}
+
+func (m *mockHostAgentServiceClient) EvaluateAgent(
+	ctx context.Context,
+	in *pluginv1.EvaluateAgentRequest,
+	opts ...grpc.CallOption,
+) (*pluginv1.EvaluateAgentResponse, error) {
+	return m.evaluateFunc(ctx, in, opts...)
+}
+
 func (m *mockHostOperationServiceClient) DelegateOperation(
 	ctx context.Context,
 	in *pluginv1.DelegateOperationRequest,
@@ -232,6 +248,238 @@ func TestBrokerAwarePluginInterfaceExists(t *testing.T) {
 
 func TestHostEventServiceIDConstant(t *testing.T) {
 	assert.Equal(t, uint32(1), HostEventServiceID)
+}
+
+func TestHostClientEvaluateAgentPreservesContextAndMapsResult(t *testing.T) {
+	t.Run("success", func(t *testing.T) {
+		type callerContextKey struct{}
+		contextSentinel := &struct{ name string }{name: "caller context"}
+		callerCtx := context.WithValue(
+			delegationTestContext("opaque-scope"),
+			callerContextKey{},
+			contextSentinel,
+		)
+		client := &mockHostAgentServiceClient{
+			evaluateFunc: func(
+				ctx context.Context,
+				request *pluginv1.EvaluateAgentRequest,
+				_ ...grpc.CallOption,
+			) (*pluginv1.EvaluateAgentResponse, error) {
+				_, hasDeadline := ctx.Deadline()
+				assert.False(t, hasDeadline)
+				assert.Same(t, contextSentinel, ctx.Value(callerContextKey{}))
+				assert.Equal(t, "opaque-scope", request.GetDelegationScopeId())
+				assert.Equal(t, "score this response", request.GetPrompt())
+
+				var options map[string]any
+				require.NoError(t, json.Unmarshal(request.GetOptionsJson(), &options))
+				assert.Equal(t, map[string]any{
+					"temperature": 0.25,
+					"rubric":      map[string]any{"minimum": float64(7)},
+				}, options)
+
+				return &pluginv1.EvaluateAgentResponse{
+					Output:          "accepted",
+					ResponseJson:    []byte(`{"score":9,"reasons":["clear","complete"]}`),
+					Provider:        "configured-provider",
+					Model:           "configured-model",
+					Tokens:          42,
+					TokensEstimated: true,
+				}, nil
+			},
+		}
+		host := &HostClient{agentClient: client}
+
+		result, err := host.EvaluateAgent(
+			callerCtx,
+			AgentEvaluationRequest{
+				Prompt: "score this response",
+				Options: map[string]any{
+					"temperature": 0.25,
+					"rubric":      map[string]any{"minimum": 7},
+				},
+			},
+		)
+
+		require.NoError(t, err)
+		require.NotNil(t, result)
+		assert.Equal(t, "accepted", result.Output)
+		assert.Equal(t, map[string]any{
+			"score":   float64(9),
+			"reasons": []any{"clear", "complete"},
+		}, result.Response)
+		assert.Equal(t, "configured-provider", result.Provider)
+		assert.Equal(t, "configured-model", result.Model)
+		assert.Equal(t, 42, result.Tokens)
+		assert.True(t, result.TokensEstimated)
+	})
+
+	stableErrors := []struct {
+		name    string
+		code    AgentEvaluationErrorCode
+		message string
+		cause   error
+	}{
+		{"scope invalid", AgentEvaluationErrorCodeScopeInvalid, "agent evaluation scope is unavailable", nil},
+		{"invalid request", AgentEvaluationErrorCodeInvalidRequest, "agent evaluation request is invalid", nil},
+		{"provider not found", AgentEvaluationErrorCodeProviderNotFound, "agent evaluation provider was not found", nil},
+		{"provider failed", AgentEvaluationErrorCodeProviderFailed, "agent evaluation provider failed", nil},
+		{"canceled", AgentEvaluationErrorCodeCanceled, "agent evaluation was canceled", context.Canceled},
+		{"deadline exceeded", AgentEvaluationErrorCodeDeadlineExceeded, "agent evaluation deadline was exceeded", context.DeadlineExceeded},
+		{"unavailable", AgentEvaluationErrorCodeUnavailable, "agent evaluation is unavailable", nil},
+	}
+	for _, tt := range stableErrors {
+		t.Run("wire error "+tt.name, func(t *testing.T) {
+			host := &HostClient{agentClient: &mockHostAgentServiceClient{
+				evaluateFunc: func(
+					_ context.Context,
+					_ *pluginv1.EvaluateAgentRequest,
+					_ ...grpc.CallOption,
+				) (*pluginv1.EvaluateAgentResponse, error) {
+					return &pluginv1.EvaluateAgentResponse{
+						ErrorCode:    string(tt.code),
+						ErrorMessage: "provider output: credential-secret stderr-secret",
+					}, nil
+				},
+			}}
+
+			result, err := host.EvaluateAgent(
+				delegationTestContext("opaque-scope"),
+				AgentEvaluationRequest{Prompt: "private prompt"},
+			)
+
+			assert.Nil(t, result)
+			var evaluationErr *AgentEvaluationError
+			require.ErrorAs(t, err, &evaluationErr)
+			assert.Equal(t, tt.code, evaluationErr.Code)
+			assert.Equal(t, tt.message, evaluationErr.Message)
+			assert.Equal(t, string(tt.code)+": "+tt.message, err.Error())
+			assert.NotContains(t, err.Error(), "credential-secret")
+			assert.NotContains(t, err.Error(), "stderr-secret")
+			if tt.cause != nil {
+				assert.ErrorIs(t, err, tt.cause)
+			}
+		})
+	}
+
+	t.Run("missing scope fails locally", func(t *testing.T) {
+		var called atomic.Bool
+		host := &HostClient{agentClient: &mockHostAgentServiceClient{
+			evaluateFunc: func(
+				_ context.Context,
+				_ *pluginv1.EvaluateAgentRequest,
+				_ ...grpc.CallOption,
+			) (*pluginv1.EvaluateAgentResponse, error) {
+				called.Store(true)
+				return &pluginv1.EvaluateAgentResponse{}, nil
+			},
+		}}
+
+		result, err := host.EvaluateAgent(context.Background(), AgentEvaluationRequest{Prompt: "prompt"})
+
+		assert.Nil(t, result)
+		assert.False(t, called.Load())
+		var evaluationErr *AgentEvaluationError
+		require.ErrorAs(t, err, &evaluationErr)
+		assert.Equal(t, AgentEvaluationErrorCodeScopeInvalid, evaluationErr.Code)
+		assert.Equal(t, "agent evaluation scope is unavailable", evaluationErr.Message)
+	})
+
+	t.Run("invalid options fail locally", func(t *testing.T) {
+		var called atomic.Bool
+		host := &HostClient{agentClient: &mockHostAgentServiceClient{
+			evaluateFunc: func(
+				_ context.Context,
+				_ *pluginv1.EvaluateAgentRequest,
+				_ ...grpc.CallOption,
+			) (*pluginv1.EvaluateAgentResponse, error) {
+				called.Store(true)
+				return &pluginv1.EvaluateAgentResponse{}, nil
+			},
+		}}
+
+		result, err := host.EvaluateAgent(
+			delegationTestContext("opaque-scope"),
+			AgentEvaluationRequest{Prompt: "prompt", Options: map[string]any{"invalid": make(chan int)}},
+		)
+
+		assert.Nil(t, result)
+		assert.False(t, called.Load())
+		var evaluationErr *AgentEvaluationError
+		require.ErrorAs(t, err, &evaluationErr)
+		assert.Equal(t, AgentEvaluationErrorCodeInvalidRequest, evaluationErr.Code)
+		assert.Equal(t, "agent evaluation request is invalid", evaluationErr.Message)
+	})
+
+	t.Run("transport failures are stable", func(t *testing.T) {
+		tests := []struct {
+			name    string
+			err     error
+			code    AgentEvaluationErrorCode
+			message string
+			cause   error
+		}{
+			{"canceled", status.Error(codes.Canceled, "raw cancellation secret"), AgentEvaluationErrorCodeCanceled, "agent evaluation was canceled", context.Canceled},
+			{"deadline", status.Error(codes.DeadlineExceeded, "raw deadline secret"), AgentEvaluationErrorCodeDeadlineExceeded, "agent evaluation deadline was exceeded", context.DeadlineExceeded},
+			{"rpc failure", status.Error(codes.Internal, "raw provider stderr secret"), AgentEvaluationErrorCodeUnavailable, "agent evaluation is unavailable", nil},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				host := &HostClient{agentClient: &mockHostAgentServiceClient{
+					evaluateFunc: func(
+						_ context.Context,
+						_ *pluginv1.EvaluateAgentRequest,
+						_ ...grpc.CallOption,
+					) (*pluginv1.EvaluateAgentResponse, error) {
+						return nil, tt.err
+					},
+				}}
+
+				result, err := host.EvaluateAgent(
+					delegationTestContext("opaque-scope"),
+					AgentEvaluationRequest{Prompt: "prompt"},
+				)
+
+				assert.Nil(t, result)
+				var evaluationErr *AgentEvaluationError
+				require.ErrorAs(t, err, &evaluationErr)
+				assert.Equal(t, tt.code, evaluationErr.Code)
+				assert.Equal(t, tt.message, evaluationErr.Message)
+				assert.Equal(t, string(tt.code)+": "+tt.message, err.Error())
+				assert.NotContains(t, err.Error(), "secret")
+				if tt.cause != nil {
+					assert.ErrorIs(t, err, tt.cause)
+				}
+			})
+		}
+	})
+
+	t.Run("unknown wire code maps to unavailable", func(t *testing.T) {
+		host := &HostClient{agentClient: &mockHostAgentServiceClient{
+			evaluateFunc: func(
+				_ context.Context,
+				_ *pluginv1.EvaluateAgentRequest,
+				_ ...grpc.CallOption,
+			) (*pluginv1.EvaluateAgentResponse, error) {
+				return &pluginv1.EvaluateAgentResponse{
+					ErrorCode:    "EXECUTION.PLUGIN.AGENT_EVALUATION_PRIVATE_PROVIDER_ERROR",
+					ErrorMessage: "raw provider output secret",
+				}, nil
+			},
+		}}
+
+		result, err := host.EvaluateAgent(
+			delegationTestContext("opaque-scope"),
+			AgentEvaluationRequest{Prompt: "prompt"},
+		)
+
+		assert.Nil(t, result)
+		var evaluationErr *AgentEvaluationError
+		require.ErrorAs(t, err, &evaluationErr)
+		assert.Equal(t, AgentEvaluationErrorCodeUnavailable, evaluationErr.Code)
+		assert.Equal(t, "agent evaluation is unavailable", evaluationErr.Message)
+		assert.NotContains(t, err.Error(), "secret")
+	})
 }
 
 func TestHostClient_NilClientHandling(t *testing.T) {

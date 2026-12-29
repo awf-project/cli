@@ -224,6 +224,8 @@ const (
 	InputTypeBoolean = "boolean"
 	InputTypeArray   = "array"
 	InputTypeObject  = "object"
+	InputTypeNumber  = "number"
+	OutputTypeNumber = InputTypeNumber
 )
 
 // ValidInputTypes lists all recognized input types.
@@ -233,10 +235,29 @@ var ValidInputTypes = []string{
 	InputTypeBoolean,
 	InputTypeArray,
 	InputTypeObject,
+	InputTypeNumber,
+}
+
+var ValidOutputTypes = []string{
+	InputTypeString,
+	InputTypeInteger,
+	InputTypeBoolean,
+	InputTypeArray,
+	InputTypeObject,
+	OutputTypeNumber,
 }
 
 func IsValidInputType(t string) bool {
 	for _, valid := range ValidInputTypes {
+		if t == valid {
+			return true
+		}
+	}
+	return false
+}
+
+func IsValidOutputType(t string) bool {
+	for _, valid := range ValidOutputTypes {
 		if t == valid {
 			return true
 		}

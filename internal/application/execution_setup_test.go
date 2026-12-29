@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/awf-project/cli/internal/application"
+	"github.com/awf-project/cli/internal/domain/pluginmodel"
 	"github.com/awf-project/cli/internal/domain/ports"
 	"github.com/awf-project/cli/internal/domain/transcript"
 	"github.com/awf-project/cli/internal/domain/workflow"
@@ -59,6 +60,38 @@ type stubPluginChecker struct {
 	enabled map[string]bool
 }
 
+type capturingAgentEvaluationHost struct {
+	evaluator ports.AgentEvaluator
+	verifier  ports.PluginEvaluationScopeVerifier
+	allowed   func(string) bool
+}
+
+func (h *capturingAgentEvaluationHost) SetAgentEvaluator(
+	evaluator ports.AgentEvaluator,
+	verifier ports.PluginEvaluationScopeVerifier,
+	allowed func(string) bool,
+) {
+	h.evaluator = evaluator
+	h.verifier = verifier
+	h.allowed = allowed
+}
+
+type setupScopeVerifier struct{}
+
+func (setupScopeVerifier) VerifyPluginEvaluationScope(string, pluginmodel.DelegationScopeID) bool {
+	return true
+}
+
+type setupOperationProvider struct{ setupScopeVerifier }
+
+func (setupOperationProvider) GetOperation(string) (*pluginmodel.OperationSchema, bool) {
+	return nil, false
+}
+func (setupOperationProvider) ListOperations() []*pluginmodel.OperationSchema { return nil }
+func (setupOperationProvider) Execute(context.Context, string, map[string]any) (*pluginmodel.OperationResult, error) {
+	return nil, nil
+}
+
 func newStubPluginChecker(enabled map[string]bool) *stubPluginChecker {
 	return &stubPluginChecker{enabled: enabled}
 }
@@ -90,6 +123,50 @@ func TestBuild_MinimalConfig(t *testing.T) {
 	assert.NotNil(t, result.WorkflowSvc, "WorkflowSvc must be non-nil with minimal config")
 	assert.Nil(t, result.HistorySvc, "HistorySvc must be nil when no HistoryStore is provided")
 	assert.NotNil(t, result.Cleanup, "Cleanup func must always be non-nil")
+}
+
+func TestExecutionSetupWiresLiveAgentEvaluationConfiguration(t *testing.T) {
+	tests := []struct {
+		name           string
+		allowedPlugins []string
+		enabled        bool
+		wantAllowed    bool
+	}{
+		{name: "configured and enabled", allowedPlugins: []string{"caller.plugin"}, enabled: true, wantAllowed: true},
+		{name: "configured but disabled", allowedPlugins: []string{"caller.plugin"}},
+		{name: "omitted permission", enabled: true},
+		{name: "explicit empty permission", allowedPlugins: []string{}, enabled: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			host := &capturingAgentEvaluationHost{}
+			checker := newStubPluginChecker(map[string]bool{"caller.plugin": tt.enabled})
+			setup := buildMinimalSetup(
+				application.WithPluginState(checker),
+				application.WithPluginProviders(application.PluginProviders{
+					Operations:          setupOperationProvider{},
+					AgentEvaluationHost: host,
+				}),
+				application.WithAgentEvaluationSettings("claude", tt.allowedPlugins),
+			)
+
+			_, err := setup.Build(t.Context())
+			require.NoError(t, err)
+			require.NotNil(t, host.evaluator)
+			assert.IsType(t, setupOperationProvider{}, host.verifier)
+			require.NotNil(t, host.allowed)
+			assert.Equal(t, tt.wantAllowed, host.allowed("caller.plugin"))
+			assert.False(t, host.allowed("other.plugin"))
+
+			// A provider-level failure proves the configured default selected the live
+			// registry's registered Claude provider; an unwired/default-less evaluator
+			// would return ErrAgentEvaluationProviderNotFound before provider execution.
+			_, evalErr := host.evaluator.Evaluate(t.Context(), ports.AgentEvaluationRequest{Prompt: "probe"})
+			assert.ErrorIs(t, evalErr, ports.ErrAgentEvaluationProviderFailed)
+			assert.NotErrorIs(t, evalErr, ports.ErrAgentEvaluationProviderNotFound)
+		})
+	}
 }
 
 func TestBuild_Cleanup_NoOp_WithoutHistoryStore(t *testing.T) {

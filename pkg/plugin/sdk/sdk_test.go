@@ -401,7 +401,7 @@ func TestInputTypeConstants(t *testing.T) {
 }
 
 func TestValidInputTypes(t *testing.T) {
-	expected := []string{"string", "integer", "boolean", "array", "object"}
+	expected := []string{"string", "integer", "boolean", "array", "object", "number"}
 	assert.Equal(t, expected, sdk.ValidInputTypes)
 }
 
@@ -412,6 +412,7 @@ func TestIsValidInputType_Valid(t *testing.T) {
 		sdk.InputTypeBoolean,
 		sdk.InputTypeArray,
 		sdk.InputTypeObject,
+		sdk.InputTypeNumber,
 	}
 
 	for _, typ := range validTypes {

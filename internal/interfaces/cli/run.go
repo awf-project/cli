@@ -510,6 +510,7 @@ func (s *runSetup) build(
 		AgentAliases:       agentAliases,
 		NotifyConfig:       application.NotifyConfig{DefaultBackend: projectCfg.Notify.DefaultBackend},
 		ProjectReference:   projectCfg.ProjectReference,
+		AgentEvaluation:    projectCfg.AgentEvaluation,
 		HistoryStore:       s.historyStore,
 		TemplatePaths:      s.templatePaths,
 		PackName:           packName,
@@ -542,6 +543,7 @@ func terminalPluginProviders(cfg *Config, plugins *PluginSystemResult, logger po
 	if plugins.RPCManager != nil {
 		providers.Validators = plugins.RPCManager.ValidatorProvider(0)
 		providers.StepTypes = plugins.RPCManager.StepTypeProvider(logger)
+		providers.AgentEvaluationHost = plugins.RPCManager
 	}
 	return providers
 }

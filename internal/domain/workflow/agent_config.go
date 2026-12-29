@@ -23,16 +23,23 @@ var validOutputFormats = map[OutputFormat]bool{
 
 // AgentConfig holds configuration for invoking an AI agent.
 type AgentConfig struct {
-	Provider     string              `yaml:"provider"`       // agent provider: claude, codex, gemini, opencode, openai_compatible
-	Prompt       string              `yaml:"prompt"`         // prompt template with {{inputs.*}} and {{states.*}} (single mode) or first user message (conversation mode)
-	PromptFile   string              `yaml:"prompt_file"`    // path to external prompt template file (mutually exclusive with Prompt)
-	Options      map[string]any      `yaml:"options"`        // provider-specific options (model, temperature, max_tokens, etc.)
-	Timeout      int                 `yaml:"timeout"`        // seconds, 0 = no local timeout
-	Mode         string              `yaml:"mode"`           // execution mode: "single" (default) or "conversation"
-	SystemPrompt string              `yaml:"system_prompt"`  // system prompt preserved across conversation (conversation mode only)
-	Role         string              `yaml:"role,omitempty"` // role name or path resolved at execution time; may contain template expressions
-	Conversation *ConversationConfig `yaml:"conversation"`   // conversation-specific configuration (conversation mode only)
-	OutputFormat OutputFormat        `yaml:"output_format"`  // output post-processing: json (strip fences + validate), text (strip fences only), or empty (no processing)
+	Provider     string                   `yaml:"provider"`       // agent provider: claude, codex, gemini, opencode, openai_compatible
+	Prompt       string                   `yaml:"prompt"`         // prompt template with {{inputs.*}} and {{states.*}} (single mode) or first user message (conversation mode)
+	PromptFile   string                   `yaml:"prompt_file"`    // path to external prompt template file (mutually exclusive with Prompt)
+	Options      map[string]any           `yaml:"options"`        // provider-specific options (model, temperature, max_tokens, etc.)
+	Timeout      int                      `yaml:"timeout"`        // seconds, 0 = no local timeout
+	Mode         string                   `yaml:"mode"`           // execution mode: "single" (default) or "conversation"
+	SystemPrompt string                   `yaml:"system_prompt"`  // system prompt preserved across conversation (conversation mode only)
+	Role         string                   `yaml:"role,omitempty"` // role name or path resolved at execution time; may contain template expressions
+	Conversation *ConversationConfig      `yaml:"conversation"`   // conversation-specific configuration (conversation mode only)
+	OutputFormat OutputFormat             `yaml:"output_format"`  // output post-processing: json (strip fences + validate), text (strip fences only), or empty (no processing)
+	Eval         *AgentEvaluationCriteria `yaml:"eval,omitempty" json:",omitempty"`
+}
+
+type AgentEvaluationCriteria struct {
+	Judge     *bool
+	Criteria  string
+	Threshold *float64
 }
 
 // Validate checks if the agent configuration is valid.

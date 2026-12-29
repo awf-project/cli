@@ -32,7 +32,54 @@ type BrokerAwarePlugin interface {
 type HostClient struct {
 	client          pluginv1.HostEventServiceClient
 	operationClient pluginv1.HostOperationServiceClient
+	agentClient     pluginv1.HostAgentServiceClient
 	pluginName      string
+}
+
+type AgentEvaluationRequest struct {
+	Prompt  string
+	Options map[string]any
+}
+
+type AgentEvaluationResult struct {
+	Output          string
+	Response        map[string]any
+	Provider        string
+	Model           string
+	Tokens          int
+	TokensEstimated bool
+}
+
+type AgentEvaluationErrorCode string
+
+const (
+	AgentEvaluationErrorCodeScopeInvalid     AgentEvaluationErrorCode = "EXECUTION.PLUGIN.AGENT_EVALUATION_SCOPE_INVALID"
+	AgentEvaluationErrorCodeInvalidRequest   AgentEvaluationErrorCode = "EXECUTION.PLUGIN.AGENT_EVALUATION_INVALID_REQUEST"
+	AgentEvaluationErrorCodeProviderNotFound AgentEvaluationErrorCode = "EXECUTION.PLUGIN.AGENT_EVALUATION_PROVIDER_NOT_FOUND"
+	AgentEvaluationErrorCodeProviderFailed   AgentEvaluationErrorCode = "EXECUTION.PLUGIN.AGENT_EVALUATION_PROVIDER_FAILED"
+	AgentEvaluationErrorCodeCanceled         AgentEvaluationErrorCode = "EXECUTION.PLUGIN.AGENT_EVALUATION_CANCELED"
+	AgentEvaluationErrorCodeDeadlineExceeded AgentEvaluationErrorCode = "EXECUTION.PLUGIN.AGENT_EVALUATION_DEADLINE_EXCEEDED"
+	AgentEvaluationErrorCodeUnavailable      AgentEvaluationErrorCode = "EXECUTION.PLUGIN.AGENT_EVALUATION_UNAVAILABLE"
+)
+
+type AgentEvaluationError struct {
+	Code    AgentEvaluationErrorCode
+	Message string
+	cause   error
+}
+
+func (e *AgentEvaluationError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return string(e.Code) + ": " + e.Message
+}
+
+func (e *AgentEvaluationError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.cause
 }
 
 // DelegationErrorCode identifies a safe, stable operation-delegation failure category.
@@ -85,8 +132,115 @@ func NewHostClient(broker *goplugin.GRPCBroker, pluginName string) *HostClient {
 	return &HostClient{
 		client:          pluginv1.NewHostEventServiceClient(conn),
 		operationClient: pluginv1.NewHostOperationServiceClient(conn),
+		agentClient:     pluginv1.NewHostAgentServiceClient(conn),
 		pluginName:      pluginName,
 	}
+}
+
+func (h *HostClient) EvaluateAgent(ctx context.Context, req AgentEvaluationRequest) (*AgentEvaluationResult, error) {
+	scope, ok := delegationScopeFromContext(ctx)
+	if !ok || scope == "" {
+		return nil, newAgentEvaluationError(AgentEvaluationErrorCodeScopeInvalid, nil)
+	}
+	if h == nil || h.agentClient == nil {
+		return nil, newAgentEvaluationError(AgentEvaluationErrorCodeUnavailable, nil)
+	}
+
+	optionsJSON, err := json.Marshal(req.Options)
+	if err != nil {
+		return nil, newAgentEvaluationError(AgentEvaluationErrorCodeInvalidRequest, nil)
+	}
+
+	response, err := h.agentClient.EvaluateAgent(ctx, &pluginv1.EvaluateAgentRequest{
+		Prompt:            req.Prompt,
+		OptionsJson:       optionsJSON,
+		DelegationScopeId: scope,
+	})
+	if err != nil {
+		return nil, mapAgentEvaluationTransportError(err)
+	}
+	if response == nil {
+		return nil, newAgentEvaluationError(AgentEvaluationErrorCodeUnavailable, nil)
+	}
+	if response.GetErrorCode() != "" {
+		return nil, mapAgentEvaluationHostError(response.GetErrorCode())
+	}
+
+	var decodedResponse map[string]any
+	if encoded := response.GetResponseJson(); len(encoded) != 0 {
+		if err := json.Unmarshal(encoded, &decodedResponse); err != nil {
+			return nil, newAgentEvaluationError(AgentEvaluationErrorCodeUnavailable, nil)
+		}
+	}
+
+	return &AgentEvaluationResult{
+		Output:          response.GetOutput(),
+		Response:        decodedResponse,
+		Provider:        response.GetProvider(),
+		Model:           response.GetModel(),
+		Tokens:          int(response.GetTokens()), //nolint:gosec // Protocol token counts are bounded by practical agent responses.
+		TokensEstimated: response.GetTokensEstimated(),
+	}, nil
+}
+
+func mapAgentEvaluationTransportError(err error) error {
+	switch {
+	case errors.Is(err, context.Canceled), status.Code(err) == codes.Canceled:
+		return newAgentEvaluationError(AgentEvaluationErrorCodeCanceled, context.Canceled)
+	case errors.Is(err, context.DeadlineExceeded), status.Code(err) == codes.DeadlineExceeded:
+		return newAgentEvaluationError(AgentEvaluationErrorCodeDeadlineExceeded, context.DeadlineExceeded)
+	default:
+		return newAgentEvaluationError(AgentEvaluationErrorCodeUnavailable, err)
+	}
+}
+
+func mapAgentEvaluationHostError(wireCode string) error {
+	code := AgentEvaluationErrorCode(wireCode)
+	if !isKnownAgentEvaluationErrorCode(code) {
+		code = AgentEvaluationErrorCodeUnavailable
+	}
+
+	var cause error
+	if code == AgentEvaluationErrorCodeCanceled {
+		cause = context.Canceled
+	}
+	if code == AgentEvaluationErrorCodeDeadlineExceeded {
+		cause = context.DeadlineExceeded
+	}
+	return newAgentEvaluationError(code, cause)
+}
+
+func isKnownAgentEvaluationErrorCode(code AgentEvaluationErrorCode) bool {
+	switch code {
+	case AgentEvaluationErrorCodeScopeInvalid,
+		AgentEvaluationErrorCodeInvalidRequest,
+		AgentEvaluationErrorCodeProviderNotFound,
+		AgentEvaluationErrorCodeProviderFailed,
+		AgentEvaluationErrorCodeCanceled,
+		AgentEvaluationErrorCodeDeadlineExceeded,
+		AgentEvaluationErrorCodeUnavailable:
+		return true
+	default:
+		return false
+	}
+}
+
+func newAgentEvaluationError(code AgentEvaluationErrorCode, cause error) error {
+	messages := map[AgentEvaluationErrorCode]string{
+		AgentEvaluationErrorCodeScopeInvalid:     "agent evaluation scope is unavailable",
+		AgentEvaluationErrorCodeInvalidRequest:   "agent evaluation request is invalid",
+		AgentEvaluationErrorCodeProviderNotFound: "agent evaluation provider was not found",
+		AgentEvaluationErrorCodeProviderFailed:   "agent evaluation provider failed",
+		AgentEvaluationErrorCodeCanceled:         "agent evaluation was canceled",
+		AgentEvaluationErrorCodeDeadlineExceeded: "agent evaluation deadline was exceeded",
+		AgentEvaluationErrorCodeUnavailable:      "agent evaluation is unavailable",
+	}
+	message, ok := messages[code]
+	if !ok {
+		code = AgentEvaluationErrorCodeUnavailable
+		message = messages[code]
+	}
+	return &AgentEvaluationError{Code: code, Message: message, cause: cause}
 }
 
 // DelegateOperation asks the host to route an operation under the caller-owned delegation scope.

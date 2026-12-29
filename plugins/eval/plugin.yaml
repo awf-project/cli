@@ -1,0 +1,19 @@
+name: eval
+version: 1.0.0
+description: Evaluate workflow outputs with local checks and host-managed model calls
+awf_version: ">=0.14.0"
+author: AWF Project
+license: MIT
+capabilities:
+  - operations
+  - validators
+config:
+  default_model:
+    type: string
+    required: false
+    description: Model to use when the operation omits a model override
+  default_threshold:
+    type: string
+    required: false
+    default: "0.7"
+    description: "Pass threshold for judge and composite scores, a finite decimal in [0,1]"

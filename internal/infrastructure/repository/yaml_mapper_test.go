@@ -1,16 +1,116 @@
 package repository
 
 import (
+	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
+	domainerrors "github.com/awf-project/cli/internal/domain/errors"
 	"github.com/awf-project/cli/internal/domain/schema"
 	"github.com/awf-project/cli/internal/domain/workflow"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 )
+
+func TestYAMLMapperPreservesAgentEvaluationCriteria(t *testing.T) {
+	t.Run("valid and absent", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "evaluation.yaml")
+		source := []byte(`name: evaluation
+version: "1"
+states:
+  initial: evaluated
+  evaluated:
+    type: agent
+    provider: claude
+    prompt: Review this response
+    options:
+      model: claude-sonnet
+    eval:
+      judge: false
+      criteria: The response is correct and concise.
+      threshold: 0
+    on_success: plain
+  plain:
+    type: agent
+    provider: claude
+    prompt: Continue
+    on_success: done
+  partial:
+    type: agent
+    provider: claude
+    prompt: Review without a threshold
+    eval:
+      criteria: The response is relevant.
+    on_success: done
+  done:
+    type: terminal
+`)
+		require.NoError(t, os.WriteFile(path, source, 0o600))
+
+		mapped, err := NewYAMLRepository(dir).Load(context.Background(), "evaluation")
+		require.NoError(t, err)
+
+		evaluated, ok := mapped.GetStep("evaluated")
+		require.True(t, ok)
+		require.NotNil(t, evaluated.Agent)
+		require.NotNil(t, evaluated.Agent.Eval)
+		require.NotNil(t, evaluated.Agent.Eval.Judge)
+		assert.False(t, *evaluated.Agent.Eval.Judge)
+		assert.Equal(t, "The response is correct and concise.", evaluated.Agent.Eval.Criteria)
+		require.NotNil(t, evaluated.Agent.Eval.Threshold)
+		assert.Zero(t, *evaluated.Agent.Eval.Threshold)
+		assert.Equal(t, map[string]any{"model": "claude-sonnet"}, evaluated.Agent.Options)
+		assert.NotContains(t, evaluated.Agent.Options, "eval")
+
+		plain, ok := mapped.GetStep("plain")
+		require.True(t, ok)
+		require.NotNil(t, plain.Agent)
+		assert.Nil(t, plain.Agent.Eval)
+
+		partial, ok := mapped.GetStep("partial")
+		require.True(t, ok)
+		require.NotNil(t, partial.Agent)
+		require.NotNil(t, partial.Agent.Eval)
+		assert.Equal(t, "The response is relevant.", partial.Agent.Eval.Criteria)
+		assert.Nil(t, partial.Agent.Eval.Threshold)
+	})
+
+	for _, tt := range []struct {
+		name  string
+		field string
+		value string
+	}{
+		{name: "judge type mismatch", field: "judge", value: "not-a-boolean"},
+		{name: "criteria type mismatch", field: "criteria", value: "[not, text]"},
+		{name: "threshold type mismatch", field: "threshold", value: "not-a-number"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "malformed.yaml")
+			source := []byte("name: malformed\nversion: \"1\"\nstates:\n  initial: evaluated\n  evaluated:\n    type: agent\n    provider: claude\n    prompt: Review\n    eval:\n      " + tt.field + ": " + tt.value + "\n    on_success: done\n  done:\n    type: terminal\n")
+			require.NoError(t, os.WriteFile(path, source, 0o600))
+
+			mapped, err := NewYAMLRepository(dir).Load(context.Background(), "malformed")
+			assert.Nil(t, mapped)
+			require.Error(t, err)
+
+			var structured *domainerrors.StructuredError
+			require.ErrorAs(t, err, &structured)
+			assert.Equal(t, domainerrors.ErrorCodeWorkflowParseYAMLSyntax, structured.Code)
+			assert.Equal(t, path, structured.Details["file"])
+			assert.Contains(t, structured.Details, "line")
+
+			var yamlTypeError *yaml.TypeError
+			require.ErrorAs(t, err, &yamlTypeError)
+			assert.NotEmpty(t, yamlTypeError.Errors)
+		})
+	}
+}
 
 func TestYAMLMapperPreservesSchemaReferenceIndependence(t *testing.T) {
 	tests := []struct {

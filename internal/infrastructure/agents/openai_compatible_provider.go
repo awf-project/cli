@@ -116,6 +116,7 @@ func (r *chatCompletionsResponse) tokenUsage() workflow.TokenUsage {
 }
 
 type parsedOptions struct {
+	toolFreeEvaluation  bool
 	baseURL             string
 	model               string
 	apiKey              string
@@ -212,6 +213,17 @@ func resolveOpenAICompatibleString(options map[string]any, key, environmentKey s
 // Prevents runaway loops even when the model continually returns valid tool_calls.
 const maxToolCallIterations = 25
 
+type openAIEvaluationMode struct{}
+
+// ExecuteEvaluation exposes only model selection and never configures the tool router.
+func (p *OpenAICompatibleProvider) ExecuteEvaluation(ctx context.Context, prompt, model string) (*workflow.AgentResult, error) {
+	options := map[string]any{"evaluation_mode": openAIEvaluationMode{}}
+	if model != "" {
+		options["model"] = model
+	}
+	return p.Execute(ctx, prompt, options, nil, nil)
+}
+
 func (p *OpenAICompatibleProvider) Execute(ctx context.Context, prompt string, options map[string]any, stdout, _ io.Writer) (*workflow.AgentResult, error) {
 	if strings.TrimSpace(prompt) == "" {
 		return nil, errors.New("prompt cannot be empty")
@@ -221,6 +233,8 @@ func (p *OpenAICompatibleProvider) Execute(ctx context.Context, prompt string, o
 	if err != nil {
 		return nil, err
 	}
+
+	_, opts.toolFreeEvaluation = options["evaluation_mode"].(openAIEvaluationMode)
 
 	messages := []chatMessage{
 		{Role: "user", Content: prompt},
@@ -320,6 +334,10 @@ func (p *OpenAICompatibleProvider) runToolCallLoop(
 			res.output = choice.Message.Content
 			p.writeDisplayOutput(stdout, res.output)
 			return res, nil
+		}
+
+		if opts.toolFreeEvaluation {
+			return res, errors.New("openai_compatible: tool calls are disabled")
 		}
 
 		if len(choice.Message.ToolCalls) == 0 {

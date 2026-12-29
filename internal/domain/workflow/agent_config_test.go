@@ -43,3 +43,34 @@ func TestAgentConfig_TimeoutSemantics(t *testing.T) {
 	assert.Zero(t, omitted.Timeout)
 	assert.Equal(t, 120, explicit.Timeout)
 }
+
+func TestAgentConfigPreservesEvaluationCriteria(t *testing.T) {
+	judge := false
+	threshold := 0.0
+	populated := AgentConfig{
+		Options: map[string]any{"model": "claude-sonnet"},
+		Eval: &AgentEvaluationCriteria{
+			Judge:     &judge,
+			Criteria:  "The response is correct and concise.",
+			Threshold: &threshold,
+		},
+	}
+
+	require.NotNil(t, populated.Eval)
+	require.NotNil(t, populated.Eval.Judge)
+	assert.False(t, *populated.Eval.Judge)
+	assert.Equal(t, "The response is correct and concise.", populated.Eval.Criteria)
+	require.NotNil(t, populated.Eval.Threshold)
+	assert.Zero(t, *populated.Eval.Threshold)
+	assert.Equal(t, map[string]any{"model": "claude-sonnet"}, populated.Options)
+	assert.NotContains(t, populated.Options, "eval")
+
+	absent := AgentConfig{}
+	assert.Nil(t, absent.Eval)
+
+	presentWithoutThreshold := AgentConfig{
+		Eval: &AgentEvaluationCriteria{Criteria: "Judge relevance."},
+	}
+	require.NotNil(t, presentWithoutThreshold.Eval)
+	assert.Nil(t, presentWithoutThreshold.Eval.Threshold)
+}

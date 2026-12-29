@@ -930,6 +930,166 @@ func (x *DelegateOperationResponse) GetErrorMessage() string {
 	return ""
 }
 
+type EvaluateAgentRequest struct {
+	state             protoimpl.MessageState `protogen:"open.v1"`
+	Prompt            string                 `protobuf:"bytes,1,opt,name=prompt,proto3" json:"prompt,omitempty"`
+	OptionsJson       []byte                 `protobuf:"bytes,2,opt,name=options_json,json=optionsJson,proto3" json:"options_json,omitempty"`
+	DelegationScopeId string                 `protobuf:"bytes,3,opt,name=delegation_scope_id,json=delegationScopeId,proto3" json:"delegation_scope_id,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *EvaluateAgentRequest) Reset() {
+	*x = EvaluateAgentRequest{}
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[16]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EvaluateAgentRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EvaluateAgentRequest) ProtoMessage() {}
+
+func (x *EvaluateAgentRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[16]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EvaluateAgentRequest.ProtoReflect.Descriptor instead.
+func (*EvaluateAgentRequest) Descriptor() ([]byte, []int) {
+	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{16}
+}
+
+func (x *EvaluateAgentRequest) GetPrompt() string {
+	if x != nil {
+		return x.Prompt
+	}
+	return ""
+}
+
+func (x *EvaluateAgentRequest) GetOptionsJson() []byte {
+	if x != nil {
+		return x.OptionsJson
+	}
+	return nil
+}
+
+func (x *EvaluateAgentRequest) GetDelegationScopeId() string {
+	if x != nil {
+		return x.DelegationScopeId
+	}
+	return ""
+}
+
+type EvaluateAgentResponse struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	Output          string                 `protobuf:"bytes,1,opt,name=output,proto3" json:"output,omitempty"`
+	ResponseJson    []byte                 `protobuf:"bytes,2,opt,name=response_json,json=responseJson,proto3" json:"response_json,omitempty"`
+	Provider        string                 `protobuf:"bytes,3,opt,name=provider,proto3" json:"provider,omitempty"`
+	Model           string                 `protobuf:"bytes,4,opt,name=model,proto3" json:"model,omitempty"`
+	Tokens          int64                  `protobuf:"varint,5,opt,name=tokens,proto3" json:"tokens,omitempty"`
+	TokensEstimated bool                   `protobuf:"varint,6,opt,name=tokens_estimated,json=tokensEstimated,proto3" json:"tokens_estimated,omitempty"`
+	ErrorCode       string                 `protobuf:"bytes,7,opt,name=error_code,json=errorCode,proto3" json:"error_code,omitempty"`
+	ErrorMessage    string                 `protobuf:"bytes,8,opt,name=error_message,json=errorMessage,proto3" json:"error_message,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *EvaluateAgentResponse) Reset() {
+	*x = EvaluateAgentResponse{}
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[17]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EvaluateAgentResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EvaluateAgentResponse) ProtoMessage() {}
+
+func (x *EvaluateAgentResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[17]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EvaluateAgentResponse.ProtoReflect.Descriptor instead.
+func (*EvaluateAgentResponse) Descriptor() ([]byte, []int) {
+	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{17}
+}
+
+func (x *EvaluateAgentResponse) GetOutput() string {
+	if x != nil {
+		return x.Output
+	}
+	return ""
+}
+
+func (x *EvaluateAgentResponse) GetResponseJson() []byte {
+	if x != nil {
+		return x.ResponseJson
+	}
+	return nil
+}
+
+func (x *EvaluateAgentResponse) GetProvider() string {
+	if x != nil {
+		return x.Provider
+	}
+	return ""
+}
+
+func (x *EvaluateAgentResponse) GetModel() string {
+	if x != nil {
+		return x.Model
+	}
+	return ""
+}
+
+func (x *EvaluateAgentResponse) GetTokens() int64 {
+	if x != nil {
+		return x.Tokens
+	}
+	return 0
+}
+
+func (x *EvaluateAgentResponse) GetTokensEstimated() bool {
+	if x != nil {
+		return x.TokensEstimated
+	}
+	return false
+}
+
+func (x *EvaluateAgentResponse) GetErrorCode() string {
+	if x != nil {
+		return x.ErrorCode
+	}
+	return ""
+}
+
+func (x *EvaluateAgentResponse) GetErrorMessage() string {
+	if x != nil {
+		return x.ErrorMessage
+	}
+	return ""
+}
+
 type Constraint struct {
 	state              protoimpl.MessageState `protogen:"open.v1"`
 	Name               string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
@@ -940,7 +1100,7 @@ type Constraint struct {
 
 func (x *Constraint) Reset() {
 	*x = Constraint{}
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[16]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -952,7 +1112,7 @@ func (x *Constraint) String() string {
 func (*Constraint) ProtoMessage() {}
 
 func (x *Constraint) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[16]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -965,7 +1125,7 @@ func (x *Constraint) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Constraint.ProtoReflect.Descriptor instead.
 func (*Constraint) Descriptor() ([]byte, []int) {
-	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{16}
+	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *Constraint) GetName() string {
@@ -999,7 +1159,7 @@ type OperationSchema struct {
 
 func (x *OperationSchema) Reset() {
 	*x = OperationSchema{}
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[17]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1011,7 +1171,7 @@ func (x *OperationSchema) String() string {
 func (*OperationSchema) ProtoMessage() {}
 
 func (x *OperationSchema) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[17]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1024,7 +1184,7 @@ func (x *OperationSchema) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OperationSchema.ProtoReflect.Descriptor instead.
 func (*OperationSchema) Descriptor() ([]byte, []int) {
-	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{17}
+	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{19}
 }
 
 func (x *OperationSchema) GetName() string {
@@ -1111,7 +1271,7 @@ type InputSchema struct {
 
 func (x *InputSchema) Reset() {
 	*x = InputSchema{}
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[18]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1123,7 +1283,7 @@ func (x *InputSchema) String() string {
 func (*InputSchema) ProtoMessage() {}
 
 func (x *InputSchema) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[18]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1136,7 +1296,7 @@ func (x *InputSchema) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InputSchema.ProtoReflect.Descriptor instead.
 func (*InputSchema) Descriptor() ([]byte, []int) {
-	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{18}
+	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{20}
 }
 
 func (x *InputSchema) GetName() string {
@@ -1247,7 +1407,7 @@ type OutputSchema struct {
 
 func (x *OutputSchema) Reset() {
 	*x = OutputSchema{}
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[19]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1259,7 +1419,7 @@ func (x *OutputSchema) String() string {
 func (*OutputSchema) ProtoMessage() {}
 
 func (x *OutputSchema) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[19]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1272,7 +1432,7 @@ func (x *OutputSchema) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use OutputSchema.ProtoReflect.Descriptor instead.
 func (*OutputSchema) Descriptor() ([]byte, []int) {
-	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{19}
+	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *OutputSchema) GetName() string {
@@ -1350,7 +1510,7 @@ type ValidationIssue struct {
 
 func (x *ValidationIssue) Reset() {
 	*x = ValidationIssue{}
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[20]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1362,7 +1522,7 @@ func (x *ValidationIssue) String() string {
 func (*ValidationIssue) ProtoMessage() {}
 
 func (x *ValidationIssue) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[20]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1375,7 +1535,7 @@ func (x *ValidationIssue) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ValidationIssue.ProtoReflect.Descriptor instead.
 func (*ValidationIssue) Descriptor() ([]byte, []int) {
-	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{20}
+	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *ValidationIssue) GetSeverity() Severity {
@@ -1415,7 +1575,7 @@ type ValidateWorkflowRequest struct {
 
 func (x *ValidateWorkflowRequest) Reset() {
 	*x = ValidateWorkflowRequest{}
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[21]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1427,7 +1587,7 @@ func (x *ValidateWorkflowRequest) String() string {
 func (*ValidateWorkflowRequest) ProtoMessage() {}
 
 func (x *ValidateWorkflowRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[21]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1440,7 +1600,7 @@ func (x *ValidateWorkflowRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ValidateWorkflowRequest.ProtoReflect.Descriptor instead.
 func (*ValidateWorkflowRequest) Descriptor() ([]byte, []int) {
-	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{21}
+	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *ValidateWorkflowRequest) GetWorkflowJson() []byte {
@@ -1459,7 +1619,7 @@ type ValidateWorkflowResponse struct {
 
 func (x *ValidateWorkflowResponse) Reset() {
 	*x = ValidateWorkflowResponse{}
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[22]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1471,7 +1631,7 @@ func (x *ValidateWorkflowResponse) String() string {
 func (*ValidateWorkflowResponse) ProtoMessage() {}
 
 func (x *ValidateWorkflowResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[22]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1484,7 +1644,7 @@ func (x *ValidateWorkflowResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ValidateWorkflowResponse.ProtoReflect.Descriptor instead.
 func (*ValidateWorkflowResponse) Descriptor() ([]byte, []int) {
-	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{22}
+	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{24}
 }
 
 func (x *ValidateWorkflowResponse) GetIssues() []*ValidationIssue {
@@ -1504,7 +1664,7 @@ type ValidateStepRequest struct {
 
 func (x *ValidateStepRequest) Reset() {
 	*x = ValidateStepRequest{}
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[23]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1516,7 +1676,7 @@ func (x *ValidateStepRequest) String() string {
 func (*ValidateStepRequest) ProtoMessage() {}
 
 func (x *ValidateStepRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[23]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1529,7 +1689,7 @@ func (x *ValidateStepRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ValidateStepRequest.ProtoReflect.Descriptor instead.
 func (*ValidateStepRequest) Descriptor() ([]byte, []int) {
-	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{23}
+	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *ValidateStepRequest) GetWorkflowJson() []byte {
@@ -1555,7 +1715,7 @@ type ValidateStepResponse struct {
 
 func (x *ValidateStepResponse) Reset() {
 	*x = ValidateStepResponse{}
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[24]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1567,7 +1727,7 @@ func (x *ValidateStepResponse) String() string {
 func (*ValidateStepResponse) ProtoMessage() {}
 
 func (x *ValidateStepResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[24]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1580,7 +1740,7 @@ func (x *ValidateStepResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ValidateStepResponse.ProtoReflect.Descriptor instead.
 func (*ValidateStepResponse) Descriptor() ([]byte, []int) {
-	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{24}
+	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *ValidateStepResponse) GetIssues() []*ValidationIssue {
@@ -1598,7 +1758,7 @@ type ListStepTypesRequest struct {
 
 func (x *ListStepTypesRequest) Reset() {
 	*x = ListStepTypesRequest{}
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[25]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1610,7 +1770,7 @@ func (x *ListStepTypesRequest) String() string {
 func (*ListStepTypesRequest) ProtoMessage() {}
 
 func (x *ListStepTypesRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[25]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1623,7 +1783,7 @@ func (x *ListStepTypesRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListStepTypesRequest.ProtoReflect.Descriptor instead.
 func (*ListStepTypesRequest) Descriptor() ([]byte, []int) {
-	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{25}
+	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{27}
 }
 
 type StepTypeInfo struct {
@@ -1636,7 +1796,7 @@ type StepTypeInfo struct {
 
 func (x *StepTypeInfo) Reset() {
 	*x = StepTypeInfo{}
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[26]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1648,7 +1808,7 @@ func (x *StepTypeInfo) String() string {
 func (*StepTypeInfo) ProtoMessage() {}
 
 func (x *StepTypeInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[26]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1661,7 +1821,7 @@ func (x *StepTypeInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StepTypeInfo.ProtoReflect.Descriptor instead.
 func (*StepTypeInfo) Descriptor() ([]byte, []int) {
-	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{26}
+	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *StepTypeInfo) GetName() string {
@@ -1687,7 +1847,7 @@ type ListStepTypesResponse struct {
 
 func (x *ListStepTypesResponse) Reset() {
 	*x = ListStepTypesResponse{}
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[27]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1699,7 +1859,7 @@ func (x *ListStepTypesResponse) String() string {
 func (*ListStepTypesResponse) ProtoMessage() {}
 
 func (x *ListStepTypesResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[27]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1712,7 +1872,7 @@ func (x *ListStepTypesResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListStepTypesResponse.ProtoReflect.Descriptor instead.
 func (*ListStepTypesResponse) Descriptor() ([]byte, []int) {
-	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{27}
+	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{29}
 }
 
 func (x *ListStepTypesResponse) GetStepTypes() []*StepTypeInfo {
@@ -1734,7 +1894,7 @@ type ExecuteStepRequest struct {
 
 func (x *ExecuteStepRequest) Reset() {
 	*x = ExecuteStepRequest{}
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[28]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1746,7 +1906,7 @@ func (x *ExecuteStepRequest) String() string {
 func (*ExecuteStepRequest) ProtoMessage() {}
 
 func (x *ExecuteStepRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[28]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1759,7 +1919,7 @@ func (x *ExecuteStepRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExecuteStepRequest.ProtoReflect.Descriptor instead.
 func (*ExecuteStepRequest) Descriptor() ([]byte, []int) {
-	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{28}
+	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *ExecuteStepRequest) GetStepName() string {
@@ -1801,7 +1961,7 @@ type ExecuteStepResponse struct {
 
 func (x *ExecuteStepResponse) Reset() {
 	*x = ExecuteStepResponse{}
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[29]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1813,7 +1973,7 @@ func (x *ExecuteStepResponse) String() string {
 func (*ExecuteStepResponse) ProtoMessage() {}
 
 func (x *ExecuteStepResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[29]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1826,7 +1986,7 @@ func (x *ExecuteStepResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExecuteStepResponse.ProtoReflect.Descriptor instead.
 func (*ExecuteStepResponse) Descriptor() ([]byte, []int) {
-	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{29}
+	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *ExecuteStepResponse) GetOutput() string {
@@ -1863,7 +2023,7 @@ type ExecuteStepStreamResponse struct {
 
 func (x *ExecuteStepStreamResponse) Reset() {
 	*x = ExecuteStepStreamResponse{}
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[30]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1875,7 +2035,7 @@ func (x *ExecuteStepStreamResponse) String() string {
 func (*ExecuteStepStreamResponse) ProtoMessage() {}
 
 func (x *ExecuteStepStreamResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[30]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1888,7 +2048,7 @@ func (x *ExecuteStepStreamResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExecuteStepStreamResponse.ProtoReflect.Descriptor instead.
 func (*ExecuteStepStreamResponse) Descriptor() ([]byte, []int) {
-	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{30}
+	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *ExecuteStepStreamResponse) GetPayload() isExecuteStepStreamResponse_Payload {
@@ -1947,7 +2107,7 @@ type HandleEventRequest struct {
 
 func (x *HandleEventRequest) Reset() {
 	*x = HandleEventRequest{}
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[31]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1959,7 +2119,7 @@ func (x *HandleEventRequest) String() string {
 func (*HandleEventRequest) ProtoMessage() {}
 
 func (x *HandleEventRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[31]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1972,7 +2132,7 @@ func (x *HandleEventRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HandleEventRequest.ProtoReflect.Descriptor instead.
 func (*HandleEventRequest) Descriptor() ([]byte, []int) {
-	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{31}
+	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *HandleEventRequest) GetId() string {
@@ -2033,7 +2193,7 @@ type HandleEventResponse struct {
 
 func (x *HandleEventResponse) Reset() {
 	*x = HandleEventResponse{}
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[32]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2045,7 +2205,7 @@ func (x *HandleEventResponse) String() string {
 func (*HandleEventResponse) ProtoMessage() {}
 
 func (x *HandleEventResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[32]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2058,7 +2218,7 @@ func (x *HandleEventResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HandleEventResponse.ProtoReflect.Descriptor instead.
 func (*HandleEventResponse) Descriptor() ([]byte, []int) {
-	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{32}
+	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *HandleEventResponse) GetEmittedEvents() []*HandleEventRequest {
@@ -2082,7 +2242,7 @@ type EmitRequest struct {
 
 func (x *EmitRequest) Reset() {
 	*x = EmitRequest{}
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[33]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2094,7 +2254,7 @@ func (x *EmitRequest) String() string {
 func (*EmitRequest) ProtoMessage() {}
 
 func (x *EmitRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[33]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2107,7 +2267,7 @@ func (x *EmitRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EmitRequest.ProtoReflect.Descriptor instead.
 func (*EmitRequest) Descriptor() ([]byte, []int) {
-	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{33}
+	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *EmitRequest) GetEventType() string {
@@ -2163,7 +2323,7 @@ type EmitResponse struct {
 
 func (x *EmitResponse) Reset() {
 	*x = EmitResponse{}
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[34]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2175,7 +2335,7 @@ func (x *EmitResponse) String() string {
 func (*EmitResponse) ProtoMessage() {}
 
 func (x *EmitResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[34]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2188,7 +2348,7 @@ func (x *EmitResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EmitResponse.ProtoReflect.Descriptor instead.
 func (*EmitResponse) Descriptor() ([]byte, []int) {
-	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{34}
+	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *EmitResponse) GetSuccess() bool {
@@ -2228,7 +2388,7 @@ type EventStreamMessage struct {
 
 func (x *EventStreamMessage) Reset() {
 	*x = EventStreamMessage{}
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[35]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2240,7 +2400,7 @@ func (x *EventStreamMessage) String() string {
 func (*EventStreamMessage) ProtoMessage() {}
 
 func (x *EventStreamMessage) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[35]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2253,7 +2413,7 @@ func (x *EventStreamMessage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EventStreamMessage.ProtoReflect.Descriptor instead.
 func (*EventStreamMessage) Descriptor() ([]byte, []int) {
-	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{35}
+	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *EventStreamMessage) GetId() string {
@@ -2320,7 +2480,7 @@ type StreamEventsResponse struct {
 
 func (x *StreamEventsResponse) Reset() {
 	*x = StreamEventsResponse{}
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[36]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2332,7 +2492,7 @@ func (x *StreamEventsResponse) String() string {
 func (*StreamEventsResponse) ProtoMessage() {}
 
 func (x *StreamEventsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[36]
+	mi := &file_proto_plugin_v1_plugin_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2345,7 +2505,7 @@ func (x *StreamEventsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StreamEventsResponse.ProtoReflect.Descriptor instead.
 func (*StreamEventsResponse) Descriptor() ([]byte, []int) {
-	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{36}
+	return file_proto_plugin_v1_plugin_proto_rawDescGZIP(), []int{38}
 }
 
 var File_proto_plugin_v1_plugin_proto protoreflect.FileDescriptor
@@ -2409,7 +2569,21 @@ const file_proto_plugin_v1_plugin_proto_rawDesc = "" +
 	"\x06result\x18\x01 \x01(\v2\x1a.plugin.v1.ExecuteResponseR\x06result\x12\x1d\n" +
 	"\n" +
 	"error_code\x18\x02 \x01(\tR\terrorCode\x12#\n" +
-	"\rerror_message\x18\x03 \x01(\tR\ferrorMessage\"R\n" +
+	"\rerror_message\x18\x03 \x01(\tR\ferrorMessage\"\x81\x01\n" +
+	"\x14EvaluateAgentRequest\x12\x16\n" +
+	"\x06prompt\x18\x01 \x01(\tR\x06prompt\x12!\n" +
+	"\foptions_json\x18\x02 \x01(\fR\voptionsJson\x12.\n" +
+	"\x13delegation_scope_id\x18\x03 \x01(\tR\x11delegationScopeId\"\x8d\x02\n" +
+	"\x15EvaluateAgentResponse\x12\x16\n" +
+	"\x06output\x18\x01 \x01(\tR\x06output\x12#\n" +
+	"\rresponse_json\x18\x02 \x01(\fR\fresponseJson\x12\x1a\n" +
+	"\bprovider\x18\x03 \x01(\tR\bprovider\x12\x14\n" +
+	"\x05model\x18\x04 \x01(\tR\x05model\x12\x16\n" +
+	"\x06tokens\x18\x05 \x01(\x03R\x06tokens\x12)\n" +
+	"\x10tokens_estimated\x18\x06 \x01(\bR\x0ftokensEstimated\x12\x1d\n" +
+	"\n" +
+	"error_code\x18\a \x01(\tR\terrorCode\x12#\n" +
+	"\rerror_message\x18\b \x01(\tR\ferrorMessage\"R\n" +
 	"\n" +
 	"Constraint\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x120\n" +
@@ -2551,7 +2725,9 @@ const file_proto_plugin_v1_plugin_proto_rawDesc = "" +
 	"\fGetOperation\x12\x1e.plugin.v1.GetOperationRequest\x1a\x1f.plugin.v1.GetOperationResponse\x12@\n" +
 	"\aExecute\x12\x19.plugin.v1.ExecuteRequest\x1a\x1a.plugin.v1.ExecuteResponse2v\n" +
 	"\x14HostOperationService\x12^\n" +
-	"\x11DelegateOperation\x12#.plugin.v1.DelegateOperationRequest\x1a$.plugin.v1.DelegateOperationResponse2\xc0\x01\n" +
+	"\x11DelegateOperation\x12#.plugin.v1.DelegateOperationRequest\x1a$.plugin.v1.DelegateOperationResponse2f\n" +
+	"\x10HostAgentService\x12R\n" +
+	"\rEvaluateAgent\x12\x1f.plugin.v1.EvaluateAgentRequest\x1a .plugin.v1.EvaluateAgentResponse2\xc0\x01\n" +
 	"\x10ValidatorService\x12[\n" +
 	"\x10ValidateWorkflow\x12\".plugin.v1.ValidateWorkflowRequest\x1a#.plugin.v1.ValidateWorkflowResponse\x12O\n" +
 	"\fValidateStep\x12\x1e.plugin.v1.ValidateStepRequest\x1a\x1f.plugin.v1.ValidateStepResponse2\xb3\x01\n" +
@@ -2580,7 +2756,7 @@ func file_proto_plugin_v1_plugin_proto_rawDescGZIP() []byte {
 }
 
 var file_proto_plugin_v1_plugin_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_proto_plugin_v1_plugin_proto_msgTypes = make([]protoimpl.MessageInfo, 44)
+var file_proto_plugin_v1_plugin_proto_msgTypes = make([]protoimpl.MessageInfo, 46)
 var file_proto_plugin_v1_plugin_proto_goTypes = []any{
 	(ExecutionOutputStream)(0),        // 0: plugin.v1.ExecutionOutputStream
 	(Severity)(0),                     // 1: plugin.v1.Severity
@@ -2600,60 +2776,62 @@ var file_proto_plugin_v1_plugin_proto_goTypes = []any{
 	(*ExecuteStreamResponse)(nil),     // 15: plugin.v1.ExecuteStreamResponse
 	(*DelegateOperationRequest)(nil),  // 16: plugin.v1.DelegateOperationRequest
 	(*DelegateOperationResponse)(nil), // 17: plugin.v1.DelegateOperationResponse
-	(*Constraint)(nil),                // 18: plugin.v1.Constraint
-	(*OperationSchema)(nil),           // 19: plugin.v1.OperationSchema
-	(*InputSchema)(nil),               // 20: plugin.v1.InputSchema
-	(*OutputSchema)(nil),              // 21: plugin.v1.OutputSchema
-	(*ValidationIssue)(nil),           // 22: plugin.v1.ValidationIssue
-	(*ValidateWorkflowRequest)(nil),   // 23: plugin.v1.ValidateWorkflowRequest
-	(*ValidateWorkflowResponse)(nil),  // 24: plugin.v1.ValidateWorkflowResponse
-	(*ValidateStepRequest)(nil),       // 25: plugin.v1.ValidateStepRequest
-	(*ValidateStepResponse)(nil),      // 26: plugin.v1.ValidateStepResponse
-	(*ListStepTypesRequest)(nil),      // 27: plugin.v1.ListStepTypesRequest
-	(*StepTypeInfo)(nil),              // 28: plugin.v1.StepTypeInfo
-	(*ListStepTypesResponse)(nil),     // 29: plugin.v1.ListStepTypesResponse
-	(*ExecuteStepRequest)(nil),        // 30: plugin.v1.ExecuteStepRequest
-	(*ExecuteStepResponse)(nil),       // 31: plugin.v1.ExecuteStepResponse
-	(*ExecuteStepStreamResponse)(nil), // 32: plugin.v1.ExecuteStepStreamResponse
-	(*HandleEventRequest)(nil),        // 33: plugin.v1.HandleEventRequest
-	(*HandleEventResponse)(nil),       // 34: plugin.v1.HandleEventResponse
-	(*EmitRequest)(nil),               // 35: plugin.v1.EmitRequest
-	(*EmitResponse)(nil),              // 36: plugin.v1.EmitResponse
-	(*EventStreamMessage)(nil),        // 37: plugin.v1.EventStreamMessage
-	(*StreamEventsResponse)(nil),      // 38: plugin.v1.StreamEventsResponse
-	nil,                               // 39: plugin.v1.InitRequest.ConfigEntry
-	nil,                               // 40: plugin.v1.ExecuteRequest.InputsEntry
-	nil,                               // 41: plugin.v1.ExecuteResponse.DataEntry
-	nil,                               // 42: plugin.v1.DelegateOperationRequest.InputsEntry
-	nil,                               // 43: plugin.v1.HandleEventRequest.MetadataEntry
-	nil,                               // 44: plugin.v1.EmitRequest.MetadataEntry
-	nil,                               // 45: plugin.v1.EventStreamMessage.MetadataEntry
+	(*EvaluateAgentRequest)(nil),      // 18: plugin.v1.EvaluateAgentRequest
+	(*EvaluateAgentResponse)(nil),     // 19: plugin.v1.EvaluateAgentResponse
+	(*Constraint)(nil),                // 20: plugin.v1.Constraint
+	(*OperationSchema)(nil),           // 21: plugin.v1.OperationSchema
+	(*InputSchema)(nil),               // 22: plugin.v1.InputSchema
+	(*OutputSchema)(nil),              // 23: plugin.v1.OutputSchema
+	(*ValidationIssue)(nil),           // 24: plugin.v1.ValidationIssue
+	(*ValidateWorkflowRequest)(nil),   // 25: plugin.v1.ValidateWorkflowRequest
+	(*ValidateWorkflowResponse)(nil),  // 26: plugin.v1.ValidateWorkflowResponse
+	(*ValidateStepRequest)(nil),       // 27: plugin.v1.ValidateStepRequest
+	(*ValidateStepResponse)(nil),      // 28: plugin.v1.ValidateStepResponse
+	(*ListStepTypesRequest)(nil),      // 29: plugin.v1.ListStepTypesRequest
+	(*StepTypeInfo)(nil),              // 30: plugin.v1.StepTypeInfo
+	(*ListStepTypesResponse)(nil),     // 31: plugin.v1.ListStepTypesResponse
+	(*ExecuteStepRequest)(nil),        // 32: plugin.v1.ExecuteStepRequest
+	(*ExecuteStepResponse)(nil),       // 33: plugin.v1.ExecuteStepResponse
+	(*ExecuteStepStreamResponse)(nil), // 34: plugin.v1.ExecuteStepStreamResponse
+	(*HandleEventRequest)(nil),        // 35: plugin.v1.HandleEventRequest
+	(*HandleEventResponse)(nil),       // 36: plugin.v1.HandleEventResponse
+	(*EmitRequest)(nil),               // 37: plugin.v1.EmitRequest
+	(*EmitResponse)(nil),              // 38: plugin.v1.EmitResponse
+	(*EventStreamMessage)(nil),        // 39: plugin.v1.EventStreamMessage
+	(*StreamEventsResponse)(nil),      // 40: plugin.v1.StreamEventsResponse
+	nil,                               // 41: plugin.v1.InitRequest.ConfigEntry
+	nil,                               // 42: plugin.v1.ExecuteRequest.InputsEntry
+	nil,                               // 43: plugin.v1.ExecuteResponse.DataEntry
+	nil,                               // 44: plugin.v1.DelegateOperationRequest.InputsEntry
+	nil,                               // 45: plugin.v1.HandleEventRequest.MetadataEntry
+	nil,                               // 46: plugin.v1.EmitRequest.MetadataEntry
+	nil,                               // 47: plugin.v1.EventStreamMessage.MetadataEntry
 }
 var file_proto_plugin_v1_plugin_proto_depIdxs = []int32{
-	39, // 0: plugin.v1.InitRequest.config:type_name -> plugin.v1.InitRequest.ConfigEntry
-	19, // 1: plugin.v1.ListOperationsResponse.operations:type_name -> plugin.v1.OperationSchema
-	19, // 2: plugin.v1.GetOperationResponse.operation:type_name -> plugin.v1.OperationSchema
-	40, // 3: plugin.v1.ExecuteRequest.inputs:type_name -> plugin.v1.ExecuteRequest.InputsEntry
-	41, // 4: plugin.v1.ExecuteResponse.data:type_name -> plugin.v1.ExecuteResponse.DataEntry
+	41, // 0: plugin.v1.InitRequest.config:type_name -> plugin.v1.InitRequest.ConfigEntry
+	21, // 1: plugin.v1.ListOperationsResponse.operations:type_name -> plugin.v1.OperationSchema
+	21, // 2: plugin.v1.GetOperationResponse.operation:type_name -> plugin.v1.OperationSchema
+	42, // 3: plugin.v1.ExecuteRequest.inputs:type_name -> plugin.v1.ExecuteRequest.InputsEntry
+	43, // 4: plugin.v1.ExecuteResponse.data:type_name -> plugin.v1.ExecuteResponse.DataEntry
 	0,  // 5: plugin.v1.ExecutionOutputChunk.stream:type_name -> plugin.v1.ExecutionOutputStream
 	14, // 6: plugin.v1.ExecuteStreamResponse.output:type_name -> plugin.v1.ExecutionOutputChunk
 	13, // 7: plugin.v1.ExecuteStreamResponse.result:type_name -> plugin.v1.ExecuteResponse
-	42, // 8: plugin.v1.DelegateOperationRequest.inputs:type_name -> plugin.v1.DelegateOperationRequest.InputsEntry
+	44, // 8: plugin.v1.DelegateOperationRequest.inputs:type_name -> plugin.v1.DelegateOperationRequest.InputsEntry
 	13, // 9: plugin.v1.DelegateOperationResponse.result:type_name -> plugin.v1.ExecuteResponse
-	20, // 10: plugin.v1.OperationSchema.inputs:type_name -> plugin.v1.InputSchema
-	21, // 11: plugin.v1.OperationSchema.outputs:type_name -> plugin.v1.OutputSchema
-	18, // 12: plugin.v1.InputSchema.constraints:type_name -> plugin.v1.Constraint
-	18, // 13: plugin.v1.OutputSchema.constraints:type_name -> plugin.v1.Constraint
+	22, // 10: plugin.v1.OperationSchema.inputs:type_name -> plugin.v1.InputSchema
+	23, // 11: plugin.v1.OperationSchema.outputs:type_name -> plugin.v1.OutputSchema
+	20, // 12: plugin.v1.InputSchema.constraints:type_name -> plugin.v1.Constraint
+	20, // 13: plugin.v1.OutputSchema.constraints:type_name -> plugin.v1.Constraint
 	1,  // 14: plugin.v1.ValidationIssue.severity:type_name -> plugin.v1.Severity
-	22, // 15: plugin.v1.ValidateWorkflowResponse.issues:type_name -> plugin.v1.ValidationIssue
-	22, // 16: plugin.v1.ValidateStepResponse.issues:type_name -> plugin.v1.ValidationIssue
-	28, // 17: plugin.v1.ListStepTypesResponse.step_types:type_name -> plugin.v1.StepTypeInfo
+	24, // 15: plugin.v1.ValidateWorkflowResponse.issues:type_name -> plugin.v1.ValidationIssue
+	24, // 16: plugin.v1.ValidateStepResponse.issues:type_name -> plugin.v1.ValidationIssue
+	30, // 17: plugin.v1.ListStepTypesResponse.step_types:type_name -> plugin.v1.StepTypeInfo
 	14, // 18: plugin.v1.ExecuteStepStreamResponse.output:type_name -> plugin.v1.ExecutionOutputChunk
-	31, // 19: plugin.v1.ExecuteStepStreamResponse.result:type_name -> plugin.v1.ExecuteStepResponse
-	43, // 20: plugin.v1.HandleEventRequest.metadata:type_name -> plugin.v1.HandleEventRequest.MetadataEntry
-	33, // 21: plugin.v1.HandleEventResponse.emitted_events:type_name -> plugin.v1.HandleEventRequest
-	44, // 22: plugin.v1.EmitRequest.metadata:type_name -> plugin.v1.EmitRequest.MetadataEntry
-	45, // 23: plugin.v1.EventStreamMessage.metadata:type_name -> plugin.v1.EventStreamMessage.MetadataEntry
+	33, // 19: plugin.v1.ExecuteStepStreamResponse.result:type_name -> plugin.v1.ExecuteStepResponse
+	45, // 20: plugin.v1.HandleEventRequest.metadata:type_name -> plugin.v1.HandleEventRequest.MetadataEntry
+	35, // 21: plugin.v1.HandleEventResponse.emitted_events:type_name -> plugin.v1.HandleEventRequest
+	46, // 22: plugin.v1.EmitRequest.metadata:type_name -> plugin.v1.EmitRequest.MetadataEntry
+	47, // 23: plugin.v1.EventStreamMessage.metadata:type_name -> plugin.v1.EventStreamMessage.MetadataEntry
 	2,  // 24: plugin.v1.PluginService.GetInfo:input_type -> plugin.v1.GetInfoRequest
 	4,  // 25: plugin.v1.PluginService.Init:input_type -> plugin.v1.InitRequest
 	6,  // 26: plugin.v1.PluginService.Shutdown:input_type -> plugin.v1.ShutdownRequest
@@ -2661,33 +2839,35 @@ var file_proto_plugin_v1_plugin_proto_depIdxs = []int32{
 	10, // 28: plugin.v1.OperationService.GetOperation:input_type -> plugin.v1.GetOperationRequest
 	12, // 29: plugin.v1.OperationService.Execute:input_type -> plugin.v1.ExecuteRequest
 	16, // 30: plugin.v1.HostOperationService.DelegateOperation:input_type -> plugin.v1.DelegateOperationRequest
-	23, // 31: plugin.v1.ValidatorService.ValidateWorkflow:input_type -> plugin.v1.ValidateWorkflowRequest
-	25, // 32: plugin.v1.ValidatorService.ValidateStep:input_type -> plugin.v1.ValidateStepRequest
-	27, // 33: plugin.v1.StepTypeService.ListStepTypes:input_type -> plugin.v1.ListStepTypesRequest
-	30, // 34: plugin.v1.StepTypeService.ExecuteStep:input_type -> plugin.v1.ExecuteStepRequest
-	12, // 35: plugin.v1.ExecutionStreamService.ExecuteStream:input_type -> plugin.v1.ExecuteRequest
-	30, // 36: plugin.v1.ExecutionStreamService.ExecuteStepStream:input_type -> plugin.v1.ExecuteStepRequest
-	33, // 37: plugin.v1.EventService.HandleEvent:input_type -> plugin.v1.HandleEventRequest
-	37, // 38: plugin.v1.EventService.StreamEvents:input_type -> plugin.v1.EventStreamMessage
-	35, // 39: plugin.v1.HostEventService.Emit:input_type -> plugin.v1.EmitRequest
-	3,  // 40: plugin.v1.PluginService.GetInfo:output_type -> plugin.v1.GetInfoResponse
-	5,  // 41: plugin.v1.PluginService.Init:output_type -> plugin.v1.InitResponse
-	7,  // 42: plugin.v1.PluginService.Shutdown:output_type -> plugin.v1.ShutdownResponse
-	9,  // 43: plugin.v1.OperationService.ListOperations:output_type -> plugin.v1.ListOperationsResponse
-	11, // 44: plugin.v1.OperationService.GetOperation:output_type -> plugin.v1.GetOperationResponse
-	13, // 45: plugin.v1.OperationService.Execute:output_type -> plugin.v1.ExecuteResponse
-	17, // 46: plugin.v1.HostOperationService.DelegateOperation:output_type -> plugin.v1.DelegateOperationResponse
-	24, // 47: plugin.v1.ValidatorService.ValidateWorkflow:output_type -> plugin.v1.ValidateWorkflowResponse
-	26, // 48: plugin.v1.ValidatorService.ValidateStep:output_type -> plugin.v1.ValidateStepResponse
-	29, // 49: plugin.v1.StepTypeService.ListStepTypes:output_type -> plugin.v1.ListStepTypesResponse
-	31, // 50: plugin.v1.StepTypeService.ExecuteStep:output_type -> plugin.v1.ExecuteStepResponse
-	15, // 51: plugin.v1.ExecutionStreamService.ExecuteStream:output_type -> plugin.v1.ExecuteStreamResponse
-	32, // 52: plugin.v1.ExecutionStreamService.ExecuteStepStream:output_type -> plugin.v1.ExecuteStepStreamResponse
-	34, // 53: plugin.v1.EventService.HandleEvent:output_type -> plugin.v1.HandleEventResponse
-	38, // 54: plugin.v1.EventService.StreamEvents:output_type -> plugin.v1.StreamEventsResponse
-	36, // 55: plugin.v1.HostEventService.Emit:output_type -> plugin.v1.EmitResponse
-	40, // [40:56] is the sub-list for method output_type
-	24, // [24:40] is the sub-list for method input_type
+	18, // 31: plugin.v1.HostAgentService.EvaluateAgent:input_type -> plugin.v1.EvaluateAgentRequest
+	25, // 32: plugin.v1.ValidatorService.ValidateWorkflow:input_type -> plugin.v1.ValidateWorkflowRequest
+	27, // 33: plugin.v1.ValidatorService.ValidateStep:input_type -> plugin.v1.ValidateStepRequest
+	29, // 34: plugin.v1.StepTypeService.ListStepTypes:input_type -> plugin.v1.ListStepTypesRequest
+	32, // 35: plugin.v1.StepTypeService.ExecuteStep:input_type -> plugin.v1.ExecuteStepRequest
+	12, // 36: plugin.v1.ExecutionStreamService.ExecuteStream:input_type -> plugin.v1.ExecuteRequest
+	32, // 37: plugin.v1.ExecutionStreamService.ExecuteStepStream:input_type -> plugin.v1.ExecuteStepRequest
+	35, // 38: plugin.v1.EventService.HandleEvent:input_type -> plugin.v1.HandleEventRequest
+	39, // 39: plugin.v1.EventService.StreamEvents:input_type -> plugin.v1.EventStreamMessage
+	37, // 40: plugin.v1.HostEventService.Emit:input_type -> plugin.v1.EmitRequest
+	3,  // 41: plugin.v1.PluginService.GetInfo:output_type -> plugin.v1.GetInfoResponse
+	5,  // 42: plugin.v1.PluginService.Init:output_type -> plugin.v1.InitResponse
+	7,  // 43: plugin.v1.PluginService.Shutdown:output_type -> plugin.v1.ShutdownResponse
+	9,  // 44: plugin.v1.OperationService.ListOperations:output_type -> plugin.v1.ListOperationsResponse
+	11, // 45: plugin.v1.OperationService.GetOperation:output_type -> plugin.v1.GetOperationResponse
+	13, // 46: plugin.v1.OperationService.Execute:output_type -> plugin.v1.ExecuteResponse
+	17, // 47: plugin.v1.HostOperationService.DelegateOperation:output_type -> plugin.v1.DelegateOperationResponse
+	19, // 48: plugin.v1.HostAgentService.EvaluateAgent:output_type -> plugin.v1.EvaluateAgentResponse
+	26, // 49: plugin.v1.ValidatorService.ValidateWorkflow:output_type -> plugin.v1.ValidateWorkflowResponse
+	28, // 50: plugin.v1.ValidatorService.ValidateStep:output_type -> plugin.v1.ValidateStepResponse
+	31, // 51: plugin.v1.StepTypeService.ListStepTypes:output_type -> plugin.v1.ListStepTypesResponse
+	33, // 52: plugin.v1.StepTypeService.ExecuteStep:output_type -> plugin.v1.ExecuteStepResponse
+	15, // 53: plugin.v1.ExecutionStreamService.ExecuteStream:output_type -> plugin.v1.ExecuteStreamResponse
+	34, // 54: plugin.v1.ExecutionStreamService.ExecuteStepStream:output_type -> plugin.v1.ExecuteStepStreamResponse
+	36, // 55: plugin.v1.EventService.HandleEvent:output_type -> plugin.v1.HandleEventResponse
+	40, // 56: plugin.v1.EventService.StreamEvents:output_type -> plugin.v1.StreamEventsResponse
+	38, // 57: plugin.v1.HostEventService.Emit:output_type -> plugin.v1.EmitResponse
+	41, // [41:58] is the sub-list for method output_type
+	24, // [24:41] is the sub-list for method input_type
 	24, // [24:24] is the sub-list for extension type_name
 	24, // [24:24] is the sub-list for extension extendee
 	0,  // [0:24] is the sub-list for field type_name
@@ -2702,7 +2882,7 @@ func file_proto_plugin_v1_plugin_proto_init() {
 		(*ExecuteStreamResponse_Output)(nil),
 		(*ExecuteStreamResponse_Result)(nil),
 	}
-	file_proto_plugin_v1_plugin_proto_msgTypes[30].OneofWrappers = []any{
+	file_proto_plugin_v1_plugin_proto_msgTypes[32].OneofWrappers = []any{
 		(*ExecuteStepStreamResponse_Output)(nil),
 		(*ExecuteStepStreamResponse_Result)(nil),
 	}
@@ -2712,9 +2892,9 @@ func file_proto_plugin_v1_plugin_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_proto_plugin_v1_plugin_proto_rawDesc), len(file_proto_plugin_v1_plugin_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   44,
+			NumMessages:   46,
 			NumExtensions: 0,
-			NumServices:   8,
+			NumServices:   9,
 		},
 		GoTypes:           file_proto_plugin_v1_plugin_proto_goTypes,
 		DependencyIndexes: file_proto_plugin_v1_plugin_proto_depIdxs,

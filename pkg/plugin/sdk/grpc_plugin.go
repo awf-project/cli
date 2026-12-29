@@ -186,6 +186,9 @@ func metaInputsToProto(operation string, inputs []InputMeta) ([]*pluginv1.InputS
 	for i := range inputs {
 		m := &inputs[i]
 		path := fmt.Sprintf("operation %q input %q", operation, m.Name)
+		if m.Type != "" && !IsValidInputType(m.Type) {
+			return nil, fmt.Errorf("%s type: %w", path, pluginmodel.ErrInvalidAuthoringConstraint)
+		}
 		constraints, err := marshalConstraints(path+" constraints", m.Constraints)
 		if err != nil {
 			return nil, err
@@ -222,6 +225,9 @@ func metaOutputsToProto(operation string, outputs []OutputMeta) ([]*pluginv1.Out
 	for i := range outputs {
 		m := &outputs[i]
 		path := fmt.Sprintf("operation %q output %q", operation, m.Name)
+		if m.Type != "" && !IsValidOutputType(m.Type) {
+			return nil, fmt.Errorf("%s type: %w", path, pluginmodel.ErrInvalidAuthoringConstraint)
+		}
 		constraints, err := marshalConstraints(path+" constraints", m.Constraints)
 		if err != nil {
 			return nil, err

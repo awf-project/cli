@@ -148,6 +148,7 @@ func runServeWithDependencies(cmd *cobra.Command, cfg *Config, host string, port
 	if projectCfg != nil {
 		params.NotifyConfig = application.NotifyConfig{DefaultBackend: projectCfg.Notify.DefaultBackend}
 		params.ProjectReference = projectCfg.ProjectReference
+		params.AgentEvaluation = projectCfg.AgentEvaluation
 	}
 	if plugins != nil {
 		params.PluginProviders = terminalPluginProviders(cfg, plugins, logger)

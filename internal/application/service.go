@@ -1029,7 +1029,7 @@ func (s *WorkflowService) validateWithPluginProvider(ctx context.Context, wf *wo
 		ctx = ctx2
 	}
 
-	workflowJSON, err := json.Marshal(wf)
+	workflowJSON, err := json.Marshal(workflowDefinitionForValidation(wf))
 	if err != nil {
 		return fmt.Errorf("marshal workflow for plugin validation: %w", err)
 	}
@@ -1042,6 +1042,9 @@ func (s *WorkflowService) validateWithPluginProvider(ctx context.Context, wf *wo
 	for _, result := range results {
 		if result.Severity == ports.SeverityError {
 			return fmt.Errorf("workflow validation failed: %s", result.Message)
+		}
+		if result.Severity == ports.SeverityWarning && opts.OnPluginWarning != nil {
+			opts.OnPluginWarning(result)
 		}
 	}
 

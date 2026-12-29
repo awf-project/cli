@@ -159,6 +159,7 @@ func buildBridge(ctx context.Context) (*Bridge, *TUIInputReader, func(), error) 
 		application.WithAgentAliases(agentAliases),
 		application.WithNotifyConfig(application.NotifyConfig{DefaultBackend: projectCfg.Notify.DefaultBackend}),
 		application.WithProjectReference(projectCfg.ProjectReference),
+		application.WithAgentEvaluationSettings(projectCfg.AgentEvaluation.DefaultProvider, projectCfg.AgentEvaluation.AllowedPlugins),
 		application.WithHistoryStore(historyStore),
 		application.WithTemplatePaths([]string{
 			".awf/templates",
@@ -177,6 +178,7 @@ func buildBridge(ctx context.Context) (*Bridge, *TUIInputReader, func(), error) 
 		if pluginResult.RPCManager != nil {
 			pluginProviders.Validators = pluginResult.RPCManager.ValidatorProvider(0)
 			pluginProviders.StepTypes = pluginResult.RPCManager.StepTypeProvider(logger)
+			pluginProviders.AgentEvaluationHost = pluginResult.RPCManager
 		}
 		setupOpts = append(setupOpts, application.WithPluginProviders(pluginProviders))
 	}

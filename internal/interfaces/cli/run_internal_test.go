@@ -231,6 +231,43 @@ func testDryRunOutputIsolation(t *testing.T) {
 	assert.True(t, os.IsNotExist(transcriptErr), "dry run created transcripts: %v", transcriptErr)
 }
 
+// TestPreviewModesDoNotInitializePluginSystem keeps preview execution outside the
+// plugin lifecycle. In particular, neither mode may create the RPC manager that
+// registers host-side services such as HostAgentService.
+func TestPreviewModesDoNotInitializePluginSystem(t *testing.T) {
+	tests := []struct {
+		name   string
+		invoke func(*cobra.Command, *Config) error
+	}{
+		{
+			name: "dry run",
+			invoke: func(cmd *cobra.Command, cfg *Config) error {
+				return runDryRun(cmd, cfg, "reference-preview", nil, false)
+			},
+		},
+		{
+			name: "interactive preview",
+			invoke: func(cmd *cobra.Command, cfg *Config) error {
+				return runInteractive(cmd, cfg, "reference-preview", nil, nil, true)
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, cmd, _ := setupProjectReferencePreview(t)
+			initializations := 0
+			cfg.pluginSystemInitializer = func(context.Context, *Config, ports.Logger) (*PluginSystemResult, error) {
+				initializations++
+				return nil, errors.New("preview must not initialize plugins")
+			}
+
+			require.NoError(t, tt.invoke(cmd, cfg))
+			assert.Zero(t, initializations, "preview must not initialize the host-service lifecycle")
+		})
+	}
+}
+
 func TestCategorizeError(t *testing.T) {
 	tests := []struct {
 		name     string

@@ -4,7 +4,10 @@ import (
 	"fmt"
 
 	"github.com/awf-project/cli/internal/domain/ports"
+	pkgtokenizer "github.com/awf-project/cli/pkg/tokenizer"
 )
+
+const defaultCharsPerToken = 4.0
 
 // ApproximationTokenizer implements ports.Tokenizer using character-based estimation.
 // Provides fast, approximate token counting as a fallback when exact tokenization
@@ -19,7 +22,7 @@ type ApproximationTokenizer struct {
 // Uses 4.0 characters per token as the default ratio.
 func NewApproximationTokenizer() ports.Tokenizer {
 	return &ApproximationTokenizer{
-		charsPerToken: 4.0,
+		charsPerToken: defaultCharsPerToken,
 	}
 }
 
@@ -42,6 +45,9 @@ func (a *ApproximationTokenizer) CountTokens(text string) (int, error) {
 	// Empty text = 0 tokens
 	if text == "" {
 		return 0, nil
+	}
+	if a.charsPerToken == defaultCharsPerToken {
+		return pkgtokenizer.CountApproximateTokens(text), nil
 	}
 
 	// Integer division rounds down (e.g., 9 chars / 4.0 = 2 tokens, not 3)

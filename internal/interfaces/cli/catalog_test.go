@@ -20,7 +20,7 @@ func TestCatalogVersions(t *testing.T) {
 	for version, digest := range map[string]string{
 		"1.0.0": "8e333b65ab33d86d6c02947eb5e1f14e21433cf7d29eaf389e3e01c0e578a2aa",
 		"1.1.0": "3a98731dd58d8c690164cc0dbaa256074c4eca3b6d10104b0aa65d4955db348f",
-		"1.2.0": "5a5c94b92059c32eff4d98e8e96b34dcc4e3f47b2bf6c7b4b7f2ae2af0559d6e",
+		"1.2.0": "42cb2d78f21adf05c3ea2769e24b4813858d3205ac0b9ca8554d4a8762e7acb9",
 	} {
 		first, err := executeSchemaCommand(&Config{}, "catalog", version)
 		require.NoError(t, err)

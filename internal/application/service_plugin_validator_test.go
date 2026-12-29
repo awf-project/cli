@@ -2,12 +2,14 @@ package application_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 
 	"github.com/awf-project/cli/internal/application"
 	"github.com/awf-project/cli/internal/domain/ports"
 	"github.com/awf-project/cli/internal/domain/workflow"
+	"github.com/awf-project/cli/pkg/plugin/sdk"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -62,7 +64,29 @@ func TestWorkflowService_SetValidatorProvider_AcceptsNil(t *testing.T) {
 // invoked after successful built-in validation and receives the workflow as JSON.
 func TestWorkflowService_ValidateWorkflow_CallsPluginProvider(t *testing.T) {
 	repo := newMockRepository()
-	repo.workflows["test"] = validWorkflow()
+	judge := false
+	threshold := 0.0
+	repo.workflows["test"] = &workflow.Workflow{
+		Name:    "test",
+		Initial: "evaluate",
+		Steps: map[string]*workflow.Step{
+			"evaluate": {
+				Name:      "evaluate",
+				Type:      workflow.StepTypeAgent,
+				OnSuccess: "done",
+				Agent: &workflow.AgentConfig{
+					Provider: "claude",
+					Prompt:   "Evaluate the workflow output.",
+					Eval: &workflow.AgentEvaluationCriteria{
+						Criteria:  "The output is correct.",
+						Judge:     &judge,
+						Threshold: &threshold,
+					},
+				},
+			},
+			"done": {Name: "done", Type: workflow.StepTypeTerminal},
+		},
+	}
 
 	provider := &capturingValidatorProvider{}
 	svc := newWorkflowServiceWithProvider(repo, provider)
@@ -72,6 +96,15 @@ func TestWorkflowService_ValidateWorkflow_CallsPluginProvider(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, provider.validateWorkflowCalled, "plugin provider should be called after built-in validation")
 	assert.NotEmpty(t, provider.validateWorkflowJSON, "provider should receive the workflow encoded as JSON")
+
+	var definition sdk.WorkflowDefinition
+	require.NoError(t, json.Unmarshal(provider.validateWorkflowJSON, &definition))
+	projected := definition.Steps["evaluate"]
+	eval, ok := projected.Config["eval"].(map[string]any)
+	require.True(t, ok, "validator provider should receive the projected eval object")
+	assert.Equal(t, "The output is correct.", eval["criteria"])
+	assert.Equal(t, false, eval["judge"])
+	assert.Equal(t, 0.0, eval["threshold"])
 }
 
 // TestWorkflowService_ValidateWorkflow_PluginErrorResultsReturnError verifies that

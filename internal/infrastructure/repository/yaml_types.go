@@ -88,11 +88,12 @@ type yamlStep struct {
 
 	// Agent configuration (for AI agent steps - F039)
 	// Flat structure: provider, prompt, options directly on step
-	Provider     string         `yaml:"provider"`      // agent provider: claude, codex, gemini, opencode, custom
-	Prompt       string         `yaml:"prompt"`        // prompt template with {{inputs.*}} and {{states.*}}
-	PromptFile   string         `yaml:"prompt_file"`   // path to external prompt template file
-	Options      map[string]any `yaml:"options"`       // provider-specific options (model, temperature, max_tokens, etc.)
-	OutputFormat string         `yaml:"output_format"` // output post-processing: json, text (F065)
+	Provider     string                       `yaml:"provider"`      // agent provider: claude, codex, gemini, opencode, custom
+	Prompt       string                       `yaml:"prompt"`        // prompt template with {{inputs.*}} and {{states.*}}
+	PromptFile   string                       `yaml:"prompt_file"`   // path to external prompt template file
+	Options      map[string]any               `yaml:"options"`       // provider-specific options (model, temperature, max_tokens, etc.)
+	OutputFormat string                       `yaml:"output_format"` // output post-processing: json, text (F065)
+	Eval         *yamlAgentEvaluationCriteria `yaml:"eval"`
 
 	// Plugin step type configuration (C069)
 	Config map[string]any `yaml:"config"` // plugin-provided step type parameters
@@ -108,6 +109,12 @@ type yamlStep struct {
 
 	// MCP proxy configuration (F099)
 	MCPProxy *yamlMCPProxy `yaml:"mcp_proxy,omitempty"`
+}
+
+type yamlAgentEvaluationCriteria struct {
+	Judge     *bool    `yaml:"judge"`
+	Criteria  string   `yaml:"criteria"`
+	Threshold *float64 `yaml:"threshold"`
 }
 
 // yamlTransition is the YAML representation of a conditional transition.
