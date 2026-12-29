@@ -1,0 +1,64 @@
+name: evaluated-content
+version: "1.0"
+states:
+  initial: generate
+  generate:
+    type: agent
+    provider: claude
+    prompt: "Generate a greeting for a synthetic visitor named Sky."
+    config:
+      eval:
+        criteria: "The greeting addresses Sky by name."
+        judge: true
+        threshold: 0.7
+    on_success: evaluate
+
+  evaluate:
+    type: operation
+    operation: eval.llm_judge
+    inputs:
+      prompt: "Generate a greeting for a synthetic visitor named Sky."
+      response: "{{.states.generate.Output}}"
+      criteria: "The greeting addresses Sky by name."
+    transitions:
+      - when: "states.evaluate.Response.pass == true"
+        goto: publish
+      - when: "states.evaluate.Response.pass == false"
+        goto: regenerate
+    on_failure: failed
+
+  regenerate:
+    type: agent
+    provider: claude
+    prompt: "Regenerate the greeting. Address Sky by name."
+    config:
+      eval:
+        criteria: "The greeting addresses Sky by name."
+        judge: true
+        threshold: 0.7
+    on_success: reevaluate
+
+  reevaluate:
+    type: operation
+    operation: eval.llm_judge
+    inputs:
+      prompt: "Generate a greeting for a synthetic visitor named Sky."
+      response: "{{.states.regenerate.Output}}"
+      criteria: "The greeting addresses Sky by name."
+    transitions:
+      - when: "states.reevaluate.Response.pass == true"
+        goto: publish
+    on_success: failed
+    on_failure: failed
+
+  publish:
+    type: step
+    command: 'echo "Greeting approved for publication"'
+    on_success: done
+
+  done:
+    type: terminal
+    status: success
+  failed:
+    type: terminal
+    status: failure

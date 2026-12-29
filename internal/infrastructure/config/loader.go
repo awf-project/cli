@@ -1,8 +1,11 @@
 package config
 
 import (
+	"fmt"
 	"os"
+	"strings"
 
+	"github.com/awf-project/cli/internal/domain/pluginmodel"
 	"gopkg.in/yaml.v3"
 )
 
@@ -17,6 +20,7 @@ var knownConfigKeys = map[string]bool{
 	"notify":            true,
 	"telemetry":         true,
 	"agents":            true,
+	"agent_evaluation":  true,
 }
 
 // WarningFunc is a callback for reporting non-fatal warnings during config loading.
@@ -81,8 +85,28 @@ func (l *YAMLConfigLoader) Load() (*ProjectConfig, error) {
 			Cause:   err,
 		}
 	}
+	if err := validateAgentEvaluationConfig(cfg.AgentEvaluation); err != nil {
+		return nil, &ConfigError{Path: l.path, Op: "validate", Message: err.Error(), Cause: err}
+	}
 
 	return &cfg, nil
+}
+
+func validateAgentEvaluationConfig(cfg AgentEvaluationConfig) error {
+	if cfg.DefaultProvider != strings.TrimSpace(cfg.DefaultProvider) {
+		return fmt.Errorf("agent_evaluation.default_provider must not contain surrounding whitespace")
+	}
+	seen := make(map[string]struct{}, len(cfg.AllowedPlugins))
+	for _, id := range cfg.AllowedPlugins {
+		if _, err := pluginmodel.ParseQualifiedOperation(id + ".agent-evaluation"); err != nil {
+			return fmt.Errorf("agent_evaluation.allowed_plugins contains invalid plugin ID %q", id)
+		}
+		if _, duplicate := seen[id]; duplicate {
+			return fmt.Errorf("agent_evaluation.allowed_plugins contains duplicate plugin ID %q", id)
+		}
+		seen[id] = struct{}{}
+	}
+	return nil
 }
 
 // checkUnknownKeys parses YAML data and warns about any unrecognized top-level keys.

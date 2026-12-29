@@ -7,6 +7,7 @@ import (
 	"github.com/awf-project/cli/internal/application"
 	"github.com/awf-project/cli/internal/domain/ports"
 	"github.com/awf-project/cli/internal/infrastructure/agents"
+	"github.com/awf-project/cli/internal/infrastructure/config"
 	"github.com/awf-project/cli/internal/infrastructure/roles"
 )
 
@@ -18,6 +19,7 @@ type executionWiringParams struct {
 	AgentAliases        map[string]agents.Alias
 	NotifyConfig        application.NotifyConfig
 	ProjectReference    string
+	AgentEvaluation     config.AgentEvaluationConfig
 	HistoryStore        ports.HistoryStore
 	TemplatePaths       []string
 	AgentRoleRepository ports.AgentRoleRepository
@@ -54,6 +56,7 @@ func assembleExecutionWiring(
 		application.WithAgentAliases(params.AgentAliases),
 		application.WithNotifyConfig(params.NotifyConfig),
 		application.WithProjectReference(params.ProjectReference),
+		application.WithAgentEvaluationSettings(params.AgentEvaluation.DefaultProvider, params.AgentEvaluation.AllowedPlugins),
 	}
 
 	if params.HistoryStore != nil {
@@ -67,7 +70,8 @@ func assembleExecutionWiring(
 	}
 	if params.PluginProviders.Operations != nil ||
 		params.PluginProviders.Validators != nil ||
-		params.PluginProviders.StepTypes != nil {
+		params.PluginProviders.StepTypes != nil ||
+		params.PluginProviders.AgentEvaluationHost != nil {
 		options = append(options, application.WithPluginProviders(params.PluginProviders))
 	}
 	if params.PluginState != nil {

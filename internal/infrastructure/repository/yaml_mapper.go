@@ -567,7 +567,20 @@ func mapAgentConfigFlat(y *yamlStep) *workflow.AgentConfig {
 		Role:         y.Role,
 		Conversation: mapConversationConfig(y.Conversation),
 		OutputFormat: workflow.OutputFormat(y.OutputFormat),
+		Eval:         mapAgentEvaluationCriteria(y.Eval),
 		// Timeout is handled separately via step.Timeout
+	}
+}
+
+func mapAgentEvaluationCriteria(y *yamlAgentEvaluationCriteria) *workflow.AgentEvaluationCriteria {
+	if y == nil {
+		return nil
+	}
+
+	return &workflow.AgentEvaluationCriteria{
+		Judge:     y.Judge,
+		Criteria:  y.Criteria,
+		Threshold: y.Threshold,
 	}
 }
 

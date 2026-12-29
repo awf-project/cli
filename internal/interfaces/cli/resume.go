@@ -14,6 +14,7 @@ import (
 	"github.com/awf-project/cli/internal/domain/ports"
 	"github.com/awf-project/cli/internal/infrastructure/agents"
 	"github.com/awf-project/cli/internal/infrastructure/audit"
+	"github.com/awf-project/cli/internal/infrastructure/config"
 	"github.com/awf-project/cli/internal/infrastructure/executor"
 	infraotel "github.com/awf-project/cli/internal/infrastructure/otel"
 	"github.com/awf-project/cli/internal/infrastructure/store"
@@ -290,6 +291,7 @@ func buildResumeFacadeWithHistoryStore(
 		agentAliases,
 		application.NotifyConfig{DefaultBackend: projectCfg.Notify.DefaultBackend},
 		projectCfg.ProjectReference,
+		projectCfg.AgentEvaluation,
 		openHistory,
 	)
 	if err != nil {
@@ -343,6 +345,7 @@ func (r *resumeResources) build(
 	aliases map[string]agents.Alias,
 	notifyConfig application.NotifyConfig,
 	projectReference string,
+	agentEvaluation config.AgentEvaluationConfig,
 	openHistory func(string) (ports.HistoryStore, error),
 ) (ports.WorkflowFacade, error) {
 	historyStore, err := openHistory(filepath.Join(cfg.StoragePath, "history.db"))
@@ -384,6 +387,7 @@ func (r *resumeResources) build(
 		AgentAliases:     aliases,
 		NotifyConfig:     notifyConfig,
 		ProjectReference: projectReference,
+		AgentEvaluation:  agentEvaluation,
 		HistoryStore:     historyStore,
 		TemplatePaths:    []string{".awf/templates", filepath.Join(cfg.StoragePath, "templates")},
 		// Resume restores the authoritative pack name from persisted state.

@@ -5,7 +5,8 @@ import "fmt"
 // ProjectConfig holds the project-level configuration loaded from .awf/config.yaml.
 // It provides default values that can be overridden by CLI flags.
 type ProjectConfig struct {
-	ProjectReference string `yaml:"project_reference"`
+	ProjectReference string                `yaml:"project_reference"`
+	AgentEvaluation  AgentEvaluationConfig `yaml:"agent_evaluation"`
 
 	// Inputs contains pre-populated workflow input values.
 	// These are merged with CLI --input flags, with CLI taking precedence.
@@ -29,6 +30,11 @@ type ProjectConfig struct {
 		ServiceName string `yaml:"service_name"`
 		Profile     string `yaml:"profile"`
 	} `yaml:"telemetry"`
+}
+
+type AgentEvaluationConfig struct {
+	DefaultProvider string   `yaml:"default_provider"`
+	AllowedPlugins  []string `yaml:"allowed_plugins"`
 }
 
 // AgentAlias is a named agent: a built-in provider and options merged under the step options.

@@ -184,6 +184,73 @@ func TestYAMLConfigLoaderLoadsTelemetryProfile(t *testing.T) {
 	}
 }
 
+func TestYAMLConfigLoaderLoadsAgentEvaluationSettings(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		want    AgentEvaluationConfig
+	}{
+		{name: "omitted", content: "inputs: {}\n"},
+		{name: "empty denies all", content: "agent_evaluation: {}\n"},
+		{
+			name: "configured",
+			content: `agent_evaluation:
+  default_provider: claude
+  allowed_plugins:
+    - reviewer.plugin
+    - quality-gate
+`,
+			want: AgentEvaluationConfig{
+				DefaultProvider: "claude",
+				AllowedPlugins:  []string{"reviewer.plugin", "quality-gate"},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(tt.content), 0o600))
+			var warnings []string
+
+			cfg, err := NewYAMLConfigLoader(path).WithWarningFunc(func(format string, _ ...any) {
+				warnings = append(warnings, format)
+			}).Load()
+
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, cfg.AgentEvaluation)
+			assert.Empty(t, warnings)
+		})
+	}
+}
+
+func TestYAMLConfigLoaderRejectsInvalidAgentEvaluationSettings(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+	}{
+		{name: "provider leading whitespace", content: "agent_evaluation:\n  default_provider: ' claude'\n"},
+		{name: "provider trailing whitespace", content: "agent_evaluation:\n  default_provider: 'claude '\n"},
+		{name: "duplicate plugin", content: "agent_evaluation:\n  allowed_plugins: [reviewer.plugin, reviewer.plugin]\n"},
+		{name: "noncanonical plugin", content: "agent_evaluation:\n  allowed_plugins: ['Reviewer Plugin']\n"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(tt.content), 0o600))
+
+			cfg, err := NewYAMLConfigLoader(path).Load()
+
+			assert.Nil(t, cfg)
+			require.Error(t, err)
+			var configErr *ConfigError
+			require.ErrorAs(t, err, &configErr)
+			assert.Equal(t, "validate", configErr.Op)
+		})
+	}
+}
+
 func TestYAMLConfigLoader_Load_AllTypes(t *testing.T) {
 	path := filepath.Join(fixturesPath, "all-types.yaml")
 	loader := NewYAMLConfigLoader(path)

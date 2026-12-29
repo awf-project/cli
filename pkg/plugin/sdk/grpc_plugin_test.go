@@ -971,6 +971,7 @@ func (p *richSchemaPlugin) GetOperationSchema(name string) (OperationMeta, bool)
 		},
 		Outputs: []OutputMeta{
 			{Name: "message", Type: InputTypeString, Description: "The greeting message."},
+			{Name: "confidence", Type: OutputTypeNumber, Description: "Decimal confidence."},
 		},
 	}, true
 }
@@ -998,10 +999,12 @@ func TestListOperations_WithSchemaProvider_EmitsFullMetadata(t *testing.T) {
 	assert.Equal(t, "formal", op.Inputs[1].Name)
 	assert.Equal(t, "boolean", op.Inputs[1].Type)
 	assert.False(t, op.Inputs[1].Required)
-	require.Len(t, op.Outputs, 1)
+	require.Len(t, op.Outputs, 2)
 	assert.Equal(t, "message", op.Outputs[0].Name)
 	assert.Equal(t, "string", op.Outputs[0].Type)
 	assert.Equal(t, "The greeting message.", op.Outputs[0].Description)
+	assert.Equal(t, "confidence", op.Outputs[1].Name)
+	assert.Equal(t, OutputTypeNumber, op.Outputs[1].Type)
 }
 
 // TestGetOperation_WithSchemaProvider_EmitsFullMetadata asserts that GetOperation
@@ -1018,7 +1021,7 @@ func TestGetOperation_WithSchemaProvider_EmitsFullMetadata(t *testing.T) {
 	assert.Equal(t, "greet", resp.Operation.Name)
 	assert.Equal(t, "Greet a person.", resp.Operation.Description)
 	require.Len(t, resp.Operation.Inputs, 2)
-	require.Len(t, resp.Operation.Outputs, 1)
+	require.Len(t, resp.Operation.Outputs, 2)
 	assert.Equal(t, "message", resp.Operation.Outputs[0].Name)
 }
 
@@ -1287,6 +1290,18 @@ func TestOperationSchemaMetadataRoundTrip(t *testing.T) {
 		assert.NotNil(t, outputs[1].ExamplesJson)
 		assert.True(t, outputs[1].ConstraintsAvailable)
 		assert.True(t, outputs[1].ExamplesAvailable)
+	})
+
+	t.Run("accepts decimal input and output metadata", func(t *testing.T) {
+		outputs, err := metaOutputsToProto("score", []OutputMeta{{Name: "score", Type: OutputTypeNumber}})
+		require.NoError(t, err)
+		require.Len(t, outputs, 1)
+		assert.Equal(t, OutputTypeNumber, outputs[0].Type)
+
+		inputs, err := metaInputsToProto("score", []InputMeta{{Name: "score", Type: InputTypeNumber}})
+		require.NoError(t, err)
+		require.Len(t, inputs, 1)
+		assert.Equal(t, InputTypeNumber, inputs[0].Type)
 	})
 
 	tests := []struct {

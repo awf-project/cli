@@ -29,8 +29,9 @@ const (
 // and BatchValidator. Zero value = full validation (run all plugin validators, no
 // extra per-validation deadline).
 type ValidateOptions struct {
-	SkipPlugins      bool          // true ⇒ plugin validators are not invoked
-	ValidatorTimeout time.Duration // >0 ⇒ bounds the plugin-validator phase via context deadline; 0 ⇒ no extra deadline
+	OnPluginWarning  func(ValidationResult) `json:"-"` // optional per-validation diagnostic receiver
+	SkipPlugins      bool                   // true ⇒ plugin validators are not invoked
+	ValidatorTimeout time.Duration          // >0 ⇒ bounds the plugin-validator phase via context deadline; 0 ⇒ no extra deadline
 }
 
 // RunRequest is the input for starting or validating a workflow execution.

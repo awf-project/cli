@@ -13,8 +13,9 @@ import (
 )
 
 var (
-	_ ports.OperationProvider        = (*PluginOperationDelegator)(nil)
-	_ ports.PluginOperationDelegator = (*PluginOperationDelegator)(nil)
+	_ ports.OperationProvider             = (*PluginOperationDelegator)(nil)
+	_ ports.PluginOperationDelegator      = (*PluginOperationDelegator)(nil)
+	_ ports.PluginEvaluationScopeVerifier = (*PluginOperationDelegator)(nil)
 )
 
 // PluginOperationDelegator applies host-owned scope, authorization, and cycle
@@ -53,6 +54,17 @@ func (d *PluginOperationDelegator) GetOperation(name string) (*pluginmodel.Opera
 
 func (d *PluginOperationDelegator) ListOperations() []*pluginmodel.OperationSchema {
 	return d.provider.ListOperations()
+}
+
+func (d *PluginOperationDelegator) VerifyPluginEvaluationScope(
+	caller string,
+	id pluginmodel.DelegationScopeID,
+) bool {
+	if caller == "" || id == "" {
+		return false
+	}
+	chain, ok := d.scope(id)
+	return ok && chainTailMatchesCaller(chain, caller)
 }
 
 // Execute seeds a host-owned root scope for canonical external plugin calls.

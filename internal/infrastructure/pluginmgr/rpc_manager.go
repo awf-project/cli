@@ -154,6 +154,9 @@ type RPCPluginManager struct {
 	hostVersion        string                             // current AWF version for plugin compatibility checks
 	eventBus           *EventBus                          // optional; nil means no event wiring
 	operationDelegator ports.PluginOperationDelegator
+	agentEvaluator     ports.AgentEvaluator
+	evaluationVerifier ports.PluginEvaluationScopeVerifier
+	evaluationAllowed  func(string) bool
 	brokerHostService  brokerHostServiceStarter
 	streamManager      *StreamManager        // optional; nil falls back to unary event delivery
 	stateStore         *JSONPluginStateStore // optional; nil means no checksum verification
@@ -174,6 +177,18 @@ func (m *RPCPluginManager) SetOperationDelegator(delegator ports.PluginOperation
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.operationDelegator = delegator
+}
+
+func (m *RPCPluginManager) SetAgentEvaluator(
+	evaluator ports.AgentEvaluator,
+	verifier ports.PluginEvaluationScopeVerifier,
+	allowed func(string) bool,
+) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.agentEvaluator = evaluator
+	m.evaluationVerifier = verifier
+	m.evaluationAllowed = allowed
 }
 
 // connectWithTimeout establishes a gRPC connection to a plugin process with a 5s hard timeout (NFR-002).
@@ -1364,9 +1379,12 @@ func (m *RPCPluginManager) startBrokerHostService(caller string, conn *pluginCon
 	m.mu.RLock()
 	eventBus := m.eventBus
 	delegator := m.operationDelegator
+	agentEvaluator := m.agentEvaluator
+	evaluationVerifier := m.evaluationVerifier
+	evaluationAllowed := m.evaluationAllowed
 	zapLog := m.zapLogger
 	m.mu.RUnlock()
-	if eventBus == nil && delegator == nil {
+	if eventBus == nil && delegator == nil && agentEvaluator == nil {
 		return
 	}
 	if zapLog == nil {
@@ -1381,6 +1399,10 @@ func (m *RPCPluginManager) startBrokerHostService(caller string, conn *pluginCon
 	if delegator != nil {
 		operationService = newHostOperationService(caller, delegator, logger)
 	}
+	var agentService pluginv1.HostAgentServiceServer
+	if delegator != nil || (agentEvaluator != nil && evaluationVerifier != nil && evaluationAllowed != nil) {
+		agentService = &dynamicHostAgentService{caller: caller, manager: m}
+	}
 
 	go conn.broker.AcceptAndServe(sdk.HostEventServiceID, func(opts []grpc.ServerOption) *grpc.Server {
 		s := grpc.NewServer(opts...)
@@ -1389,6 +1411,9 @@ func (m *RPCPluginManager) startBrokerHostService(caller string, conn *pluginCon
 		}
 		if operationService != nil {
 			pluginv1.RegisterHostOperationServiceServer(s, operationService)
+		}
+		if agentService != nil {
+			pluginv1.RegisterHostAgentServiceServer(s, agentService)
 		}
 		return s
 	})

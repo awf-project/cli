@@ -99,6 +99,17 @@ func (p *ClaudeProvider) Execute(ctx context.Context, prompt string, options map
 	return result, err
 }
 
+// claudeEvaluationMode marks host-owned execution options that workflow input cannot set.
+type claudeEvaluationMode struct{}
+
+func (p *ClaudeProvider) ExecuteEvaluation(ctx context.Context, prompt, model string) (*workflow.AgentResult, error) {
+	options := map[string]any{"evaluation_mode": claudeEvaluationMode{}}
+	if model != "" {
+		options["model"] = model
+	}
+	return p.Execute(ctx, prompt, options, nil, nil)
+}
+
 // ExecuteConversation invokes the Claude CLI with conversation history for multi-turn interactions.
 func (p *ClaudeProvider) ExecuteConversation(ctx context.Context, state *workflow.ConversationState, prompt string, options map[string]any, stdout, stderr io.Writer) (*workflow.ConversationResult, error) {
 	result, rawOutput, err := p.base.executeConversation(ctx, state, prompt, options, stdout, stderr)
@@ -179,6 +190,13 @@ func (p *ClaudeProvider) buildExecuteArgs(prompt string, options map[string]any)
 	// display filter — not by toggling the Claude CLI's --output-format flag.
 	// stream-json requires --verbose in -p mode for live streaming.
 	args = append(args, "--output-format", "stream-json", "--verbose")
+
+	if _, restricted := options["evaluation_mode"].(claudeEvaluationMode); restricted {
+		return append(args, "--bare", "--tools", "", "--strict-mcp-config",
+			"--mcp-config", `{"mcpServers":{}}`,
+			"--settings", `{"disableAllHooks":true,"permissions":{"deny":["*"]}}`,
+			"--no-session-persistence"), nil
+	}
 
 	if tools, ok := getStringOption(options, "allowed_tools"); ok && tools != "" {
 		args = append(args, "--allowedTools", tools)

@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"net/mail"
 	"net/url"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/awf-project/cli/internal/domain/pluginmodel"
@@ -121,7 +123,7 @@ func validateInput(name string, schema *pluginmodel.InputSchema, value any, exis
 
 	// Check required fields
 	if schema.Required {
-		if !exists || value == nil || (value == "" && schema.Type == pluginmodel.InputTypeString) {
+		if !exists || value == nil || (value == "" && schema.Type == pluginmodel.InputTypeString && !slices.ContainsFunc(schema.Constraints, allowsEmptyString)) {
 			message := fmt.Sprintf("required field %q is missing or empty", name)
 			return []inputValidationIssue{{message: message, redacted: message}}
 		}
@@ -139,6 +141,16 @@ func validateInput(name string, schema *pluginmodel.InputSchema, value any, exis
 			value = schema.Default
 		} else {
 			return nil
+		}
+	}
+	// Interpolation resolves input references to strings in validation and execution.
+	if text, ok := value.(string); ok && schema.Type == pluginmodel.InputTypeNumber {
+		text = strings.TrimSpace(text)
+		if strings.Trim(text, "0123456789.eE+-") == "" {
+			if parsed, err := strconv.ParseFloat(text, 64); err == nil && pluginmodel.IsFiniteNumber(parsed) {
+				value = parsed
+				inputs[name] = parsed
+			}
 		}
 	}
 	// Validate type correctness
@@ -187,6 +199,11 @@ func validateType(name string, value any, expectedType string) error {
 	case pluginmodel.InputTypeString:
 		if _, ok := value.(string); !ok {
 			return fmt.Errorf("field %q: expected string, got %T", name, value)
+		}
+
+	case pluginmodel.InputTypeNumber:
+		if !pluginmodel.IsFiniteNumber(value) {
+			return fmt.Errorf("field %q: expected finite number, got %T", name, value)
 		}
 
 	case pluginmodel.InputTypeInteger:
@@ -275,4 +292,8 @@ func validateRule(name string, value any, rule, pluginName string) error {
 	}
 
 	return nil
+}
+
+func allowsEmptyString(constraint pluginmodel.Constraint) bool {
+	return constraint.Name == "allow_empty" && constraint.Value == true
 }

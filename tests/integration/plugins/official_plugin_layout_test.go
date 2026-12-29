@@ -5,12 +5,17 @@ package plugins_test
 
 import (
 	"bytes"
+	"context"
 	"go/parser"
 	"go/token"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/awf-project/cli/internal/infrastructure/pluginmgr"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -19,16 +24,18 @@ import (
 func TestOfficialPluginSourcesHaveOneAuthoritativeLocation(t *testing.T) {
 	repoRoot := getRepoRoot(t)
 
-	for _, path := range []string{"plugins/docker", "plugins/github", "plugins/http", "plugins/notify", "plugins/notifier"} {
+	for _, path := range []string{"plugins/docker", "plugins/eval", "plugins/github", "plugins/http", "plugins/notify", "plugins/notifier"} {
 		info, err := os.Stat(filepath.Join(repoRoot, path))
 		require.NoError(t, err)
 		assert.True(t, info.IsDir(), path)
 	}
 
-	for _, path := range []string{"plugins/docker", "plugins/github", "plugins/http", "plugins/notify"} {
+	for _, path := range []string{"plugins/docker", "plugins/eval", "plugins/github", "plugins/http", "plugins/notify"} {
 		assertPackageSource(t, filepath.Join(repoRoot, path))
 	}
 	for _, path := range []string{
+		"plugins/eval/cmd/main.go",
+		"plugins/eval/plugin.go",
 		"plugins/notifier/main.go",
 		"plugins/notifier/plugin.go",
 		"plugins/notifier/plugin.yaml",
@@ -40,11 +47,12 @@ func TestOfficialPluginSourcesHaveOneAuthoritativeLocation(t *testing.T) {
 		assert.False(t, info.IsDir(), "%s must be a file", path)
 	}
 
-	for _, path := range []string{"internal/infrastructure/github", "internal/infrastructure/http", "internal/infrastructure/notify", "internal/infrastructure/notifier"} {
+	for _, path := range []string{"plugins/eval/main.go", "internal/infrastructure/eval", "internal/infrastructure/github", "internal/infrastructure/http", "internal/infrastructure/notify", "internal/infrastructure/notifier"} {
 		_, err := os.Stat(filepath.Join(repoRoot, path))
 		assert.ErrorIs(t, err, os.ErrNotExist, path)
 	}
-	assertNoLegacyNotifierSources(t, filepath.Join(repoRoot, "examples/plugins/awf-plugin-notifier"))
+	assertNoLegacyPluginSources(t, filepath.Join(repoRoot, "examples/plugins/awf-plugin-eval"))
+	assertNoLegacyPluginSources(t, filepath.Join(repoRoot, "examples/plugins/awf-plugin-notifier"))
 
 	for _, name := range []string{"tracker-jira", "tracker-linear"} {
 		dir := filepath.Join(repoRoot, "plugins", name)
@@ -57,6 +65,46 @@ func TestOfficialPluginSourcesHaveOneAuthoritativeLocation(t *testing.T) {
 	for _, root := range []string{"cmd", "internal", "pkg", "plugins"} {
 		assertNoLegacyPluginImports(t, filepath.Join(repoRoot, root))
 	}
+
+	assertEvalPluginDiscovery(t, repoRoot)
+}
+
+func assertEvalPluginDiscovery(t *testing.T, repoRoot string) {
+	t.Helper()
+
+	root := t.TempDir()
+	dir := filepath.Join(root, "eval")
+	require.NoError(t, os.Mkdir(dir, 0o700))
+	build := exec.CommandContext(t.Context(), "go", "build", "-o", pluginmgr.PluginBinaryPath(dir), "./plugins/eval/cmd")
+	build.Dir = repoRoot
+	output, err := build.CombinedOutput()
+	require.NoError(t, err, "%s", output)
+	manifest, err := os.ReadFile(filepath.Join(repoRoot, "plugins/eval", pluginmgr.ManifestFileName))
+	require.NoError(t, err)
+	//nolint:gosec // The destination is a fixed manifest filename under t.TempDir().
+	require.NoError(t, os.WriteFile(filepath.Join(dir, pluginmgr.ManifestFileName), manifest, 0o600))
+
+	manager := pluginmgr.NewRPCPluginManager(pluginmgr.NewFileSystemLoader(pluginmgr.NewManifestParser()))
+	manager.SetPluginsDir(root)
+	manager.SetHostVersion("0.14.0")
+	t.Cleanup(func() { assert.NoError(t, manager.ShutdownAll(context.Background())) })
+	plugins, err := manager.Discover(t.Context())
+	require.NoError(t, err)
+	require.Len(t, plugins, 1)
+	require.NoError(t, manager.Init(t.Context(), "eval", nil))
+
+	operation, found := manager.GetOperation("eval.similarity")
+	require.True(t, found)
+	assert.Contains(t, operation.Inputs, "text_a")
+	assert.NotEmpty(t, operation.Examples)
+
+	validator := manager.ValidatorProvider(5 * time.Second)
+	require.NotNil(t, validator)
+	issues, err := validator.ValidateWorkflow(t.Context(), []byte(`{"steps":{"review":{"type":"agent"}}}`))
+	require.NoError(t, err)
+	require.Len(t, issues, 1)
+	assert.Equal(t, "review", issues[0].Step)
+	assert.Equal(t, "config.eval", issues[0].Field)
 }
 
 func TestIsLegacyPluginImport(t *testing.T) {
@@ -88,7 +136,7 @@ func TestIsLegacyPluginImport(t *testing.T) {
 	}
 }
 
-func assertNoLegacyNotifierSources(t *testing.T, path string) {
+func assertNoLegacyPluginSources(t *testing.T, path string) {
 	t.Helper()
 
 	err := filepath.WalkDir(path, func(filePath string, entry os.DirEntry, walkErr error) error {
@@ -102,7 +150,7 @@ func assertNoLegacyNotifierSources(t *testing.T, path string) {
 			return nil
 		}
 		if strings.HasSuffix(entry.Name(), ".go") || entry.Name() == "plugin.yaml" {
-			t.Errorf("legacy Notifier source or manifest must be absent: %s", filePath)
+			t.Errorf("legacy plugin source or manifest must be absent: %s", filePath)
 		}
 		return nil
 	})
@@ -165,6 +213,8 @@ func assertNoLegacyPluginImports(t *testing.T, root string) {
 
 func isLegacyPluginImport(importPath string) bool {
 	for _, prefix := range []string{
+		"github.com/awf-project/cli/internal/infrastructure/eval",
+		"github.com/awf-project/cli/examples/plugins/awf-plugin-eval",
 		"github.com/awf-project/cli/internal/infrastructure/github",
 		"github.com/awf-project/cli/internal/infrastructure/http",
 		"github.com/awf-project/cli/internal/infrastructure/notify",

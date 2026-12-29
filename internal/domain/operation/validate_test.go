@@ -963,3 +963,18 @@ func TestValidateInputsDetailed_SharesLegacySemanticsWhileDefaultsRemainPrivate(
 	require.NoError(t, runtimeErr)
 	assert.Equal(t, 3, runtimeInputs["retries"])
 }
+
+func TestValidateInputs_CoercesInterpolatedDecimal(t *testing.T) {
+	schema := &pluginmodel.OperationSchema{
+		Name: "score", PluginName: "test",
+		Inputs: map[string]pluginmodel.InputSchema{"threshold": {Type: pluginmodel.InputTypeNumber}},
+	}
+	for _, value := range []any{"0.7", 0.7} {
+		inputs := map[string]any{"threshold": value}
+		require.NoError(t, operation.ValidateInputs(schema, inputs))
+		assert.Equal(t, 0.7, inputs["threshold"])
+	}
+	for _, value := range []string{"NaN", "0x1p-1", "1_0", "1e999"} {
+		require.Error(t, operation.ValidateInputs(schema, map[string]any{"threshold": value}))
+	}
+}

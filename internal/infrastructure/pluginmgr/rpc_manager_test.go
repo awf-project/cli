@@ -24,6 +24,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/awf-project/cli/internal/application"
 	domainerrors "github.com/awf-project/cli/internal/domain/errors"
 	"github.com/awf-project/cli/internal/domain/pluginmodel"
 	"github.com/awf-project/cli/internal/domain/ports"
@@ -31,6 +32,77 @@ import (
 	"github.com/awf-project/cli/pkg/plugin/sdk"
 	pluginv1 "github.com/awf-project/cli/proto/plugin/v1"
 )
+
+type evaluationRoutePlugin struct {
+	host     *sdk.HostClient
+	terminal func(context.Context) error
+}
+
+func (*evaluationRoutePlugin) Name() string                               { return "caller" }
+func (*evaluationRoutePlugin) Version() string                            { return "1.0.0" }
+func (*evaluationRoutePlugin) Init(context.Context, map[string]any) error { return nil }
+func (*evaluationRoutePlugin) Shutdown(context.Context) error             { return nil }
+func (*evaluationRoutePlugin) Operations() []string                       { return []string{"evaluate"} }
+func (p *evaluationRoutePlugin) SetHostClient(host *sdk.HostClient)       { p.host = host }
+func (p *evaluationRoutePlugin) HandleOperation(ctx context.Context, _ string, _ map[string]any) (*sdk.OperationResult, error) {
+	result, err := p.host.EvaluateAgent(ctx, sdk.AgentEvaluationRequest{Prompt: "route-probe"})
+	if err != nil {
+		return nil, err
+	}
+	if p.terminal != nil {
+		if err := p.terminal(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return &sdk.OperationResult{Success: true, Output: result.Output}, nil
+}
+
+type evaluationRouteBridge struct {
+	goplugin.NetRPCUnsupportedPlugin
+	impl         *evaluationRoutePlugin
+	serverBroker *goplugin.GRPCBroker
+	clientBroker *goplugin.GRPCBroker
+}
+
+func (b *evaluationRouteBridge) GRPCServer(broker *goplugin.GRPCBroker, server *grpc.Server) error {
+	b.serverBroker = broker
+	return sdk.NewGRPCPluginBridge(b.impl).GRPCServer(broker, server)
+}
+
+func (b *evaluationRouteBridge) GRPCClient(
+	_ context.Context,
+	broker *goplugin.GRPCBroker,
+	connection *grpc.ClientConn,
+) (any, error) {
+	b.clientBroker = broker
+	return &evaluationRouteClients{
+		plugin:    pluginv1.NewPluginServiceClient(connection),
+		operation: pluginv1.NewOperationServiceClient(connection),
+	}, nil
+}
+
+type evaluationRouteClients struct {
+	plugin    pluginv1.PluginServiceClient
+	operation pluginv1.OperationServiceClient
+}
+
+type recordingEvaluationOperationClient struct {
+	pluginv1.OperationServiceClient
+	scope string
+}
+
+func (c *recordingEvaluationOperationClient) Execute(
+	ctx context.Context,
+	request *pluginv1.ExecuteRequest,
+	options ...grpc.CallOption,
+) (*pluginv1.ExecuteResponse, error) {
+	c.scope = request.GetDelegationScopeId()
+	return c.OperationServiceClient.Execute(ctx, request, options...)
+}
+
+type evaluationRouteState struct{}
+
+func (evaluationRouteState) IsPluginEnabled(string) bool { return true }
 
 var _ ports.PluginSchemaProvider = (*RPCPluginManager)(nil)
 
@@ -4012,6 +4084,228 @@ func TestRPCPluginManagerRetainsHostEventServiceOnSharedBroker(t *testing.T) {
 				assert.Equal(t, "caller", caller)
 				assert.Zero(t, publishes)
 			}
+		})
+	}
+}
+
+func TestRPCManagerRegistersHostAgentService(t *testing.T) {
+	type agentEvaluationConfigurer interface {
+		SetAgentEvaluator(ports.AgentEvaluator, ports.PluginEvaluationScopeVerifier, func(string) bool)
+	}
+
+	newBrokerConnection := func(t *testing.T) (*delegationBrokerCapturePlugin, *goplugin.GRPCClient) {
+		t.Helper()
+		capture := &delegationBrokerCapturePlugin{}
+		brokerClient, _ := goplugin.TestPluginGRPCConn(t, false, map[string]goplugin.Plugin{"capture": capture})
+		_, err := brokerClient.Dispense("capture")
+		require.NoError(t, err)
+		return capture, brokerClient
+	}
+	dialHostService := func(t *testing.T, capture *delegationBrokerCapturePlugin) *grpc.ClientConn {
+		t.Helper()
+		type dialResult struct {
+			connection *grpc.ClientConn
+			err        error
+		}
+		dialed := make(chan dialResult, 1)
+		go func() {
+			connection, err := capture.serverBroker.Dial(sdk.HostEventServiceID)
+			dialed <- dialResult{connection: connection, err: err}
+		}()
+		select {
+		case result := <-dialed:
+			require.NoError(t, result.err)
+			return result.connection
+		case <-time.After(2 * time.Second):
+			t.Fatal("shared broker service did not accept a connection")
+			return nil
+		}
+	}
+
+	t.Run("preview-style manager does not expose agent evaluation without explicit wiring", func(t *testing.T) {
+		manager := NewRPCPluginManager(nil)
+		// Event wiring makes the shared broker live, matching a preview that may use
+		// host events but must not acquire the evaluator dependency.
+		manager.SetEventBus(NewEventBus(&testLogger{}))
+		capture, brokerClient := newBrokerConnection(t)
+		t.Cleanup(func() { require.NoError(t, brokerClient.Close()) })
+
+		manager.startBrokerHostService("caller.plugin", &pluginConnection{broker: capture.clientBroker})
+		sharedConnection := dialHostService(t, capture)
+		t.Cleanup(func() { require.NoError(t, sharedConnection.Close()) })
+
+		_, err := pluginv1.NewHostAgentServiceClient(sharedConnection).EvaluateAgent(
+			context.Background(), &pluginv1.EvaluateAgentRequest{DelegationScopeId: "scope"},
+		)
+		assert.Equal(t, codes.Unimplemented, status.Code(err), "preview wiring must not register HostAgentService")
+	})
+
+	t.Run("configured evaluator is registered before broker start and is stopped with the plugin", func(t *testing.T) {
+		manager := NewRPCPluginManager(NewFileSystemLoader(NewManifestParser()))
+		configurer, ok := any(manager).(agentEvaluationConfigurer)
+		require.True(t, ok, "RPC manager must accept evaluator wiring before a plugin broker starts")
+		if !ok {
+			return
+		}
+
+		evaluator := &recordingAgentEvaluator{result: &ports.AgentEvaluationResult{Output: "registered"}}
+		verifier := &fixedEvaluationScopeVerifier{valid: true}
+		// Configuration precedes the broker start below. The successful reverse RPC
+		// proves the evaluator, verifier, and permission function were installed in
+		// time for the shared host-service registration.
+		configurer.SetAgentEvaluator(evaluator, verifier, func(plugin string) bool { return plugin == "caller.plugin" })
+
+		capture, brokerClient := newBrokerConnection(t)
+		t.Cleanup(func() { require.NoError(t, brokerClient.Close()) })
+		stopped := make(chan struct{})
+		connection := &pluginConnection{
+			broker: capture.clientBroker,
+			processCancel: func() {
+				select {
+				case <-stopped:
+				default:
+					close(stopped)
+				}
+			},
+		}
+		manager.plugins["caller.plugin"] = &pluginmodel.PluginInfo{Status: pluginmodel.StatusRunning}
+		manager.connections["caller.plugin"] = connection
+		manager.startBrokerHostService("caller.plugin", connection)
+		sharedConnection := dialHostService(t, capture)
+		t.Cleanup(func() { require.NoError(t, sharedConnection.Close()) })
+
+		response, err := pluginv1.NewHostAgentServiceClient(sharedConnection).EvaluateAgent(
+			context.Background(),
+			&pluginv1.EvaluateAgentRequest{Prompt: "private", DelegationScopeId: "scope"},
+		)
+		require.NoError(t, err)
+		require.NotNil(t, response)
+		assert.Equal(t, "registered", response.GetOutput())
+		assert.Equal(t, "caller.plugin", verifier.caller)
+
+		require.NoError(t, manager.Shutdown(context.Background(), "caller.plugin"))
+		select {
+		case <-stopped:
+		case <-time.After(time.Second):
+			t.Fatal("manager shutdown did not stop the plugin-owned broker lifecycle")
+		}
+		_, found := manager.connections["caller.plugin"]
+		assert.False(t, found, "shutdown must release the shared broker connection")
+		info, found := manager.Get("caller.plugin")
+		require.True(t, found)
+		assert.Equal(t, pluginmodel.StatusStopped, info.Status)
+	})
+
+	t.Run("execution setup wiring reaches a broker started during plugin initialization", func(t *testing.T) {
+		manager := NewRPCPluginManager(nil)
+		delegator := application.NewPluginOperationDelegator(
+			manager, manager, manager, evaluationRouteState{}, &testLogger{},
+		)
+		manager.SetOperationDelegator(delegator)
+
+		capture, brokerClient := newBrokerConnection(t)
+		t.Cleanup(func() { require.NoError(t, brokerClient.Close()) })
+		manager.startBrokerHostService("caller.plugin", &pluginConnection{broker: capture.clientBroker})
+		sharedConnection := dialHostService(t, capture)
+		t.Cleanup(func() { require.NoError(t, sharedConnection.Close()) })
+
+		evaluator := &recordingAgentEvaluator{result: &ports.AgentEvaluationResult{Output: "late-wired"}}
+		verifier := &fixedEvaluationScopeVerifier{valid: true}
+		manager.SetAgentEvaluator(evaluator, verifier, func(plugin string) bool { return plugin == "caller.plugin" })
+
+		response, err := pluginv1.NewHostAgentServiceClient(sharedConnection).EvaluateAgent(
+			t.Context(),
+			&pluginv1.EvaluateAgentRequest{Prompt: "private", DelegationScopeId: "scope"},
+		)
+		require.NoError(t, err)
+		require.NotNil(t, response)
+		assert.Empty(t, response.GetErrorCode())
+		assert.Equal(t, "late-wired", response.GetOutput())
+		assert.Equal(t, "caller.plugin", verifier.caller)
+	})
+}
+
+func TestAgentEvaluationUsesCanonicalOperationScopeRoute(t *testing.T) {
+	plugin := &evaluationRoutePlugin{}
+	bridge := &evaluationRouteBridge{impl: plugin}
+	brokerClient, _ := goplugin.TestPluginGRPCConn(
+		t,
+		false,
+		map[string]goplugin.Plugin{"route": bridge},
+	)
+	t.Cleanup(func() { require.NoError(t, brokerClient.Close()) })
+	dispensed, err := brokerClient.Dispense("route")
+	require.NoError(t, err)
+	clients, ok := dispensed.(*evaluationRouteClients)
+	require.True(t, ok)
+
+	manager := NewRPCPluginManager(nil)
+	manager.plugins["caller"] = &pluginmodel.PluginInfo{
+		Type:   pluginmodel.PluginTypeExternal,
+		Status: pluginmodel.StatusRunning,
+		Manifest: &pluginmodel.Manifest{
+			Name:         "caller",
+			Capabilities: []string{pluginmodel.CapabilityOperations},
+		},
+	}
+	operationClient := &recordingEvaluationOperationClient{OperationServiceClient: clients.operation}
+	connection := &pluginConnection{operation: operationClient, broker: bridge.clientBroker}
+	manager.connections["caller"] = connection
+	delegator := application.NewPluginOperationDelegator(
+		manager,
+		manager,
+		manager,
+		evaluationRouteState{},
+		&testLogger{},
+	)
+	evaluator := &recordingAgentEvaluator{result: &ports.AgentEvaluationResult{Output: "evaluated"}}
+	manager.SetAgentEvaluator(evaluator, delegator, func(pluginID string) bool {
+		return pluginID == "caller"
+	})
+	manager.startBrokerHostService("caller", connection)
+
+	_, err = clients.plugin.Init(t.Context(), &pluginv1.InitRequest{})
+	require.NoError(t, err)
+	require.NotNil(t, plugin.host)
+
+	tests := []struct {
+		name     string
+		terminal func(context.Context) error
+	}{
+		{name: "success"},
+		{name: "failure", terminal: func(context.Context) error { return errors.New("operation failed") }},
+		{name: "cancellation", terminal: func(context.Context) error { return context.Canceled }},
+		{name: "panic", terminal: func(context.Context) error { panic("operation panic") }},
+	}
+	for i := range tests {
+		testCase := tests[i]
+		t.Run(testCase.name, func(t *testing.T) {
+			plugin.terminal = testCase.terminal
+			before, _ := evaluator.snapshot()
+			result, executeErr := delegator.Execute(t.Context(), "caller.evaluate", nil)
+			if testCase.name == "success" {
+				require.NoError(t, executeErr)
+				require.NotNil(t, result)
+				assert.Equal(t, "evaluated", result.Outputs["output"])
+			} else {
+				require.NoError(t, executeErr)
+				require.NotNil(t, result)
+				assert.False(t, result.Success)
+			}
+			after, request := evaluator.snapshot()
+			assert.Equal(t, before+1, after)
+			assert.Equal(t, "route-probe", request.Prompt)
+
+			// RPCManager copied the host-issued ID into the wire request, the SDK
+			// bound it for the successful host callback above, and the application
+			// delegator revoked that exact ID on every terminal exit.
+			require.NotEmpty(t, operationClient.scope)
+			assert.False(t, delegator.VerifyPluginEvaluationScope(
+				"caller",
+				pluginmodel.DelegationScopeID(operationClient.scope),
+			))
+			finalCalls, _ := evaluator.snapshot()
+			assert.Equal(t, after, finalCalls)
 		})
 	}
 }

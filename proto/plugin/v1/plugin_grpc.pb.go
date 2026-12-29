@@ -477,6 +477,108 @@ var HostOperationService_ServiceDesc = grpc.ServiceDesc{
 }
 
 const (
+	HostAgentService_EvaluateAgent_FullMethodName = "/plugin.v1.HostAgentService/EvaluateAgent"
+)
+
+// HostAgentServiceClient is the client API for HostAgentService service.
+//
+// For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
+type HostAgentServiceClient interface {
+	EvaluateAgent(ctx context.Context, in *EvaluateAgentRequest, opts ...grpc.CallOption) (*EvaluateAgentResponse, error)
+}
+
+type hostAgentServiceClient struct {
+	cc grpc.ClientConnInterface
+}
+
+func NewHostAgentServiceClient(cc grpc.ClientConnInterface) HostAgentServiceClient {
+	return &hostAgentServiceClient{cc}
+}
+
+func (c *hostAgentServiceClient) EvaluateAgent(ctx context.Context, in *EvaluateAgentRequest, opts ...grpc.CallOption) (*EvaluateAgentResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(EvaluateAgentResponse)
+	err := c.cc.Invoke(ctx, HostAgentService_EvaluateAgent_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// HostAgentServiceServer is the server API for HostAgentService service.
+// All implementations must embed UnimplementedHostAgentServiceServer
+// for forward compatibility.
+type HostAgentServiceServer interface {
+	EvaluateAgent(context.Context, *EvaluateAgentRequest) (*EvaluateAgentResponse, error)
+	mustEmbedUnimplementedHostAgentServiceServer()
+}
+
+// UnimplementedHostAgentServiceServer must be embedded to have
+// forward compatible implementations.
+//
+// NOTE: this should be embedded by value instead of pointer to avoid a nil
+// pointer dereference when methods are called.
+type UnimplementedHostAgentServiceServer struct{}
+
+func (UnimplementedHostAgentServiceServer) EvaluateAgent(context.Context, *EvaluateAgentRequest) (*EvaluateAgentResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method EvaluateAgent not implemented")
+}
+func (UnimplementedHostAgentServiceServer) mustEmbedUnimplementedHostAgentServiceServer() {}
+func (UnimplementedHostAgentServiceServer) testEmbeddedByValue()                          {}
+
+// UnsafeHostAgentServiceServer may be embedded to opt out of forward compatibility for this service.
+// Use of this interface is not recommended, as added methods to HostAgentServiceServer will
+// result in compilation errors.
+type UnsafeHostAgentServiceServer interface {
+	mustEmbedUnimplementedHostAgentServiceServer()
+}
+
+func RegisterHostAgentServiceServer(s grpc.ServiceRegistrar, srv HostAgentServiceServer) {
+	// If the following call panics, it indicates UnimplementedHostAgentServiceServer was
+	// embedded by pointer and is nil.  This will cause panics if an
+	// unimplemented method is ever invoked, so we test this at initialization
+	// time to prevent it from happening at runtime later due to I/O.
+	if t, ok := srv.(interface{ testEmbeddedByValue() }); ok {
+		t.testEmbeddedByValue()
+	}
+	s.RegisterService(&HostAgentService_ServiceDesc, srv)
+}
+
+func _HostAgentService_EvaluateAgent_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(EvaluateAgentRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(HostAgentServiceServer).EvaluateAgent(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: HostAgentService_EvaluateAgent_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(HostAgentServiceServer).EvaluateAgent(ctx, req.(*EvaluateAgentRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+// HostAgentService_ServiceDesc is the grpc.ServiceDesc for HostAgentService service.
+// It's only intended for direct use with grpc.RegisterService,
+// and not to be introspected or modified (even as a copy)
+var HostAgentService_ServiceDesc = grpc.ServiceDesc{
+	ServiceName: "plugin.v1.HostAgentService",
+	HandlerType: (*HostAgentServiceServer)(nil),
+	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "EvaluateAgent",
+			Handler:    _HostAgentService_EvaluateAgent_Handler,
+		},
+	},
+	Streams:  []grpc.StreamDesc{},
+	Metadata: "proto/plugin/v1/plugin.proto",
+}
+
+const (
 	ValidatorService_ValidateWorkflow_FullMethodName = "/plugin.v1.ValidatorService/ValidateWorkflow"
 	ValidatorService_ValidateStep_FullMethodName     = "/plugin.v1.ValidatorService/ValidateStep"
 )

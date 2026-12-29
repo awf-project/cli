@@ -75,9 +75,12 @@ type PluginStateChecker interface {
 
 // PluginProviders groups optional plugin-provided capabilities.
 type PluginProviders struct {
-	Operations ports.OperationProvider
-	Validators ports.WorkflowValidatorProvider
-	StepTypes  ports.StepTypeProvider
+	Operations          ports.OperationProvider
+	Validators          ports.WorkflowValidatorProvider
+	StepTypes           ports.StepTypeProvider
+	AgentEvaluationHost interface {
+		SetAgentEvaluator(ports.AgentEvaluator, ports.PluginEvaluationScopeVerifier, func(string) bool)
+	}
 }
 
 // NotifyConfig provides notification backend configuration.
@@ -105,6 +108,7 @@ type setupConfig struct {
 	recorderFactory         ports.RecorderFactory
 	transcriptDir           string
 	projectReference        string
+	agentEvaluation         AgentEvaluationSettings
 	packName                string
 	packResolver            PackWorkflowLoader
 	outputWriters           *OutputWriterPair
@@ -119,6 +123,11 @@ type setupConfig struct {
 	httpToolRouterDecorator tools.HTTPToolRouterDecorator
 	agentAliases            map[string]agents.Alias
 	displayRendererFactory  func(stepID string) display.EventRenderer
+}
+
+type AgentEvaluationSettings struct {
+	DefaultProvider string
+	AllowedPlugins  []string
 }
 
 // WithExecutionHTTPClientOptions configures the HTTP clients used by operations and agents.
@@ -171,6 +180,15 @@ func WithTranscriptDir(dir string) SetupOption {
 
 func WithProjectReference(projectReference string) SetupOption {
 	return func(c *setupConfig) { c.projectReference = projectReference }
+}
+
+func WithAgentEvaluationSettings(defaultProvider string, allowedPlugins []string) SetupOption {
+	return func(c *setupConfig) {
+		c.agentEvaluation = AgentEvaluationSettings{
+			DefaultProvider: defaultProvider,
+			AllowedPlugins:  allowedPlugins,
+		}
+	}
 }
 
 // WithPackContext sets the pack name and its associated workflow loader.
@@ -344,6 +362,7 @@ func (s *ExecutionSetup) Build(_ context.Context) (*SetupResult, error) {
 	agentRegistry := agents.NewAgentRegistry()
 	agentRegistry.SetAliases(cfg.agentAliases)
 	wfSvc.SetAgentRegistry(agentRegistry)
+	wireAgentEvaluationHost(cfg, agentRegistry)
 	wfSvc.SetUserInputReader(cfg.userInputReader)
 	if err := agentRegistry.RegisterDefaults(s.shellExecutor, agents.WithHTTPClient(httpx.NewClient(cfg.httpClientOptions...))); err == nil {
 		execSvc.SetAgentRegistry(agentRegistry)
@@ -448,6 +467,32 @@ func (s *ExecutionSetup) Build(_ context.Context) (*SetupResult, error) {
 		HistorySvc:  historySvc,
 		Cleanup:     cleanup,
 	}, nil
+}
+
+func pluginEvaluationScopeVerifier(provider ports.OperationProvider) ports.PluginEvaluationScopeVerifier {
+	if verifier, ok := provider.(ports.PluginEvaluationScopeVerifier); ok {
+		return verifier
+	}
+	return nil
+}
+
+func wireAgentEvaluationHost(cfg *setupConfig, registry ports.AgentRegistry) {
+	host := cfg.pluginProviders.AgentEvaluationHost
+	if host == nil {
+		return
+	}
+	allowedPlugins := make(map[string]struct{}, len(cfg.agentEvaluation.AllowedPlugins))
+	for _, plugin := range cfg.agentEvaluation.AllowedPlugins {
+		allowedPlugins[plugin] = struct{}{}
+	}
+	host.SetAgentEvaluator(
+		NewAgentEvaluator(registry, cfg.agentEvaluation.DefaultProvider),
+		pluginEvaluationScopeVerifier(cfg.pluginProviders.Operations),
+		func(plugin string) bool {
+			_, configured := allowedPlugins[plugin]
+			return configured && cfg.pluginChecker != nil && cfg.pluginChecker.IsPluginEnabled(plugin)
+		},
+	)
 }
 
 // wireTranscriptRecording attaches the F106 transcript recorder, the per-sub-run

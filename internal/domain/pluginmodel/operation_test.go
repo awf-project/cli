@@ -33,7 +33,7 @@ func TestValidInputTypes_ContainsAllTypes(t *testing.T) {
 	assert.Contains(t, pluginmodel.ValidInputTypes, pluginmodel.InputTypeBoolean)
 	assert.Contains(t, pluginmodel.ValidInputTypes, pluginmodel.InputTypeArray)
 	assert.Contains(t, pluginmodel.ValidInputTypes, pluginmodel.InputTypeObject)
-	assert.Len(t, pluginmodel.ValidInputTypes, 5)
+	assert.Len(t, pluginmodel.ValidInputTypes, 6)
 }
 
 // Validation Rule Constants Tests
@@ -199,6 +199,22 @@ func TestValidValidationRules_TableDriven_Membership(t *testing.T) {
 // OperationSchema Tests
 
 func TestOperationSchemaAuthoringMetadata(t *testing.T) {
+	t.Run("accepts decimal inputs and outputs", func(t *testing.T) {
+		schema := &pluginmodel.OperationSchema{
+			Name: "score", PluginName: "eval",
+			Outputs:       []string{"score"},
+			OutputSchemas: []pluginmodel.OutputSchema{{Name: "score", Type: pluginmodel.OutputTypeNumber, Examples: []any{0.7}}},
+		}
+		require.NoError(t, schema.Validate())
+		assert.Contains(t, pluginmodel.ValidInputTypes, pluginmodel.InputTypeNumber)
+		assert.Contains(t, pluginmodel.ValidOutputTypes, pluginmodel.OutputTypeNumber)
+
+		input := &pluginmodel.InputSchema{Type: pluginmodel.InputTypeNumber, Default: 0.7}
+		require.NoError(t, input.Validate())
+		input.Default = "0.7"
+		require.Error(t, input.Validate())
+	})
+
 	t.Run("canonical_metadata_survives_validation", func(t *testing.T) {
 		schema := &pluginmodel.OperationSchema{
 			Name:        "legacy.operation",
@@ -1815,7 +1831,7 @@ func TestInputSchema_Validate_UnknownType_ReturnsError(t *testing.T) {
 		typeName string
 	}{
 		{"float type", "float"},
-		{"number type", "number"},
+		{"unknown numeric type", "decimal"},
 		{"uppercase STRING", "STRING"},
 		{"mixed case String", "String"},
 		{"typo strng", "strng"},

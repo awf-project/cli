@@ -21,18 +21,6 @@ exclude:
 commonVendors:
   - go-stdlib
 
-commonComponents:
-  - pkg-display
-  - pkg-expression
-  - pkg-interpolation
-  - pkg-plugin-sdk
-  - pkg-retry
-  - pkg-stringutil
-  - pkg-validation
-  - pkg-httpx
-  - pkg-output
-  - pkg-registry
-
 vendors:
   go-stdlib:
     in:
@@ -67,6 +55,10 @@ vendors:
       - testing
       - testing/**
       - syscall
+
+  jsonschema:
+    in:
+      - github.com/santhosh-tekuri/jsonschema/v6
 
   go-sync:
     in:
@@ -225,6 +217,9 @@ components:
   pkg-retry:
     in: pkg/retry
 
+  pkg-tokenizer:
+    in: pkg/tokenizer
+
   pkg-stringutil:
     in: pkg/stringutil
 
@@ -284,6 +279,12 @@ components:
 
   plugin-notify:
     in: plugins/notify
+
+  plugin-eval:
+    in: plugins/eval
+
+  plugin-eval-cmd:
+    in: plugins/eval/cmd
 
   plugin-notifier:
     in: plugins/notifier
@@ -391,8 +392,9 @@ components:
   testutil-facadetest:
     in: internal/testutil/facadetest
 
+# Declare shared packages per component so Eval keeps a closed dependency list.
 deps:
-  # DOMAIN — only stdlib (+ pkg via commonComponents)
+  # DOMAIN
   pkg-stringutil:
     canUse:
       - go-stdlib
@@ -400,6 +402,7 @@ deps:
 
   domain-workflow:
     mayDependOn:
+      - pkg-retry
       - domain-errors
       - domain_schema
     canUse:
@@ -407,6 +410,7 @@ deps:
       - go-sync
   domain-ports:
     mayDependOn:
+      - pkg-interpolation
       - domain-workflow
       - domain-errors
       - domain-plugin
@@ -443,6 +447,14 @@ deps:
   # APPLICATION — domain + wiring via ExecutionSetup (see execution_setup.go)
   application:
     mayDependOn:
+      - pkg-display
+      - pkg-httpx
+      - pkg-interpolation
+      - pkg-output
+      - pkg-plugin-sdk
+      - pkg-registry
+      - pkg-retry
+      - pkg-validation
       - domain-workflow
       - domain-ports
       - domain-errors
@@ -482,6 +494,10 @@ deps:
   # INFRASTRUCTURE — domain + vendors
   infra-agents:
     mayDependOn:
+      - pkg-display
+      - pkg-httpx
+      - pkg-interpolation
+      - pkg-stringutil
       - domain-workflow
       - domain-ports
       - domain-errors
@@ -508,6 +524,7 @@ deps:
 
   infra-analyzer:
     mayDependOn:
+      - pkg-interpolation
       - domain-workflow
       - domain-ports
     canUse:
@@ -515,6 +532,7 @@ deps:
 
   infra-config:
     mayDependOn:
+      - domain-plugin
       - domain-workflow
       - domain-ports
     canUse:
@@ -531,6 +549,7 @@ deps:
 
   infra-errors:
     mayDependOn:
+      - pkg-stringutil
       - domain-errors
       - domain-workflow
       - domain-ports
@@ -568,6 +587,7 @@ deps:
 
   plugin-http:
     mayDependOn:
+      - pkg-httpx
       - domain-workflow
       - domain-ports
       - domain-errors
@@ -579,6 +599,7 @@ deps:
 
   plugin-notify:
     mayDependOn:
+      - pkg-httpx
       - domain-workflow
       - domain-ports
       - domain-errors
@@ -587,6 +608,22 @@ deps:
     canUse:
       - go-stdlib
       - go-sync
+
+  plugin-eval:
+    mayDependOn:
+      - pkg-plugin-sdk
+      - pkg-stringutil
+      - pkg-tokenizer
+    canUse:
+      - go-stdlib
+      - jsonschema
+
+  plugin-eval-cmd:
+    mayDependOn:
+      - pkg-plugin-sdk
+      - plugin-eval
+    canUse:
+      - go-stdlib
 
   plugin-notifier:
     mayDependOn:
@@ -653,6 +690,8 @@ deps:
 
   infra-expression:
     mayDependOn:
+      - pkg-expression
+      - pkg-interpolation
       - domain-workflow
       - domain-ports
     canUse:
@@ -716,6 +755,7 @@ deps:
 
   infra-tokenizer:
     mayDependOn:
+      - pkg-tokenizer
       - domain-workflow
       - domain-ports
     canUse:
@@ -724,6 +764,7 @@ deps:
 
   infra-workflowpkg:
     mayDependOn:
+      - pkg-validation
       - domain-workflow
       - domain-errors
       - infra-repository
@@ -741,6 +782,7 @@ deps:
 
   infra-otel:
     mayDependOn:
+      - pkg-httpx
       - domain-ports
     canUse:
       - go-stdlib
@@ -769,6 +811,7 @@ deps:
 
   infra-acp:
     mayDependOn:
+      - pkg-display
       - domain-ports
       - domain-errors
       - domain-workflow
@@ -823,6 +866,12 @@ deps:
   # INTERFACES — wiring layer (app + infra + domain)
   interfaces-cli:
     mayDependOn:
+      - pkg-display
+      - pkg-httpx
+      - pkg-interpolation
+      - pkg-plugin-sdk
+      - pkg-registry
+      - pkg-validation
       - application
       - application-tools
       - domain-workflow
@@ -919,6 +968,7 @@ deps:
 
   interfaces-cli-ui:
     mayDependOn:
+      - pkg-display
       - domain-workflow
       - domain-ports
       - domain-errors
@@ -935,6 +985,7 @@ deps:
   # TESTUTIL — test helpers (can depend on domain + some infra)
   testutil-mocks:
     mayDependOn:
+      - pkg-interpolation
       - domain-workflow
       - domain-ports
       - domain-errors
@@ -946,6 +997,7 @@ deps:
       - testify
   testutil-builders:
     mayDependOn:
+      - pkg-interpolation
       - infra-transcript
       - domain-workflow
       - domain-ports

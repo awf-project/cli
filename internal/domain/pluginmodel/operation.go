@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 )
 
@@ -14,6 +15,8 @@ const (
 	InputTypeBoolean = "boolean"
 	InputTypeArray   = "array"
 	InputTypeObject  = "object"
+	InputTypeNumber  = "number"
+	OutputTypeNumber = InputTypeNumber
 )
 
 var ValidInputTypes = []string{
@@ -22,6 +25,16 @@ var ValidInputTypes = []string{
 	InputTypeBoolean,
 	InputTypeArray,
 	InputTypeObject,
+	InputTypeNumber,
+}
+
+var ValidOutputTypes = []string{
+	InputTypeString,
+	InputTypeInteger,
+	InputTypeBoolean,
+	InputTypeArray,
+	InputTypeObject,
+	OutputTypeNumber,
 }
 
 var ValidValidationRules = []string{
@@ -241,8 +254,8 @@ func (o *OutputSchema) validate() error {
 	if o.Name == "" {
 		return errors.New("output name cannot be empty")
 	}
-	if !slices.Contains(ValidInputTypes, o.Type) {
-		return fmt.Errorf("output %q type must be one of %v", o.Name, ValidInputTypes)
+	if !slices.Contains(ValidOutputTypes, o.Type) {
+		return fmt.Errorf("output %q type must be one of %v", o.Name, ValidOutputTypes)
 	}
 	if err := canonicalizeConstraints(o.Constraints); err != nil {
 		return fmt.Errorf("output %q constraints: %w", o.Name, err)
@@ -338,6 +351,10 @@ func (i *InputSchema) validateDefaultType() error {
 		if _, ok := i.Default.(string); !ok {
 			return fmt.Errorf("default value type mismatch: expected string, got %T", i.Default)
 		}
+	case InputTypeNumber:
+		if !IsFiniteNumber(i.Default) {
+			return fmt.Errorf("default value type mismatch: expected finite number, got %T", i.Default)
+		}
 	case InputTypeInteger:
 		switch i.Default.(type) {
 		case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float64:
@@ -388,4 +405,18 @@ func (r *OperationResult) GetOutput(key string) (any, bool) {
 	}
 	val, ok := r.Outputs[key]
 	return val, ok
+}
+
+// IsFiniteNumber reports whether a decoded operation value is a finite number.
+func IsFiniteNumber(value any) bool {
+	switch number := value.(type) {
+	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
+		return true
+	case float32:
+		return !math.IsNaN(float64(number)) && !math.IsInf(float64(number), 0)
+	case float64:
+		return !math.IsNaN(number) && !math.IsInf(number, 0)
+	default:
+		return false
+	}
 }
