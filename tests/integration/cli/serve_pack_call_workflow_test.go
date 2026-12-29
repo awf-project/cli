@@ -24,8 +24,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/awf-project/cli/internal/domain/ports"
+	"github.com/awf-project/cli/internal/domain/transcript"
 	"github.com/awf-project/cli/internal/domain/workflow"
 	"github.com/awf-project/cli/internal/infrastructure/store"
+	"github.com/awf-project/cli/internal/interfaces/cli"
 	"github.com/awf-project/cli/pkg/interpolation"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -98,11 +101,7 @@ states:
 }
 
 func TestServePackQualifiedCallUsesTargetPack(t *testing.T) {
-	root := t.TempDir()
-	t.Chdir(root)
-	t.Setenv("XDG_DATA_HOME", filepath.Join(root, "xdg-data"))
-	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "xdg-config"))
-	t.Setenv("XDG_STATE_HOME", filepath.Join(root, "xdg-state"))
+	root, storagePath := setupLinkedTranscriptStorage(t)
 	marker := filepath.Join(root, "marker")
 	t.Setenv("MARKER_FILE", marker)
 
@@ -133,9 +132,24 @@ states:
 		"leaf":   fmt.Sprintf(identify, "leaf", "TARGET_LEAF"),
 	})
 
-	baseURL := startServeForTest(t)
+	output := &synchronizedBuffer{}
+	baseURL, stop := startRootServe(t, storagePath, cli.NewRootCommand(), output)
 	execID := postRun(t, baseURL, "source/main")
 	require.Equal(t, "completed", waitForTerminalStatus(t, baseURL, execID))
+	stop()
+
+	parent := waitCapabilityTranscript(t, storagePath, execID, transcript.EventTypeStepCallWorkflowCompleted, "call")
+	helperID := linkedChildRunID(t, parent.events, execID, "", "call", "")
+	helper := waitCapabilityTranscript(t, storagePath, helperID, transcript.EventTypeStepCallWorkflowCompleted, "call")
+	leafID := linkedChildRunID(t, helper.events, helperID, execID, "call", "")
+	leaf := waitCapabilityTranscript(t, storagePath, leafID, transcript.EventTypeStepCompleted, "identify")
+	assertCapabilityStep(t, leaf.events, leafID, helperID, "identify", workflow.StatusCompleted, "")
+	for _, file := range []capabilityTranscript{parent, helper} {
+		assertTranscriptSequence(t, file.events, transcript.EventTypeStepCallWorkflowStarted, transcript.EventTypeStepCallWorkflowCompleted)
+	}
+	assertTranscriptSequence(t, leaf.events, transcript.EventTypeStepStarted, transcript.EventTypeStepCompleted)
+	assertLinkedTranscriptFiles(t, output.String(), parent, helper)
+	assertLinkedTranscriptFiles(t, output.String(), helper, leaf)
 	data, err := os.ReadFile(marker)
 	require.NoError(t, err)
 	require.Equal(t, "TARGET_LEAF\n", string(data))
@@ -169,6 +183,118 @@ func TestServePackDuplicateInstallationsStayInParent(t *testing.T) {
 	require.NotContains(t, string(data), "CONFIG_HELPER", "the config installation must not be mixed in")
 }
 
+func writeFailingChildPack(t *testing.T, root string) {
+	t.Helper()
+	createPackStructure(t, root, "failure", map[string]string{
+		"parent": `name: parent
+version: "1.0.0"
+states:
+  initial: child
+  child:
+    type: call_workflow
+    workflow: helper
+    on_success: done
+  done: {type: terminal, status: success}
+`,
+		"helper": `name: helper
+version: "1.0.0"
+states:
+  initial: fail
+  fail:
+    type: step
+    command: "false"
+    on_success: done
+  done: {type: terminal, status: success}
+`,
+	})
+}
+
+func TestServeFailedSubWorkflowPersistsLinkedTranscript(t *testing.T) {
+	root, storagePath := setupLinkedTranscriptStorage(t)
+	writeFailingChildPack(t, root)
+	output := &synchronizedBuffer{}
+	baseURL, stop := startRootServe(t, storagePath, cli.NewRootCommand(), output)
+	parentID := postRun(t, baseURL, "failure/parent")
+	require.Equal(t, string(ports.RunStateFailed), waitForTerminalStatus(t, baseURL, parentID))
+	stop()
+	assertFailedChildTranscript(t, storagePath, parentID, output.String())
+}
+
+func TestRunFailedSubWorkflowPersistsLinkedTranscript(t *testing.T) {
+	root, storagePath := setupLinkedTranscriptStorage(t)
+	writeFailingChildPack(t, root)
+	output, err := executeCapabilityCommand(t, cli.NewRootCommand(), storagePath, "run", "failure/parent", "--skip-plugins")
+	require.Error(t, err)
+	state := loadCapabilityParent(t, storagePath, "parent")
+	require.Equal(t, workflow.StatusFailed, state.Status)
+	assertFailedChildTranscript(t, storagePath, state.WorkflowID, output)
+}
+
+func assertFailedChildTranscript(t *testing.T, storagePath, parentID, output string) {
+	t.Helper()
+	const parentError = "step fail: exit code 1"
+	parent := waitCapabilityTranscript(t, storagePath, parentID, transcript.EventTypeStepCallWorkflowCompleted, "child")
+	childID := capabilityChildRunID(t, parent.events, parentID, parentError)
+	child := waitCapabilityTranscript(t, storagePath, childID, transcript.EventTypeStepCompleted, "fail")
+	assertCapabilityStep(t, child.events, childID, parentID, "fail", workflow.StatusFailed, "exit code 1")
+	assertLinkedTranscriptFiles(t, output, parent, child)
+	assertTranscriptSequence(t, child.events, transcript.EventTypeStepStarted, transcript.EventTypeStepCompleted)
+	assertCapabilityStep(t, parent.events, parentID, "", "child", workflow.StatusFailed, parentError)
+	assertTranscriptSequence(t, parent.events, transcript.EventTypeStepCallWorkflowStarted,
+		transcript.EventTypeStepCallWorkflowCompleted, transcript.EventTypeStepCompleted)
+}
+
+func TestServeRunContinuesWhenTranscriptStorageIsUnavailable(t *testing.T) {
+	root, storagePath := setupLinkedTranscriptStorage(t)
+	createPackStructure(t, root, "fallback", map[string]string{
+		"parent": `name: parent
+states:
+  initial: child
+  child: {type: call_workflow, workflow: helper, on_success: done}
+  done: {type: terminal}
+`,
+		"helper": helperWorkflow,
+	})
+	require.NoError(t, os.MkdirAll(storagePath, 0o700))
+	blocked := filepath.Join(storagePath, "transcripts")
+	require.NoError(t, os.WriteFile(blocked, []byte("blocked"), 0o600))
+	output := &synchronizedBuffer{}
+	baseURL, stop := startRootServe(t, storagePath, cli.NewRootCommand(), output)
+	id := postRun(t, baseURL, "fallback/parent")
+	require.Equal(t, string(ports.RunStateCompleted), waitForTerminalStatus(t, baseURL, id))
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	// Inspect replayed events for storage diagnostics. The overlap test covers live delivery.
+	stream := capabilityStream(t, ctx, baseURL, id)
+	events := capabilityTerminalEvents(t, stream, id, string(ports.RunStateCompleted))
+	stop()
+
+	parent := loadCapabilityParent(t, storagePath, "parent")
+	require.Equal(t, id, parent.WorkflowID)
+	require.Equal(t, workflow.StatusCompleted, parent.Status)
+	states := store.NewJSONStore(filepath.Join(storagePath, "states"))
+	ids, err := states.List(t.Context())
+	require.NoError(t, err)
+	require.Len(t, ids, 2)
+	for _, childID := range ids {
+		if childID == id {
+			continue
+		}
+		child, loadErr := states.Load(t.Context(), childID)
+		require.NoError(t, loadErr)
+		require.Equal(t, id, child.ParentRunID)
+		step, ok := child.GetStepState("s")
+		require.True(t, ok)
+		require.Equal(t, "HELPER_RAN", strings.TrimSpace(step.Output))
+		require.Equal(t, workflow.StatusCompleted, child.Status)
+	}
+	for _, diagnostic := range []string{output.String(), events} {
+		require.False(t, strings.Contains(diagnostic, blocked), "storage path leaked")
+		require.NotContains(t, diagnostic, "recorder")
+		require.NotContains(t, diagnostic, "transcript")
+	}
+}
+
 type overlappingPackRun struct {
 	packName       string
 	workflowName   string
@@ -179,6 +305,7 @@ type overlappingPackRun struct {
 	outputCanary   string
 	secretCanary   string
 	helperStep     string
+	helperPack     string
 	startedMarker  string
 	releaseMarker  string
 	packMarker     string
@@ -235,14 +362,10 @@ func (r *overlapResponses) assertSafe(t *testing.T, forbidden []overlapCanary) {
 	}
 }
 
-func TestServeOverlappingRunsKeepPackAndTranscriptStateIsolated(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("POSIX executable fixtures require /bin/sh")
-	}
-
+func setupLinkedTranscriptStorage(t *testing.T) (string, string) {
+	t.Helper()
 	root := t.TempDir()
 	xdgData := filepath.Join(root, "xdg-data")
-	storagePath := filepath.Join(xdgData, "awf")
 	t.Chdir(root)
 	t.Setenv("XDG_DATA_HOME", xdgData)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "xdg-config"))
@@ -250,7 +373,21 @@ func TestServeOverlappingRunsKeepPackAndTranscriptStateIsolated(t *testing.T) {
 	t.Setenv("AWF_CONFIG_HOME", filepath.Join(root, "config-home"))
 	t.Setenv("AWF_CONFIG_PATH", "")
 	t.Setenv("AWF_AUDIT_LOG", "off")
+	return root, filepath.Join(xdgData, "awf")
+}
 
+func TestServeOverlappingRunsKeepPackAndTranscriptStateIsolated(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX executable fixtures require /bin/sh")
+	}
+
+	t.Run("pack_local_helpers", func(t *testing.T) { exerciseOverlappingRuns(t, false) })
+	t.Run("shared_helper", func(t *testing.T) { exerciseOverlappingRuns(t, true) })
+}
+
+func exerciseOverlappingRuns(t *testing.T, shared bool) {
+	t.Helper()
+	root, storagePath := setupLinkedTranscriptStorage(t)
 	runs := []*overlappingPackRun{
 		{
 			packName: "overlap-alpha", workflowName: "parent-alpha",
@@ -267,11 +404,34 @@ func TestServeOverlappingRunsKeepPackAndTranscriptStateIsolated(t *testing.T) {
 			helperStep: "helper_beta",
 		},
 	}
+	if shared {
+		createPackStructure(t, root, "shared", map[string]string{
+			"helper": `name: helper
+version: "1.0.0"
+inputs:
+  - {name: marker, type: string, required: true}
+  - {name: result, type: string, required: true}
+  - {name: output, type: string, required: true}
+states:
+  initial: work
+  work:
+    type: step
+    command: "printf '%s\\n' {{inputs.result}} > {{inputs.marker}}; printf '%s\\n' {{inputs.output}}"
+    on_success: done
+  done: {type: terminal, status: success}
+`,
+		})
+	}
 	for _, run := range runs {
+		run.helperPack = run.packName
+		if shared {
+			run.helperPack = "shared"
+			run.helperStep = "work"
+		}
 		run.startedMarker = filepath.Join(root, run.packName+".started")
 		run.releaseMarker = filepath.Join(root, run.packName+".release")
 		run.packMarker = filepath.Join(root, run.packName+".pack")
-		writeOverlappingPack(t, root, run)
+		writeOverlappingPack(t, root, run, shared)
 	}
 
 	invocationDir := t.TempDir()
@@ -280,7 +440,7 @@ func TestServeOverlappingRunsKeepPackAndTranscriptStateIsolated(t *testing.T) {
 	defer cancel()
 	confidentialValues := overlapDiagnosticValues(runs, nil)
 	output := &synchronizedBuffer{}
-	baseURL := startServeWithOutput(t, output)
+	baseURL, stop := startRootServe(t, storagePath, cli.NewRootCommand(), output)
 
 	for _, run := range runs {
 		run.baseURL = run.responses.capture(t, baseURL)
@@ -293,6 +453,7 @@ func TestServeOverlappingRunsKeepPackAndTranscriptStateIsolated(t *testing.T) {
 		defer stream.response.Body.Close()
 	}
 	exerciseOverlappingConversations(t, testCtx, runs, streams, invocationDir, confidentialValues)
+	stop()
 	assertOverlapIsolation(t, testCtx, runs, storagePath, output)
 	t.Logf("overlap evidence: execution_ids=%s,%s marker_labels=%s,%s terminal_statuses=%s,%s transcript_basenames=%s,%s",
 		runs[0].executionID, runs[1].executionID,
@@ -339,13 +500,25 @@ func exerciseOverlappingConversations(t *testing.T, testCtx context.Context, run
 	waitForConversationEvent(t, testCtx, streams[1], "input.required")
 	postConversationResponse(t, testCtx, runs[0].baseURL, streams[0], "", confidentialValues)
 	postConversationResponse(t, testCtx, runs[1].baseURL, streams[1], "", confidentialValues)
-	waitForConversationTerminal(t, testCtx, streams[0])
-	waitForConversationTerminal(t, testCtx, streams[1])
-
 	for i, run := range runs {
+		stream := streams[i]
+		waitForConversationTerminal(t, testCtx, stream)
+		completed := 0
+		for _, event := range stream.events {
+			if event.Kind == "workflow.completed" {
+				completed++
+			}
+		}
+		require.Equal(t, 1, completed, "terminal events for execution %s", run.executionID)
+		select {
+		case <-testCtx.Done():
+			t.Fatal("waiting for SSE stream closure")
+		case _, open := <-stream.results:
+			require.False(t, open, "unexpected SSE result after workflow.completed")
+		}
 		run.terminalStatus = waitForTerminalStatus(t, run.baseURL, run.executionID)
-		require.Equal(t, "completed", run.terminalStatus)
-		require.Equal(t, "completed", getExecutionStatus(t, testCtx, runs[i].baseURL, streams[i], confidentialValues))
+		require.Equal(t, string(ports.RunStateCompleted), run.terminalStatus)
+		require.Equal(t, string(ports.RunStateCompleted), getExecutionStatus(t, testCtx, run.baseURL, stream, confidentialValues))
 	}
 	invocations = readOpenCodeInvocations(t, invocationDir)
 	require.Equal(t, 1, countInvocation(invocations, []string{"run", "--format", "json", "-s", "ses_one", "--", runs[0].reply}))
@@ -357,21 +530,21 @@ func exerciseOverlappingConversations(t *testing.T, testCtx context.Context, run
 func assertOverlapIsolation(t *testing.T, testCtx context.Context, runs []*overlappingPackRun, storagePath string, output *synchronizedBuffer) {
 	t.Helper()
 	stateStore := store.NewJSONStore(filepath.Join(storagePath, "states"))
-	parentTranscripts := make([][]byte, len(runs))
-	childTranscripts := make([][]byte, len(runs))
-	parentStates := make([][]byte, len(runs))
-	childStates := make([][]byte, len(runs))
-	childIDs := make([]string, len(runs))
+	require.Len(t, runs, 2)
+	type runArtifacts struct {
+		linkedTranscripts
+		parentState, childState []byte
+	}
+	results := make([]runArtifacts, len(runs))
 	for i, run := range runs {
+		result := &results[i]
 		state, err := stateStore.Load(testCtx, run.executionID)
 		require.NoError(t, err)
 		assert.Equal(t, workflow.StatusCompleted, state.Status)
 		assert.Equal(t, run.packName, state.PackName)
-		stateJSON, err := json.Marshal(state)
-		require.NoError(t, err)
-		parentStates[i] = stateJSON
-		assert.Contains(t, string(stateJSON), run.prompt)
-		assert.Contains(t, string(stateJSON), run.reply)
+		result.parentState = []byte(readCapabilityState(t, storagePath, run.executionID))
+		assert.Contains(t, string(result.parentState), run.prompt)
+		assert.Contains(t, string(result.parentState), run.reply)
 
 		started, err := os.ReadFile(run.startedMarker)
 		require.NoError(t, err)
@@ -380,55 +553,72 @@ func assertOverlapIsolation(t *testing.T, testCtx context.Context, runs []*overl
 		require.NoError(t, err)
 		assert.Equal(t, run.packCanary+"\n", string(packResult))
 
-		parentTranscripts[i] = readCapabilityTranscript(t, storagePath, run.executionID)
-		assert.Contains(t, string(parentTranscripts[i]), run.prompt)
-		assert.Contains(t, string(parentTranscripts[i]), run.reply)
-		childIDs[i] = capabilityChildRunID(t, decodeCapabilityTranscript(t, parentTranscripts[i]))
-		childTranscripts[i] = readCapabilityTranscript(t, storagePath, childIDs[i])
-		childEvents := decodeCapabilityTranscript(t, childTranscripts[i])
-		assert.True(t, slicesContainCapabilityChildStep(childEvents, childIDs[i], run.executionID, run.helperStep))
-		childState, err := stateStore.Load(testCtx, childIDs[i])
+		result.parent = waitCapabilityTranscript(t, storagePath, run.executionID, transcript.EventTypeStepCallWorkflowCompleted, "child")
+		assert.Contains(t, string(result.parent.data), run.prompt)
+		assert.Contains(t, string(result.parent.data), run.reply)
+		assertTranscriptSequence(t, result.parent.events,
+			transcript.EventTypeStepStarted, transcript.EventTypeStepCompleted,
+			transcript.EventTypeStepCallWorkflowStarted, transcript.EventTypeStepCallWorkflowCompleted,
+			transcript.EventTypeStepStarted, transcript.EventTypeMessageUser, transcript.EventTypeMessageAssistant,
+			transcript.EventTypeMessageUser, transcript.EventTypeMessageAssistant, transcript.EventTypeStepCompleted)
+		result.childID = capabilityChildRunID(t, result.parent.events, run.executionID, "")
+		result.child = waitCapabilityTranscript(t, storagePath, result.childID, transcript.EventTypeStepCompleted, run.helperStep)
+		assertTranscriptSequence(t, result.child.events, transcript.EventTypeStepStarted, transcript.EventTypeStepCompleted)
+		assertCapabilityStep(t, result.child.events, result.childID, run.executionID, run.helperStep, workflow.StatusCompleted, "")
+		assertLinkedTranscriptFiles(t, output.String(), result.parent, result.child)
+		childState, err := stateStore.Load(testCtx, result.childID)
 		require.NoError(t, err)
 		assert.Equal(t, run.executionID, childState.ParentRunID)
+		assert.Equal(t, run.helperPack, childState.PackName)
+		assert.Equal(t, "helper", childState.WorkflowName)
 		helperState, ok := childState.GetStepState(run.helperStep)
 		require.True(t, ok)
 		assert.Equal(t, run.outputCanary, strings.TrimSpace(helperState.Output))
-		childStates[i], err = json.Marshal(childState)
-		require.NoError(t, err)
-		require.NotEqual(t, run.executionID, childIDs[i])
+		result.childState = []byte(readCapabilityState(t, storagePath, result.childID))
 		for _, parent := range runs {
-			require.NotEqual(t, parent.executionID, childIDs[i])
+			require.NotEqual(t, parent.executionID, result.childID)
 		}
 	}
-	require.NotEqual(t, childIDs[0], childIDs[1])
+	require.NotEqual(t, results[0].childID, results[1].childID)
 
 	for i, run := range runs {
-		peer := runs[1-i]
-		peerCanaries := overlapCanariesForRuns([]*overlappingPackRun{peer}, []string{childIDs[1-i]})
-		assertOverlapCanariesAbsent(t, "parent state", parentStates[i], peerCanaries)
-		assertOverlapCanariesAbsent(t, "parent transcript", parentTranscripts[i], peerCanaries)
-		assertOverlapCanariesAbsent(t, "child transcript", childTranscripts[i], peerCanaries)
-		assertOverlapCanariesAbsent(t, "child state", childStates[i], peerCanaries)
+		result := &results[i]
+		other := 1 - i
+		peer := runs[other]
+		peerCanaries := overlapCanariesForRuns([]*overlappingPackRun{peer}, []string{results[other].childID})
+		if run.helperStep != peer.helperStep {
+			peerCanaries = append(peerCanaries, overlapCanary{label: "peer helper step", value: peer.helperStep})
+		}
+		assertOverlapCanariesAbsent(t, "parent state", result.parentState, peerCanaries)
+		assertOverlapCanariesAbsent(t, "parent transcript", result.parent.data, peerCanaries)
+		assertOverlapCanariesAbsent(t, "child transcript", result.child.data, peerCanaries)
+		assertOverlapCanariesAbsent(t, "child state", result.childState, peerCanaries)
 
 		ownSecret := []overlapCanary{{label: "secret input", value: run.secretCanary}}
-		assertOverlapCanariesAbsent(t, "parent transcript", parentTranscripts[i], ownSecret)
-		assertOverlapCanariesAbsent(t, "child transcript", childTranscripts[i], ownSecret)
-		assertOverlapCanariesAbsent(t, "child state", childStates[i], ownSecret)
-	}
-	for i, run := range runs {
-		peer := runs[1-i]
-		forbidden := overlapForbiddenResponseCanaries(run, peer, childIDs[1-i])
+		assertOverlapCanariesAbsent(t, "parent transcript", result.parent.data, ownSecret)
+		assertOverlapCanariesAbsent(t, "child transcript", result.child.data, ownSecret)
+		assertOverlapCanariesAbsent(t, "child state", result.childState, ownSecret)
+
+		forbidden := append([]overlapCanary{
+			{label: "own reply", value: run.reply},
+			{label: "own secret input", value: run.secretCanary},
+		}, peerCanaries...)
 		run.responses.assertSafe(t, forbidden)
 	}
+	childIDs := []string{results[0].childID, results[1].childID}
 	for _, confidential := range overlapDiagnosticValues(runs, childIDs) {
 		assertOverlapCanariesAbsent(t, "captured command output", []byte(output.String()), []overlapCanary{{label: "confidential value", value: confidential}})
 	}
 }
 
-func writeOverlappingPack(t *testing.T, root string, run *overlappingPackRun) {
+func writeOverlappingPack(t *testing.T, root string, run *overlappingPackRun, shared bool) {
 	t.Helper()
 	barrierCommand := fmt.Sprintf("printf '%%s\\n' %s > %s; while [ ! -f %s ]; do sleep 0.02; done",
 		interpolation.ShellEscape(run.startedLabel), interpolation.ShellEscape(run.startedMarker), interpolation.ShellEscape(run.releaseMarker))
+	call := "workflow: helper"
+	if shared {
+		call = fmt.Sprintf("workflow: shared/helper\n    inputs: {marker: %q, result: %q, output: %q}", run.packMarker, run.packCanary, run.outputCanary)
+	}
 	parent := fmt.Sprintf(`name: %s
 version: "1.0.0"
 inputs:
@@ -443,7 +633,7 @@ states:
     on_success: child
   child:
     type: call_workflow
-    workflow: helper
+    %s
     on_success: converse
   converse:
     type: agent
@@ -456,7 +646,11 @@ states:
   done:
     type: terminal
     status: success
-`, run.workflowName, barrierCommand, run.prompt)
+`, run.workflowName, barrierCommand, call, run.prompt)
+	if shared {
+		createPackStructure(t, root, run.packName, map[string]string{run.workflowName: parent})
+		return
+	}
 	helperCommand := fmt.Sprintf("printf '%%s\\n' %s > %s; printf '%%s\\n' %s",
 		interpolation.ShellEscape(run.packCanary), interpolation.ShellEscape(run.packMarker), interpolation.ShellEscape(run.outputCanary))
 	helper := fmt.Sprintf(`name: helper
@@ -499,7 +693,6 @@ func overlapCanariesForRuns(runs []*overlappingPackRun, childIDs []string) []ove
 			overlapCanary{label: labelPrefix + "pack result", value: run.packCanary},
 			overlapCanary{label: labelPrefix + "output", value: run.outputCanary},
 			overlapCanary{label: labelPrefix + "secret input", value: run.secretCanary},
-			overlapCanary{label: labelPrefix + "helper step", value: run.helperStep},
 			overlapCanary{label: labelPrefix + "execution", value: run.executionID},
 		)
 		if i < len(childIDs) {
@@ -511,6 +704,9 @@ func overlapCanariesForRuns(runs []*overlappingPackRun, childIDs []string) []ove
 
 func overlapDiagnosticValues(runs []*overlappingPackRun, childIDs []string) []string {
 	canaries := overlapCanariesForRuns(runs, childIDs)
+	for _, run := range runs {
+		canaries = append(canaries, overlapCanary{label: "helper step", value: run.helperStep})
+	}
 	values := make([]string, 0, len(canaries))
 	for _, canary := range canaries {
 		if canary.value != "" {
@@ -518,24 +714,6 @@ func overlapDiagnosticValues(runs []*overlappingPackRun, childIDs []string) []st
 		}
 	}
 	return values
-}
-
-func overlapForbiddenResponseCanaries(run, peer *overlappingPackRun, peerChildID string) []overlapCanary {
-	return []overlapCanary{
-		{label: "peer pack", value: peer.packName},
-		{label: "peer workflow", value: peer.workflowName},
-		{label: "peer prompt", value: peer.prompt},
-		{label: "peer reply", value: peer.reply},
-		{label: "peer started marker", value: peer.startedLabel},
-		{label: "peer pack result", value: peer.packCanary},
-		{label: "peer output", value: peer.outputCanary},
-		{label: "peer secret input", value: peer.secretCanary},
-		{label: "peer helper step", value: peer.helperStep},
-		{label: "peer execution", value: peer.executionID},
-		{label: "peer child execution", value: peerChildID},
-		{label: "own reply", value: run.reply},
-		{label: "own secret input", value: run.secretCanary},
-	}
 }
 
 func assertOverlapCanariesAbsent(t *testing.T, artifact string, data []byte, canaries []overlapCanary) {

@@ -815,7 +815,7 @@ type controlledRecorder struct {
 func TestAdapterPublishesQueuedAssistantBeforeInputRequest(t *testing.T) {
 	recorder := newControlledRecorder()
 	assistantTimestamp := time.Date(2026, time.November, 17, 12, 0, 0, 0, time.UTC)
-	recorder.Send(transcript.ExchangeEvent{
+	recorder.Send(&transcript.ExchangeEvent{
 		Type:        transcript.EventTypeMessageAssistant,
 		RunID:       "ordered-input",
 		ParentRunID: "parent-run",
@@ -1007,12 +1007,10 @@ func (r *controlledRecorder) Subscribe() (<-chan transcript.ExchangeEvent, func(
 
 func (r *controlledRecorder) Close() error { return nil }
 
-func (r *controlledRecorder) Send(events ...transcript.ExchangeEvent) {
-	for i := range events {
-		select {
-		case r.ch <- events[i]:
-		default:
-		}
+func (r *controlledRecorder) Send(event *transcript.ExchangeEvent) {
+	select {
+	case r.ch <- *event:
+	default:
 	}
 }
 
@@ -1028,7 +1026,9 @@ func TestFacadeAdapter_ProjectsExchangeEventsToFacadeEvents(t *testing.T) {
 	}
 
 	recorder := newControlledRecorder()
-	recorder.Send(exchangeEvents...) // pre-buffer; adapter goroutine drains them on subscribe
+	for i := range exchangeEvents {
+		recorder.Send(&exchangeEvents[i])
+	}
 
 	adapter := NewAdapter(
 		&WorkflowService{},
@@ -1078,6 +1078,75 @@ collect:
 				"event[%d] Kind must be projected via ProjectEvent from ExchangeEvent.Type", i)
 		}
 	}
+}
+
+func TestAdapterRunContinuesWhenRecorderInitializationFails(t *testing.T) {
+	wf := terminalOnlyWorkflow()
+	repo := testmocks.NewMockWorkflowRepository()
+	repo.AddWorkflow(wf.Name, wf)
+	store := testmocks.NewMockStateStore()
+	executor := testmocks.NewMockCommandExecutor()
+	logger := testmocks.NewMockLogger()
+	service := NewWorkflowService(repo, store, executor, logger, nil)
+	execSvc := NewExecutionService(service, executor, NewParallelExecutor(logger), store, logger, newMockResolver(), nil)
+	recorder := &mockRecorder{}
+	execSvc.SetRecorder(recorder)
+	adapter := NewAdapter(service, execSvc, nil, NewResolver(nil, repo), recorder, NewSessionRegistry())
+	sentinel := errors.New("private recorder initialization failure")
+	var factoryRuns []string
+	adapter.SetRunRecorderFactory(func(runID string) (ports.Recorder, error) {
+		factoryRuns = append(factoryRuns, runID)
+		return nil, sentinel
+	})
+
+	output, err := os.CreateTemp(t.TempDir(), "output")
+	require.NoError(t, err)
+	stdout, stderr := os.Stdout, os.Stderr
+	os.Stdout, os.Stderr = output, output
+	defer func() {
+		os.Stdout, os.Stderr = stdout, stderr
+		assert.NoError(t, output.Close())
+	}()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	session, err := adapter.Run(ctx, ports.RunRequest{Identifier: wf.Name})
+	require.NoError(t, err)
+	require.NotNil(t, session)
+	defer func() { assert.NoError(t, session.Close()) }()
+	assert.Equal(t, []string{session.ID()}, factoryRuns)
+	assert.Equal(t, int32(1), recorder.subscribeCount.Load())
+
+	var terminals []ports.Event
+	events := session.Events()
+	for events != nil {
+		select {
+		case event, ok := <-events:
+			if !ok {
+				events = nil
+				continue
+			}
+			if event.Kind == ports.EventWorkflowCompleted || event.Kind == ports.EventWorkflowFailed {
+				terminals = append(terminals, event)
+			}
+		case <-ctx.Done():
+			t.Fatal("session did not finish")
+		}
+	}
+	require.NoError(t, session.Err())
+	require.Len(t, terminals, 1)
+	assert.Equal(t, ports.EventWorkflowCompleted, terminals[0].Kind)
+	assert.Equal(t, &ports.EnrichedTerminal{}, terminals[0].Payload)
+	concrete, ok := session.(*RunSession)
+	require.True(t, ok)
+	assert.Equal(t, ports.RunStateCompleted, concrete.StatusSnapshot().Status)
+
+	captured, err := os.ReadFile(output.Name())
+	require.NoError(t, err)
+	assert.NotContains(t, string(captured), sentinel.Error())
+	assert.NotContains(t, fmt.Sprint(logger.GetMessages()), sentinel.Error())
+	assert.Empty(t, logger.GetMessagesByLevel("WARN"))
+	assert.Empty(t, logger.GetMessagesByLevel("ERROR"))
 }
 
 // TestFacadeAdapter_TerminalEventOnExecutionSuccess asserts the terminal event is
@@ -1356,7 +1425,7 @@ func TestFacadeAdapter_SubworkflowCorrelationParentChildRunID(t *testing.T) {
 	defer childSession.Close()
 
 	// Inject a correlation event: ParentRunID links child back to the parent run (A8)
-	recorder.Send(transcript.ExchangeEvent{
+	recorder.Send(&transcript.ExchangeEvent{
 		Type:        transcript.EventTypeStepCallWorkflowStarted,
 		RunID:       childSession.ID(),
 		ParentRunID: parentRunID,
@@ -1525,12 +1594,7 @@ func (m *mockEventPublisher) Close() error {
 	return nil
 }
 
-// mockUserInputReader is a test double
-type mockUserInputReader struct{}
-
-func (m *mockUserInputReader) ReadInput(_ context.Context) (string, error) {
-	return "", nil
-}
+type mockUserInputReader = testmocks.MockUserInputReader
 
 // TestFacadeAdapter_NilRecorder_NoPanic guards the ACP path: ACP builds the Adapter with a
 // nil recorder (it surfaces live events through an EventPublisher, not the facade recorder).

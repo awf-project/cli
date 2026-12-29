@@ -167,22 +167,12 @@ func runServeWithDependencies(cmd *cobra.Command, cfg *Config, host string, port
 
 	result.WorkflowSvc.SetPackDiscoverer(packDiscoverer)
 
-	// F108: the Bridge holds no read or execution port — workflow list/get/validate and
-	// history queries route through ports.WorkflowFacade / ports.WorkflowReader (wired below
-	// via WithFacade / WithWorkflowReader), and execution routes through Run/Resume. The
-	// Bridge only tracks metadata (List/Get/Cancel) for sessions started by the facade.
+	// The bridge tracks session metadata while the facade handles execution and queries.
 	bridge := api.NewBridge()
 
-	// Build a single shared session registry for the HTTP interface. The same registry
-	// is used by both the Adapter (which adds/removes sessions via onClose) and the
-	// execution handler (which resolves sessions for SSE). A single shared registry is
-	// the source of truth — there must be no private registry inside buildHTTPFacade
-	// (B2: split-registry memory leak and ErrSessionExists on resume).
+	// SSE lookups and adapter cleanup must use the same registry to avoid leaking sessions on resume.
 	httpRegistry := application.NewSessionRegistry()
 
-	// Build a run-capable facade for the HTTP interface so all workflow execution
-	// routes through ports.WorkflowFacade (Run and Resume). A per-run transcript recorder
-	// is wired so SSE/GET receive LIVE step and message events (not just the terminal one).
 	httpFacade := buildHTTPFacade(result, repo, historyStore, storagePath, httpRegistry, packDiscoverer)
 
 	addr := fmt.Sprintf("%s:%d", host, port)
@@ -303,22 +293,8 @@ func normalizeServePluginResult(result *pluginmgr.SystemResult, err error) *Plug
 	return plugins
 }
 
-// buildHTTPFacade constructs a run-capable ports.WorkflowFacade for the HTTP serve path
-// (F108). It mirrors buildRunCapableFacade from run.go and wires a PER-RUN transcript
-// recorder factory so each async run owns its recorder: live step/message events flow to
-// the right session's stream (SSE, GET) with no cross-run contamination, and each run also
-// gets a transcript file at storage/transcripts/{runID}.jsonl (parity with CLI). The
-// constructor recorder stays a NopRecorder as a safe fallback when the factory fails.
-//
-// registry MUST be the same *application.SessionRegistry wired into WithRegistryImpl so that
-// the Adapter's onClose hook (which calls registry.Remove) and the execution handler (which
-// calls registry.Get) operate on the same map. Passing two different registries caused a
-// memory leak (B2): sessions added to httpRegistry were never removed because onClose only
-// removed from the private registry inside the Adapter, and ErrSessionExists was triggered
-// on resume because both registries held the same ID after a run.
-// buildHTTPFacade returns the concrete *application.Adapter (not the ports.WorkflowFacade
-// interface) so the caller can wire it as BOTH the execution facade (WithFacade) and the
-// read-only port (WithWorkflowReader) — the Adapter implements both.
+// buildHTTPFacade gives each run its own recorder for SSE and transcript persistence.
+// The adapter falls back to a no-op recorder if initialization fails.
 func buildHTTPFacade(result *application.SetupResult, repo ports.WorkflowRepository, historyStore ports.HistoryStore, storagePath string, registry *application.SessionRegistry, discoverer *workflowpkg.PackDiscovererAdapter) *application.Adapter {
 	resolver := application.NewResolver(discoverer, repo)
 	historySvc := application.NewHistoryService(historyStore, &cliLogger{silent: true})

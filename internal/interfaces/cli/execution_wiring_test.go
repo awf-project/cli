@@ -217,13 +217,8 @@ func TestServeExecutionWiringPreservesCapabilities(t *testing.T) {
 
 	root := t.TempDir()
 	dataRoot := filepath.Join(root, "data")
-	configRoot := filepath.Join(root, "config")
-	stateRoot := filepath.Join(root, "state")
 	storagePath := filepath.Join(root, "storage")
-	t.Setenv("AWF_CONFIG_HOME", filepath.Join(root, "config-home"))
-	t.Setenv("XDG_DATA_HOME", dataRoot)
-	t.Setenv("XDG_CONFIG_HOME", configRoot)
-	t.Setenv("XDG_STATE_HOME", stateRoot)
+	configureExecutionWiringServeEnvironment(t, root)
 
 	rolesDir := filepath.Join(root, "roles")
 	require.NoError(t, os.MkdirAll(filepath.Join(rolesDir, "expert"), 0o700))
@@ -272,11 +267,16 @@ func TestServeExecutionWiringPreservesCapabilities(t *testing.T) {
 
 	cfg := DefaultConfig()
 	cfg.StoragePath = storagePath
-	baseURL, client, _ := startExecutionWiringServe(t, newServeCommand(cfg))
-	execID := postExecutionWiringRun(t, client, baseURL, "serve-pack/parent", map[string]any{})
-	require.Equal(t, "completed", waitExecutionWiringStatus(t, client, baseURL, execID))
+	output := new(bytes.Buffer)
+	cmd := newServeCommand(cfg)
+	cmd.SetOut(output)
+	cmd.SetErr(output)
+	baseURL, client, stop := startExecutionWiringServe(t, cmd)
+	parentRunID := postExecutionWiringRun(t, client, baseURL, "serve-pack/parent", map[string]any{})
+	transcriptDir := filepath.Join(storagePath, "transcripts")
+	require.Equal(t, string(ports.RunStateCompleted), waitExecutionWiringStatus(t, client, baseURL, parentRunID, transcriptDir, roleCanary))
 
-	execCtx, err := store.NewJSONStore(filepath.Join(storagePath, "states")).Load(t.Context(), execID)
+	execCtx, err := store.NewJSONStore(filepath.Join(storagePath, "states")).Load(t.Context(), parentRunID)
 	require.NoError(t, err)
 	require.NotNil(t, execCtx)
 	assert.Equal(t, "serve-pack", execCtx.PackName)
@@ -291,9 +291,91 @@ func TestServeExecutionWiringPreservesCapabilities(t *testing.T) {
 		t.Fatal("served agent provider did not receive a request")
 	}
 	require.Eventually(t, func() bool { return deliverer.count() > 0 }, time.Second, 10*time.Millisecond)
-	transcripts, err := filepath.Glob(filepath.Join(storagePath, "transcripts", "*.jsonl"))
+	stop()
+	assertExecutionWiringOutputSafe(t, output.String(), transcriptDir, roleCanary)
+	assertServeChildTranscript(t, transcriptDir, parentRunID)
+}
+
+func assertServeChildTranscript(t *testing.T, dir, parentRunID string) {
+	t.Helper()
+	require.Equal(t, filepath.Base(parentRunID), parentRunID)
+	parentPath := filepath.Join(dir, parentRunID+".jsonl")
+	parent := waitExecutionWiringTranscript(t, parentPath, transcript.EventTypeStepCallWorkflowCompleted, "child")
+	var started, completed []*transcript.ExchangeEvent
+	for i := range parent {
+		event := &parent[i]
+		if event.Type == transcript.EventTypeStepCallWorkflowStarted {
+			started = append(started, event)
+		}
+		if event.Type == transcript.EventTypeStepCallWorkflowCompleted {
+			completed = append(completed, event)
+		}
+	}
+	require.Len(t, started, 1)
+	require.Len(t, completed, 1)
+	childRunID := started[0].ChildRunID
+	require.NotEmpty(t, childRunID)
+	require.NotEqual(t, parentRunID, childRunID)
+	for _, event := range []*transcript.ExchangeEvent{started[0], completed[0]} {
+		assert.Equal(t, parentRunID, event.RunID)
+		require.Equal(t, childRunID, event.ChildRunID)
+		payload, ok := event.Payload.(*transcript.StepPayload)
+		require.True(t, ok)
+		assert.Equal(t, "child", payload.Name)
+		assert.Equal(t, string(workflow.StepTypeCallWorkflow), payload.Kind)
+		assert.Empty(t, payload.Error)
+	}
+
+	require.Equal(t, filepath.Base(childRunID), childRunID)
+	childPath := filepath.Join(dir, childRunID+".jsonl")
+	require.NotEqual(t, parentPath, childPath)
+	child := waitExecutionWiringTranscript(t, childPath, transcript.EventTypeStepCompleted, "command")
+	parentInfo, err := os.Stat(filepath.Clean(parentPath))
 	require.NoError(t, err)
-	assert.GreaterOrEqual(t, len(transcripts), 2, "served call_workflow must create a child recorder")
+	childInfo, err := os.Stat(filepath.Clean(childPath))
+	require.NoError(t, err)
+	require.False(t, os.SameFile(parentInfo, childInfo), "parent and child must have separate transcript files")
+
+	var commandCompleted []*transcript.ExchangeEvent
+	for i := range child {
+		event := &child[i]
+		if event.Type == transcript.EventTypeStepCompleted && event.Path == "command" {
+			commandCompleted = append(commandCompleted, event)
+		}
+	}
+	require.NotEmpty(t, commandCompleted)
+	for _, event := range commandCompleted {
+		assert.Equal(t, childRunID, event.RunID)
+		assert.Equal(t, parentRunID, event.ParentRunID)
+		payload, ok := event.Payload.(*transcript.StepPayload)
+		require.True(t, ok)
+		assert.Equal(t, string(workflow.StatusCompleted), payload.Status)
+		assert.Empty(t, payload.Error)
+	}
+}
+
+func waitExecutionWiringTranscript(t *testing.T, path string, wantType transcript.EventType, wantPath string) []transcript.ExchangeEvent {
+	t.Helper()
+	var events []transcript.ExchangeEvent
+	require.Eventually(t, func() bool {
+		data, err := os.ReadFile(filepath.Clean(path))
+		if err != nil || len(data) == 0 || data[len(data)-1] != '\n' {
+			return false
+		}
+		lines := bytes.Split(data[:len(data)-1], []byte("\n"))
+		events = make([]transcript.ExchangeEvent, len(lines))
+		found := false
+		for i, line := range lines {
+			if json.Unmarshal(line, &events[i]) != nil {
+				return false
+			}
+			if events[i].Type == wantType && events[i].Path == wantPath {
+				found = true
+			}
+		}
+		return found
+	}, 5*time.Second, 10*time.Millisecond, "waiting for complete transcript with %s at %s", wantType, wantPath)
+	return events
 }
 
 func TestServeExecutionWiringPreservesFailureContracts(t *testing.T) {

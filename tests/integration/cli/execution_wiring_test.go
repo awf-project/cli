@@ -344,7 +344,8 @@ func TestExecutionCapabilitiesRemainAvailableThroughRootCommands(t *testing.T) {
 		output, err := executeCapabilityRoot(t, fixture.storage, recorder, "run", fixture.packName+"/"+fixture.workflowName, "--skip-plugins")
 		require.NoError(t, err, output)
 		state := loadCapabilityParent(t, fixture.storage, fixture.workflowName)
-		assertExecutionCapabilities(t, fixture, recorder, state, true)
+		linked := assertExecutionCapabilities(t, fixture, recorder, state)
+		assertProbeTranscript(t, linked.parent.events)
 	})
 
 	t.Run("serve", func(t *testing.T) {
@@ -352,14 +353,14 @@ func TestExecutionCapabilitiesRemainAvailableThroughRootCommands(t *testing.T) {
 		recorder := &executionCapabilityEventRecorder{fixtures: []executionCapabilityFixture{fixture}}
 		baseURL, stop := startCapabilityServe(t, fixture.storage, recorder)
 		executionID := postRun(t, baseURL, fixture.packName+"/"+fixture.workflowName)
-		require.Equal(t, "completed", waitForTerminalStatus(t, baseURL, executionID))
+		require.Equal(t, string(ports.RunStateCompleted), waitForTerminalStatus(t, baseURL, executionID))
 		stop()
 
 		state, err := store.NewJSONStore(filepath.Join(fixture.storage, "states")).Load(t.Context(), executionID)
 		require.NoError(t, err)
-		assertExecutionCapabilities(t, fixture, recorder, state, true)
-		parentTranscript := readCapabilityTranscript(t, fixture.storage, state.WorkflowID)
-		assert.Contains(t, string(parentTranscript), fixture.outputCanary)
+		linked := assertExecutionCapabilities(t, fixture, recorder, state)
+		assertProbeTranscript(t, linked.parent.events)
+		assert.Contains(t, string(linked.parent.data), fixture.outputCanary)
 	})
 
 	t.Run("resume", func(t *testing.T) {
@@ -389,7 +390,7 @@ func TestExecutionCapabilitiesRemainAvailableThroughRootCommands(t *testing.T) {
 		require.NoError(t, err, output)
 		state, loadErr := store.NewJSONStore(filepath.Join(fixture.storage, "states")).Load(t.Context(), checkpoint.WorkflowID)
 		require.NoError(t, loadErr)
-		assertExecutionCapabilities(t, fixture, resumeRecorder, state, true)
+		assertExecutionCapabilities(t, fixture, resumeRecorder, state)
 		assert.NoFileExists(t, wrongMarker)
 	})
 }
@@ -687,11 +688,6 @@ func startCapabilityServe(
 	options ...cli.RootOption,
 ) (string, func()) {
 	t.Helper()
-	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	require.NoError(t, err)
-	port := listener.Addr().(*net.TCPAddr).Port
-	require.NoError(t, listener.Close())
-
 	// Chi's request logger writes independently of Cobra. Capture its original
 	// request fields and restore the default after the server has stopped.
 	previousLogger := chiMiddleware.DefaultLogger
@@ -701,10 +697,19 @@ func startCapabilityServe(
 	})
 	t.Cleanup(func() { chiMiddleware.DefaultLogger = previousLogger })
 
+	return startRootServe(t, storagePath, newCapabilityRoot(recorder, options...), &recorder.logs)
+}
+
+func startRootServe(t *testing.T, storagePath string, cmd *cobra.Command, output io.Writer) (string, func()) {
+	t.Helper()
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	port := listener.Addr().(*net.TCPAddr).Port
+	require.NoError(t, listener.Close())
+
 	ctx, cancel := context.WithCancel(t.Context())
-	cmd := newCapabilityRoot(recorder, options...)
-	cmd.SetOut(&recorder.logs)
-	cmd.SetErr(&recorder.logs)
+	cmd.SetOut(output)
+	cmd.SetErr(output)
 	cmd.SetArgs([]string{"--storage", storagePath, "serve", "--host", "127.0.0.1", "--port", fmt.Sprint(port)})
 	done := make(chan error, 1)
 	go func() { done <- cmd.ExecuteContext(ctx) }()
@@ -754,21 +759,25 @@ func loadCapabilityParent(t *testing.T, storagePath, workflowName string) *workf
 	return nil
 }
 
+type linkedTranscripts struct {
+	parent, child capabilityTranscript
+	childID       string
+}
+
 func assertExecutionCapabilities(
 	t *testing.T,
 	fixture executionCapabilityFixture,
 	recorder *executionCapabilityEventRecorder,
 	state *workflow.ExecutionContext,
-	wantChild bool,
-) {
+) linkedTranscripts {
 	t.Helper()
 	require.NotNil(t, state)
 	if !fixture.conversation {
 		fixture.assertRequests(t, recorder, 2)
 		recorder.binding(t, state.WorkflowID).assertWrite(t, fixture, 1)
 	}
-	parentTranscript := readCapabilityTranscript(t, fixture.storage, state.WorkflowID)
-	fixture.assertPrivate(t, recorder.logs.String(), string(parentTranscript), capabilityJSON(t, state))
+	parentTranscript := waitCapabilityTranscript(t, fixture.storage, state.WorkflowID, transcript.EventTypeStepCallWorkflowCompleted, "child")
+	fixture.assertPrivate(t, recorder.logs.String(), string(parentTranscript.data), capabilityJSON(t, state))
 	fixture.assertLogs(t, recorder.logs.String())
 	assert.Equal(t, workflow.StatusCompleted, state.Status)
 	assert.Equal(t, fixture.packName, state.PackName)
@@ -787,84 +796,165 @@ func assertExecutionCapabilities(
 	assert.Equal(t, fixture.packCanary+"\n", string(packMarker))
 	assert.True(t, recorder.observedStep(state.WorkflowID, "probe"))
 
-	if wantChild {
-		parentEvents := decodeCapabilityTranscript(t, parentTranscript)
-		childID := capabilityChildRunID(t, parentEvents)
-		childTranscript := readCapabilityTranscript(t, fixture.storage, childID)
-		fixture.assertPrivate(t, string(childTranscript))
-		childEvents := decodeCapabilityTranscript(t, childTranscript)
-		assert.NotEqual(t, state.WorkflowID, childID)
-		assert.True(t, slicesContainCapabilityChildStep(childEvents, childID, state.WorkflowID, "pack_probe"))
-		fixture.assertPrivate(t, capabilityJSON(t, childEvents))
+	childID := capabilityChildRunID(t, parentTranscript.events, state.WorkflowID, "")
+	childTranscript := waitCapabilityTranscript(t, fixture.storage, childID, transcript.EventTypeStepCompleted, "pack_probe")
+	fixture.assertPrivate(t, string(childTranscript.data))
+	assertCapabilityStep(t, childTranscript.events, childID, state.WorkflowID, "pack_probe", workflow.StatusCompleted, "")
+	assertLinkedTranscriptFiles(t, recorder.logs.String(), parentTranscript, childTranscript)
+	fixture.assertPrivate(t, capabilityJSON(t, childTranscript.events))
+	assertTranscriptSequence(t, childTranscript.events, transcript.EventTypeStepStarted, transcript.EventTypeStepCompleted)
+	return linkedTranscripts{parent: parentTranscript, child: childTranscript, childID: childID}
+}
+
+func assertProbeTranscript(t *testing.T, events []transcript.ExchangeEvent) {
+	t.Helper()
+	assertTranscriptSequence(t, events,
+		transcript.EventTypeStepStarted, transcript.EventTypeMessageUser,
+		transcript.EventTypeToolCall, transcript.EventTypeToolResult,
+		transcript.EventTypeMessageAssistant, transcript.EventTypeStepCompleted,
+		transcript.EventTypeStepCallWorkflowStarted, transcript.EventTypeStepCallWorkflowCompleted)
+}
+
+func assertTranscriptSequence(t *testing.T, events []transcript.ExchangeEvent, expected ...transcript.EventType) {
+	t.Helper()
+	actual := make([]transcript.EventType, len(events))
+	for i := range events {
+		require.Equal(t, uint64(i+1), events[i].Seq, "record %d", i+1)
+		actual[i] = events[i].Type
 	}
+	require.Equal(t, expected, actual)
 }
 
 func readCapabilityTranscript(t *testing.T, storagePath, runID string) []byte {
 	t.Helper()
-	transcriptDir := filepath.Join(storagePath, "transcripts")
-	directPath := filepath.Join(transcriptDir, runID+".jsonl")
-	if data, err := os.ReadFile(directPath); err == nil {
-		return data
-	}
-
-	paths, err := filepath.Glob(filepath.Join(transcriptDir, "*.jsonl"))
-	require.NoError(t, err)
-	needle := []byte(`"run_id":"` + runID + `"`)
-	var matches [][]byte
-	for _, path := range paths {
-		data, readErr := os.ReadFile(path) //nolint:gosec // test-owned temporary storage.
-		require.NoError(t, readErr)
-		if bytes.Contains(data, needle) {
-			matches = append(matches, data)
-		}
-	}
-	require.NotEmpty(t, matches, "transcript for run %s not found", runID)
-	return bytes.Join(matches, []byte("\n"))
+	return waitCapabilityTranscript(t, storagePath, runID, "", "").data
 }
 
-func decodeCapabilityTranscript(t *testing.T, data []byte) []transcript.ExchangeEvent {
+type capabilityTranscript struct {
+	path   string
+	data   []byte
+	events []transcript.ExchangeEvent
+}
+
+func waitCapabilityTranscript(t *testing.T, storagePath, runID string, wantType transcript.EventType, wantPath string) capabilityTranscript {
 	t.Helper()
-	lines := bytes.Split(bytes.TrimSpace(data), []byte("\n"))
+	transcriptDir := filepath.Join(storagePath, "transcripts")
+	require.Equal(t, filepath.Base(runID), runID)
+	// CLI run and resume allocate recorder filenames independently of the facade run ID.
+	var result capabilityTranscript
+	require.Eventually(t, func() bool {
+		paths, err := filepath.Glob(filepath.Join(transcriptDir, "*.jsonl"))
+		if err != nil {
+			return false
+		}
+		for _, path := range paths {
+			candidate, readErr := os.ReadFile(filepath.Clean(path))
+			if readErr != nil || !bytes.HasSuffix(candidate, []byte("\n")) {
+				continue
+			}
+			events, parseErr := parseCapabilityTranscript(candidate)
+			if parseErr != nil {
+				continue
+			}
+			for i := range events {
+				event := &events[i]
+				if event.RunID == runID && (wantType == "" || (event.Type == wantType && event.Path == wantPath)) {
+					result = capabilityTranscript{path: path, data: candidate, events: events}
+					return true
+				}
+			}
+		}
+		return false
+	}, 5*time.Second, 10*time.Millisecond, "waiting for complete JSONL for %s with %s at %s", runID, wantType, wantPath)
+	return result
+}
+
+func parseCapabilityTranscript(data []byte) ([]transcript.ExchangeEvent, error) {
+	lines := bytes.Split(bytes.TrimSuffix(data, []byte("\n")), []byte("\n"))
 	events := make([]transcript.ExchangeEvent, 0, len(lines))
 	for _, line := range lines {
-		if len(line) == 0 {
-			continue
-		}
 		var event transcript.ExchangeEvent
-		require.NoError(t, json.Unmarshal(line, &event))
+		if err := json.Unmarshal(line, &event); err != nil {
+			return nil, err
+		}
 		events = append(events, event)
 	}
-	return events
+	return events, nil
 }
 
-func capabilityChildRunID(t *testing.T, events []transcript.ExchangeEvent) string {
+func capabilityChildRunID(t *testing.T, events []transcript.ExchangeEvent, parentID, wantError string) string {
 	t.Helper()
-	var started, completed string
+	return linkedChildRunID(t, events, parentID, "", "child", wantError)
+}
+
+func linkedChildRunID(t *testing.T, events []transcript.ExchangeEvent, runID, parentID, path, wantError string) string {
+	t.Helper()
+	var started, completed []*transcript.ExchangeEvent
 	for i := range events {
 		event := &events[i]
+		require.Equal(t, runID, event.RunID)
+		require.Equal(t, parentID, event.ParentRunID)
 		switch event.Type {
 		case transcript.EventTypeStepCallWorkflowStarted:
-			started = event.ChildRunID
+			started = append(started, event)
 		case transcript.EventTypeStepCallWorkflowCompleted:
-			completed = event.ChildRunID
-		default:
-			continue
+			completed = append(completed, event)
 		}
 	}
-	require.NotEmpty(t, started)
-	require.Equal(t, started, completed)
-	return started
+	require.Len(t, started, 1)
+	require.Len(t, completed, 1)
+	childID := started[0].ChildRunID
+	require.NotEmpty(t, childID)
+	require.NotEqual(t, runID, childID)
+	require.NotEqual(t, parentID, childID)
+	for _, event := range []*transcript.ExchangeEvent{started[0], completed[0]} {
+		require.Equal(t, childID, event.ChildRunID)
+		require.Equal(t, path, event.Path)
+	}
+	payload, ok := completed[0].Payload.(*transcript.StepPayload)
+	require.True(t, ok)
+	require.Equal(t, wantError, payload.Error)
+	return childID
 }
 
-func slicesContainCapabilityChildStep(events []transcript.ExchangeEvent, childID, parentID, stepName string) bool {
+func assertCapabilityStep(t *testing.T, events []transcript.ExchangeEvent, runID, parentID, path string, status workflow.ExecutionStatus, wantError string) {
+	t.Helper()
+	count := 0
 	for i := range events {
 		event := &events[i]
-		if event.RunID == childID && event.ParentRunID == parentID &&
-			event.Type == transcript.EventTypeStepCompleted && event.Path == stepName {
-			return true
+		require.Equal(t, runID, event.RunID)
+		require.Equal(t, parentID, event.ParentRunID)
+		if event.Type != transcript.EventTypeStepCompleted || event.Path != path {
+			continue
+		}
+		payload, ok := event.Payload.(*transcript.StepPayload)
+		require.True(t, ok)
+		require.Equal(t, string(status), payload.Status)
+		require.Equal(t, wantError, payload.Error)
+		count++
+	}
+	require.Equal(t, 1, count, "step.completed at %s", path)
+}
+
+func assertLinkedTranscriptFiles(t *testing.T, output string, parent, child capabilityTranscript) {
+	t.Helper()
+	require.NotEqual(t, parent.path, child.path)
+	parentInfo, err := os.Stat(filepath.Clean(parent.path))
+	require.NoError(t, err)
+	childInfo, err := os.Stat(filepath.Clean(child.path))
+	require.NoError(t, err)
+	require.False(t, os.SameFile(parentInfo, childInfo))
+	lowerOutput := strings.ToLower(output)
+	require.False(t, strings.Contains(lowerOutput, "transcript"), "transcript path or diagnostic in command output")
+	require.False(t, strings.Contains(lowerOutput, "recorder"), "recorder diagnostic in command output")
+	for _, file := range []capabilityTranscript{parent, child} {
+		require.False(t, strings.Contains(output, file.path), "transcript path in command output")
+		for _, line := range bytes.Split(file.data, []byte("\n")) {
+			if len(line) != 0 && strings.Contains(output, string(line)) {
+				t.Fatal("transcript record in command output")
+			}
 		}
 	}
-	return false
 }
 
 type capabilityProvider struct {
@@ -1290,7 +1380,7 @@ func checkConversationCapabilities(t *testing.T, mode string, scenario capabilit
 	}
 	assertCapabilityTurns(t, fixture, mode, turns, state)
 	if state.Status == workflow.StatusCompleted {
-		assertExecutionCapabilities(t, fixture, recorder, state, true)
+		assertExecutionCapabilities(t, fixture, recorder, state)
 	}
 }
 
@@ -1425,19 +1515,17 @@ func capabilityState(t *testing.T, f executionCapabilityFixture, id string) *wor
 	return state
 }
 
-func persistedCapabilitySources(t *testing.T, ctx context.Context, f executionCapabilityFixture, state *workflow.ExecutionContext) []string {
+func (linked linkedTranscripts) persistedCapabilitySources(t *testing.T, ctx context.Context, f executionCapabilityFixture, state *workflow.ExecutionContext) []string {
 	t.Helper()
-	parent := readCapabilityTranscript(t, f.storage, state.WorkflowID)
-	require.Contains(t, string(parent), f.outputCanary)
-	require.Contains(t, string(parent), f.toolCanary)
-	child := capabilityChildRunID(t, decodeCapabilityTranscript(t, parent))
-	childTranscript := readCapabilityTranscript(t, f.storage, child)
+	require.Contains(t, string(linked.parent.data), f.outputCanary)
+	require.Contains(t, string(linked.parent.data), f.toolCanary)
+	child := linked.childID
 	childState, err := store.NewJSONStore(filepath.Join(f.storage, "states")).Load(ctx, child)
 	require.NoError(t, err)
 	require.Equal(t, state.WorkflowID, childState.ParentRunID)
 	require.Equal(t, f.packName, childState.PackName)
 	return []string{
-		string(parent), string(childTranscript),
+		string(linked.parent.data), string(linked.child.data),
 		capabilityJSON(t, state), capabilityJSON(t, childState),
 		readCapabilityState(t, f.storage, state.WorkflowID), readCapabilityState(t, f.storage, child),
 	}
@@ -1509,8 +1597,8 @@ func TestHTTPExecutionCapabilitiesRemainSessionScoped(t *testing.T) {
 		status := capabilityStatus(t, ctx, base, ids[i], "completed")
 		require.NoError(t, sessions[i].Err())
 		state := capabilityState(t, *f, ids[i])
-		assertExecutionCapabilities(t, *f, recorder, state, true)
-		sources := persistedCapabilitySources(t, ctx, *f, state)
+		linked := assertExecutionCapabilities(t, *f, recorder, state)
+		sources := linked.persistedCapabilitySources(t, ctx, *f, state)
 		sources = append(sources, events, status)
 		peer := &fixtures[1-i]
 		peer.assertAbsent(t, sources...)
@@ -1642,8 +1730,8 @@ func TestHTTPExecutionCapabilityCancellationReleasesToolResources(t *testing.T) 
 	freshStatus := capabilityStatus(t, ctx, base, nextID, "completed")
 	stop()
 	freshState := capabilityState(t, next, nextID)
-	assertExecutionCapabilities(t, next, recorder, freshState, true)
-	freshSources := append(persistedCapabilitySources(t, ctx, next, freshState), freshStatus)
+	linked := assertExecutionCapabilities(t, next, recorder, freshState)
+	freshSources := append(linked.persistedCapabilitySources(t, ctx, next, freshState), freshStatus)
 	fixture.assertAbsent(t, freshSources...)
 	next.assertPrivate(t, freshSources...)
 	fresh.mu.Lock()
