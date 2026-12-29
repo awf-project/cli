@@ -20,12 +20,20 @@ type ProviderFactory func(cfg ProxyConfig) ([]ports.ToolProvider, error)
 // or when registration fails before a cleanup is established.
 func noopCleanup() error { return nil }
 
+// HTTPToolRouterDecorator wraps a single execution's router and its cleanup.
+type HTTPToolRouterDecorator func(runID string, router ports.ToolRouter, cleanup func() error) (ports.ToolRouter, func() error)
+
 // ProxyService orchestrates the MCP tool proxy lifecycle for a workflow step.
 type ProxyService struct {
 	cliExec         ports.CLIExecutor
 	tracer          ports.Tracer
 	logger          ports.Logger
 	providerFactory ProviderFactory
+	decorator       HTTPToolRouterDecorator
+
+	// WrapHTTPCleanup instruments successful HTTP starts, including the no-tools
+	// cleanup. Configure it before sharing the service across executions.
+	WrapHTTPCleanup func(func() error) func() error
 }
 
 // NewProxyService creates a configured ProxyService.
@@ -36,6 +44,23 @@ func NewProxyService(cliExec ports.CLIExecutor, tracer ports.Tracer, logger port
 		logger:          logger,
 		providerFactory: providerFactory,
 	}
+}
+
+// SetHTTPToolRouterDecorator configures binding before the service is shared.
+func (s *ProxyService) SetHTTPToolRouterDecorator(decorator HTTPToolRouterDecorator) {
+	s.decorator = decorator
+}
+
+// DecorateHTTPToolRouter applies the setup policy only when a provider can bind.
+func (s *ProxyService) DecorateHTTPToolRouter(runID string, router ports.ToolRouter, cleanup func() error) (decorated ports.ToolRouter, release func() error) {
+	if s.decorator == nil {
+		return router, cleanup
+	}
+	decorated, release = s.decorator(runID, router, cleanup)
+	if release == nil {
+		release = cleanup
+	}
+	return decorated, release
 }
 
 // proxyConfigJSON is the on-disk format for the tmp MCP proxy config file.
@@ -120,10 +145,10 @@ func (s *ProxyService) StartForStdio(ctx context.Context, cfg ProxyConfig) (mcpC
 }
 
 // StartForHTTP builds an in-process router for OpenAI Compatible transport.
-// Returns (nil, noopCleanup, nil) when cfg.Enable is false or no tools are configured.
+// Returns a nil router and a no-op cleanup when disabled or no tools are configured.
 func (s *ProxyService) StartForHTTP(ctx context.Context, cfg ProxyConfig) (router *Router, cleanup func() error, err error) {
 	if !cfg.Enable || (!cfg.InterceptBuiltins && len(cfg.PluginTools) == 0) {
-		return nil, noopCleanup, nil
+		return nil, s.wrapHTTPCleanup(noopCleanup), nil
 	}
 
 	providers, err := s.providerFactory(cfg)
@@ -153,5 +178,14 @@ func (s *ProxyService) StartForHTTP(ctx context.Context, cfg ProxyConfig) (route
 
 	// context.Background() is used in the cleanup closure so it succeeds even when
 	// the caller's ctx is already cancelled at teardown time.
-	return r, func() error { return r.Close(context.Background()) }, nil
+	return r, s.wrapHTTPCleanup(func() error { return r.Close(context.Background()) }), nil
+}
+
+func (s *ProxyService) wrapHTTPCleanup(cleanup func() error) func() error {
+	if s.WrapHTTPCleanup != nil {
+		if wrapped := s.WrapHTTPCleanup(cleanup); wrapped != nil {
+			return wrapped
+		}
+	}
+	return cleanup
 }

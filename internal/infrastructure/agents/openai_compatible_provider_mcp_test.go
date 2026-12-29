@@ -19,7 +19,7 @@ import (
 // stubToolRouter is a minimal ToolRouter test double.
 //
 // It exists because the OpenAI-compatible provider integrates MCP via the
-// HTTP-native path (SetToolRouter + buildToolList + dispatchToolCall) instead
+// HTTP-native path (BindToolRouter + buildToolList + dispatchToolCall) instead
 // of the mcpInjector hook used by CLI providers, so the standard CLI-injector
 // test helpers do not apply here.
 type stubToolRouter struct {
@@ -27,6 +27,7 @@ type stubToolRouter struct {
 	listErr     error
 	callResult  *ports.ToolResult
 	callErr     error
+	calls       int
 	lastCallCtx context.Context
 	lastName    string
 	lastArgs    map[string]any
@@ -40,6 +41,7 @@ func (s *stubToolRouter) ListTools(_ context.Context) ([]ports.ToolDefinition, e
 }
 
 func (s *stubToolRouter) CallTool(ctx context.Context, name string, args map[string]any) (*ports.ToolResult, error) {
+	s.calls++
 	s.lastCallCtx = ctx
 	s.lastName = name
 	s.lastArgs = args
@@ -49,23 +51,114 @@ func (s *stubToolRouter) CallTool(ctx context.Context, name string, args map[str
 	return s.callResult, nil
 }
 
-// TestOpenAICompatibleSetToolRouter_WiresRouter verifies that SetToolRouter
-// installs the dependency that the buildToolList / dispatchToolCall paths read.
-func TestOpenAICompatibleSetToolRouter_WiresRouter(t *testing.T) {
-	p := NewOpenAICompatibleProvider()
-	require.Nil(t, p.toolRouter, "router must start unset")
+func requireBoundOpenAIProvider(t *testing.T, original *OpenAICompatibleProvider, router ports.ToolRouter) *OpenAICompatibleProvider {
+	t.Helper()
+	bound, ok := original.BindToolRouter(router).(*OpenAICompatibleProvider)
+	require.True(t, ok, "BindToolRouter must return an OpenAI-compatible provider")
+	require.NotNil(t, bound)
+	return bound
+}
 
-	r := &stubToolRouter{}
-	p.SetToolRouter(r)
+func TestOpenAICompatibleProvider_BindToolRouterReturnsIndependentProviders(t *testing.T) {
+	type request struct {
+		body          chatCompletionsRequest
+		authorization string
+	}
+	requests := make(chan request, 4)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var captured request
+		if err := json.NewDecoder(r.Body).Decode(&captured.body); err != nil {
+			t.Errorf("decode request: %v", err)
+			return
+		}
+		captured.authorization = r.Header.Get("Authorization")
+		select {
+		case requests <- captured:
+		default:
+			t.Error("unexpected extra request")
+			return
+		}
+		messages := captured.body.Messages
+		toolCall := len(messages) > 0 && messages[len(messages)-1].Role != "tool"
+		if err := json.NewEncoder(w).Encode(openAIChatResponse(nil, nil, toolCall)); err != nil {
+			t.Errorf("encode response: %v", err)
+		}
+	}))
+	defer server.Close()
 
-	assert.Same(t, r, p.toolRouter, "SetToolRouter must store the provided router")
+	client := httpx.NewClient(httpx.WithDoer(server.Client()))
+	original := NewOpenAICompatibleProvider(WithHTTPClient(client))
+	before := *original
+	newRouter := func(canary string) *stubToolRouter {
+		return &stubToolRouter{
+			tools:      []ports.ToolDefinition{{Name: "echo_tool", Description: canary}},
+			callResult: &ports.ToolResult{Content: []ports.ToolContent{{Type: "text", Text: canary}}},
+		}
+	}
+	firstRouter, secondRouter := newRouter("FIRST_PRIVATE_TOOL"), newRouter("SECOND_PRIVATE_TOOL")
+	first := requireBoundOpenAIProvider(t, original, firstRouter)
+	second := requireBoundOpenAIProvider(t, original, secondRouter)
+	unbound := requireBoundOpenAIProvider(t, first, nil)
+	require.NotSame(t, first, second)
+	for _, provider := range []*OpenAICompatibleProvider{first, second, unbound} {
+		require.NotSame(t, original, provider)
+		assert.Same(t, client, provider.httpClient)
+	}
+	require.NotSame(t, first, unbound)
+	require.NotSame(t, second, unbound)
+	assert.Nil(t, unbound.toolRouter)
+	assert.Equal(t, before, *unbound)
+	assert.Same(t, firstRouter, first.toolRouter)
+	assert.Same(t, secondRouter, second.toolRouter)
+	assert.Equal(t, before, *original)
+
+	options := map[string]any{
+		"base_url":                 server.URL + "/v1",
+		"model":                    "test-model",
+		"temperature":              0.35,
+		"api_key":                  "PRIVATE_API_KEY",
+		workflow.MCPProxyConfigKey: &workflow.MCPProxyConfig{Enable: true},
+	}
+	for _, tc := range []struct {
+		provider *OpenAICompatibleProvider
+		router   *stubToolRouter
+		other    *stubToolRouter
+	}{
+		{first, firstRouter, secondRouter},
+		{second, secondRouter, firstRouter},
+	} {
+		otherCalls := tc.other.calls
+		result, err := tc.provider.Execute(context.Background(), "run the tool", options, nil, nil)
+		require.NoError(t, err)
+		require.NotNil(t, result)
+		assert.Equal(t, "done", result.Output)
+		assert.Equal(t, 1, tc.router.calls)
+		assert.Equal(t, "echo_tool", tc.router.lastName)
+		assert.Equal(t, otherCalls, tc.other.calls)
+		require.Len(t, requests, 2)
+		for turn := range 2 {
+			got := <-requests
+			assert.Equal(t, "test-model", got.body.Model)
+			require.NotNil(t, got.body.Temperature)
+			assert.Equal(t, 0.35, *got.body.Temperature)
+			assert.Equal(t, "Bearer PRIVATE_API_KEY", got.authorization)
+			require.Len(t, got.body.Tools, 1)
+			assert.Equal(t, tc.router.tools[0].Description, got.body.Tools[0].Function.Description)
+			if turn == 1 {
+				require.NotEmpty(t, got.body.Messages)
+				last := got.body.Messages[len(got.body.Messages)-1]
+				assert.Equal(t, "tool", last.Role)
+				assert.Equal(t, tc.router.callResult.Content[0].Text, last.Content)
+			}
+		}
+	}
+	assert.Equal(t, before, *original)
 }
 
 // TestOpenAICompatibleBuildToolList_NilConfig confirms the no-op path when
 // no MCP proxy config is present — the HTTP request must omit tools entirely.
 func TestOpenAICompatibleBuildToolList_NilConfig(t *testing.T) {
-	p := NewOpenAICompatibleProvider()
-	p.SetToolRouter(&stubToolRouter{tools: []ports.ToolDefinition{{Name: "x"}}})
+	p := requireBoundOpenAIProvider(t, NewOpenAICompatibleProvider(), &stubToolRouter{tools: []ports.ToolDefinition{{Name: "x"}}})
 
 	tools, choice, err := p.buildToolList(context.Background(), nil)
 
@@ -80,8 +173,7 @@ func TestOpenAICompatibleBuildToolList_DisabledConfig(t *testing.T) {
 	router := &stubToolRouter{
 		tools: []ports.ToolDefinition{{Name: "should_not_be_listed"}},
 	}
-	p := NewOpenAICompatibleProvider()
-	p.SetToolRouter(router)
+	p := requireBoundOpenAIProvider(t, NewOpenAICompatibleProvider(), router)
 
 	cfg := &workflow.MCPProxyConfig{Enable: false}
 	tools, choice, err := p.buildToolList(context.Background(), cfg)
@@ -114,8 +206,7 @@ func TestOpenAICompatibleBuildToolList_InterceptBuiltinsTrue(t *testing.T) {
 			{Name: "github_search", Description: "search GH", Source: "github"},
 		},
 	}
-	p := NewOpenAICompatibleProvider()
-	p.SetToolRouter(router)
+	p := requireBoundOpenAIProvider(t, NewOpenAICompatibleProvider(), router)
 
 	cfg := &workflow.MCPProxyConfig{Enable: true, InterceptBuiltins: true}
 	tools, choice, err := p.buildToolList(context.Background(), cfg)
@@ -137,8 +228,7 @@ func TestOpenAICompatibleBuildToolList_InterceptBuiltinsFalse(t *testing.T) {
 			{Name: "github_search", Description: "search GH", Source: "github"},
 		},
 	}
-	p := NewOpenAICompatibleProvider()
-	p.SetToolRouter(router)
+	p := requireBoundOpenAIProvider(t, NewOpenAICompatibleProvider(), router)
 
 	cfg := &workflow.MCPProxyConfig{Enable: true, InterceptBuiltins: false}
 	tools, choice, err := p.buildToolList(context.Background(), cfg)
@@ -159,8 +249,7 @@ func TestOpenAICompatibleBuildToolList_AllBuiltinsFilteredOut(t *testing.T) {
 			{Name: "write", Source: "builtin"},
 		},
 	}
-	p := NewOpenAICompatibleProvider()
-	p.SetToolRouter(router)
+	p := requireBoundOpenAIProvider(t, NewOpenAICompatibleProvider(), router)
 
 	cfg := &workflow.MCPProxyConfig{Enable: true, InterceptBuiltins: false}
 	tools, choice, err := p.buildToolList(context.Background(), cfg)
@@ -186,8 +275,7 @@ func TestOpenAICompatibleBuildToolList_PropagatesInputSchema(t *testing.T) {
 			{Name: "read", InputSchema: schema, Source: "builtin"},
 		},
 	}
-	p := NewOpenAICompatibleProvider()
-	p.SetToolRouter(router)
+	p := requireBoundOpenAIProvider(t, NewOpenAICompatibleProvider(), router)
 
 	cfg := &workflow.MCPProxyConfig{Enable: true, InterceptBuiltins: true}
 	tools, _, err := p.buildToolList(context.Background(), cfg)
@@ -201,8 +289,7 @@ func TestOpenAICompatibleBuildToolList_PropagatesInputSchema(t *testing.T) {
 // to the caller wrapped with provider context (so logs can identify origin).
 func TestOpenAICompatibleBuildToolList_RouterError(t *testing.T) {
 	router := &stubToolRouter{listErr: errors.New("router exploded")}
-	p := NewOpenAICompatibleProvider()
-	p.SetToolRouter(router)
+	p := requireBoundOpenAIProvider(t, NewOpenAICompatibleProvider(), router)
 
 	cfg := &workflow.MCPProxyConfig{Enable: true, InterceptBuiltins: true}
 	tools, choice, err := p.buildToolList(context.Background(), cfg)
@@ -225,8 +312,7 @@ func TestOpenAICompatibleDispatchToolCall_Success(t *testing.T) {
 			},
 		},
 	}
-	p := NewOpenAICompatibleProvider()
-	p.SetToolRouter(router)
+	p := requireBoundOpenAIProvider(t, NewOpenAICompatibleProvider(), router)
 
 	args, _ := json.Marshal(map[string]any{"q": "x"})
 	tc := chatToolCall{ID: "call_1"}
@@ -250,8 +336,7 @@ func TestOpenAICompatibleDispatchToolCall_IsErrorResult(t *testing.T) {
 			IsError: true,
 		},
 	}
-	p := NewOpenAICompatibleProvider()
-	p.SetToolRouter(router)
+	p := requireBoundOpenAIProvider(t, NewOpenAICompatibleProvider(), router)
 
 	tc := chatToolCall{ID: "call_2"}
 	tc.Function.Name = "github_search"
@@ -267,8 +352,7 @@ func TestOpenAICompatibleDispatchToolCall_IsErrorResult(t *testing.T) {
 // content string to the model (so it can self-correct) AND surfaces the
 // parse error to the caller for logging.
 func TestOpenAICompatibleDispatchToolCall_InvalidArguments(t *testing.T) {
-	p := NewOpenAICompatibleProvider()
-	p.SetToolRouter(&stubToolRouter{})
+	p := requireBoundOpenAIProvider(t, NewOpenAICompatibleProvider(), &stubToolRouter{})
 
 	tc := chatToolCall{ID: "call_3"}
 	tc.Function.Name = "github_search"
@@ -301,8 +385,7 @@ func TestOpenAICompatibleDispatchToolCall_NoRouter(t *testing.T) {
 // model so the multi-turn loop can recover.
 func TestOpenAICompatibleDispatchToolCall_RouterError(t *testing.T) {
 	router := &stubToolRouter{callErr: errors.New("network down")}
-	p := NewOpenAICompatibleProvider()
-	p.SetToolRouter(router)
+	p := requireBoundOpenAIProvider(t, NewOpenAICompatibleProvider(), router)
 
 	tc := chatToolCall{ID: "call_5"}
 	tc.Function.Name = "github_search"
@@ -392,8 +475,7 @@ func TestOpenAICompatibleExecuteConversation_ToolCallLoop(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	p := NewOpenAICompatibleProvider(WithHTTPClient(httpx.NewClient(httpx.WithDoer(srv.Client()))))
-	p.SetToolRouter(router)
+	p := requireBoundOpenAIProvider(t, NewOpenAICompatibleProvider(WithHTTPClient(httpx.NewClient(httpx.WithDoer(srv.Client())))), router)
 
 	state := workflow.NewConversationState("system prompt")
 	options := map[string]any{

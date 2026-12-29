@@ -16,7 +16,6 @@ import (
 	"github.com/awf-project/cli/internal/infrastructure/audit"
 	"github.com/awf-project/cli/internal/infrastructure/executor"
 	infraotel "github.com/awf-project/cli/internal/infrastructure/otel"
-	"github.com/awf-project/cli/internal/infrastructure/roles"
 	"github.com/awf-project/cli/internal/infrastructure/store"
 	"github.com/awf-project/cli/internal/interfaces/cli/ui"
 	"github.com/google/uuid"
@@ -249,10 +248,10 @@ func buildResumeFacadeWithHistoryStore(
 	cfg *Config,
 	formatter *ui.Formatter,
 	openHistory func(string) (ports.HistoryStore, error),
-) (ports.WorkflowFacade, func(), error) {
+) (facade ports.WorkflowFacade, cleanup func(), err error) {
 	ctx := cmd.Context()
-	if err := ctx.Err(); err != nil {
-		return nil, nil, err
+	if contextErr := ctx.Err(); contextErr != nil {
+		return facade, cleanup, contextErr
 	}
 
 	silentOutput := cfg.OutputFormat == ui.FormatJSON || cfg.OutputFormat == ui.FormatTable
@@ -263,15 +262,15 @@ func buildResumeFacadeWithHistoryStore(
 	}
 	projectCfg, err := loadProjectConfig(logger)
 	if err != nil {
-		return nil, nil, fmt.Errorf("config error: %w", err)
+		return facade, cleanup, fmt.Errorf("config error: %w", err)
 	}
 	profile, err := resolveTelemetryProfile(cmd, cfg, projectCfg)
 	if err != nil {
-		return nil, nil, err
+		return facade, cleanup, err
 	}
 
 	resources := &resumeResources{}
-	cleanup := sync.OnceFunc(resources.close)
+	cleanup = sync.OnceFunc(resources.close)
 	tracer := resources.initTracer(ctx, logger, infraotel.TracerConfig{
 		Endpoint:    projectCfg.Telemetry.Exporter,
 		ServiceName: projectCfg.Telemetry.ServiceName,
@@ -283,7 +282,7 @@ func buildResumeFacadeWithHistoryStore(
 		return nil, cleanup, fmt.Errorf("config error: %w", err)
 	}
 
-	facade, err := resources.build(
+	facade, err = resources.build(
 		ctx,
 		cfg,
 		logger,
@@ -378,19 +377,16 @@ func (r *resumeResources) build(
 		shellExecutor = executor.NewShellExecutor()
 	}
 	result, err := assembleExecutionWiring(ctx, executionWiringParams{
-		Repository:          repo,
-		StateStore:          stateStore,
-		CommandExecutor:     shellExecutor,
-		Logger:              logger,
-		AgentAliases:        aliases,
-		NotifyConfig:        notifyConfig,
-		ProjectReference:    projectReference,
-		HistoryStore:        historyStore,
-		TemplatePaths:       []string{".awf/templates", filepath.Join(cfg.StoragePath, "templates")},
-		AgentRoleRepository: roles.NewFilesystemAgentRoleRepository(logger),
-		CLIExecutor:         agents.NewExecCLIExecutor(),
+		Repository:       repo,
+		StateStore:       stateStore,
+		CommandExecutor:  shellExecutor,
+		Logger:           logger,
+		AgentAliases:     aliases,
+		NotifyConfig:     notifyConfig,
+		ProjectReference: projectReference,
+		HistoryStore:     historyStore,
+		TemplatePaths:    []string{".awf/templates", filepath.Join(cfg.StoragePath, "templates")},
 		// Resume restores the authoritative pack name from persisted state.
-		PackName:           "",
 		PackWorkflowLoader: newPackResolver(newPackDiscoverer()),
 		PluginProviders:    terminalPluginProviders(cfg, plugins, logger),
 		PluginState:        plugins.Service,
@@ -459,7 +455,11 @@ func runResumeViaFacade(cmd *cobra.Command, cfg *Config, writer *ui.OutputWriter
 	}
 	startTime := time.Now()
 
-	configureFacadeInput(cfg.Facade, cmd.InOrStdin(), writer.Out())
+	promptOut := writer.Out()
+	if writer.IsJSONFormat() {
+		promptOut = cmd.ErrOrStderr()
+	}
+	configureFacadeInput(cfg.Facade, cmd.InOrStdin(), promptOut)
 	session, err := cfg.Facade.Resume(ctx, ports.ResumeRequest{
 		RunID:          workflowID,
 		InputOverrides: inputOverrides,
@@ -470,10 +470,9 @@ func runResumeViaFacade(cmd *cobra.Command, cfg *Config, writer *ui.OutputWriter
 	}
 	defer func() { _ = session.Close() }()
 
-	// Drain the session's event stream until the terminal event seals the channel and
-	// return session.Err(). application.Drain is the single shared consumer helper
-	// (FR-015); this interface layer MUST NOT reimplement the loop directly.
-	execErr := application.Drain(session)
+	// Resume uses the same parked conversation input as run, with summary-only output.
+	input := ui.NewStdinInputReader(cmd.InOrStdin(), promptOut)
+	execErr := drainRunSession(ctx, session, input, func(ports.Event) {})
 	if silentOutput || cfg.OutputFormat == ui.FormatQuiet {
 		return writeStructuredRunResult(writer, session.ID(), time.Since(startTime).Milliseconds(), execErr)
 	}

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/awf-project/cli/internal/application"
+	"github.com/awf-project/cli/internal/application/tools"
 	"github.com/awf-project/cli/internal/domain/ports"
 	"github.com/awf-project/cli/internal/domain/workflow"
 	"github.com/awf-project/cli/internal/testutil/mocks"
@@ -1573,4 +1574,135 @@ func TestExecutionService_AgentStep_DirIsTheAgentWorkingDir(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, captured)
 	assert.Equal(t, checkout, captured[workflow.WorkingDirKey])
+}
+
+type agentStepTool struct {
+	closes int
+}
+
+func (p *agentStepTool) ListTools(context.Context) ([]ports.ToolDefinition, error) {
+	return []ports.ToolDefinition{{Name: "lookup"}}, nil
+}
+
+func (p *agentStepTool) CallTool(context.Context, string, map[string]any) (*ports.ToolResult, error) {
+	return &ports.ToolResult{Content: []ports.ToolContent{{Text: "answer"}}}, nil
+}
+
+func (p *agentStepTool) Close(context.Context) error {
+	p.closes++
+	return nil
+}
+
+type agentStepBinder struct {
+	ports.AgentProvider
+	bind func(ports.ToolRouter) ports.AgentProvider
+}
+
+func (p *agentStepBinder) BindToolRouter(router ports.ToolRouter) ports.AgentProvider {
+	return p.bind(router)
+}
+
+func TestExecutionServiceAgentExecutionUsesBoundProviderAndCleansUp(t *testing.T) {
+	failure := errors.New("agent failed")
+	for _, mode := range []string{"ordinary", "resumable"} {
+		for _, outcome := range []string{"success", "provider failure", "cancellation"} {
+			t.Run(mode+" "+outcome, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				const name = "openai_compatible"
+				step := &workflow.Step{
+					Name: "ask", Type: workflow.StepTypeAgent, OnSuccess: "done",
+					Agent:    &workflow.AgentConfig{Provider: name, Prompt: "question"},
+					MCPProxy: &workflow.MCPProxyConfig{Enable: true, InterceptBuiltins: true},
+				}
+				if mode == "resumable" {
+					step.Agent.Conversation = &workflow.ConversationConfig{}
+				}
+				wf := &workflow.Workflow{Name: "agent", Initial: step.Name, Steps: map[string]*workflow.Step{
+					step.Name: step, "done": {Name: "done", Type: workflow.StepTypeTerminal},
+				}}
+				tool := &agentStepTool{}
+				logger := mocks.NewMockLogger()
+				proxy := tools.NewProxyService(nil, mocks.NewMockTracer(), logger, func(cfg tools.ProxyConfig) ([]ports.ToolProvider, error) {
+					assert.True(t, cfg.InterceptBuiltins)
+					return []ports.ToolProvider{tool}, nil
+				})
+				registry := mocks.NewMockAgentRegistry()
+				original := mocks.NewMockAgentProvider(name)
+				original.SetExecuteFunc(func(context.Context, string, map[string]any, io.Writer, io.Writer) (*workflow.AgentResult, error) {
+					t.Fatal("registry provider invoked")
+					return nil, nil
+				})
+				original.SetConversationFunc(func(context.Context, *workflow.ConversationState, string, map[string]any, io.Writer, io.Writer) (*workflow.ConversationResult, error) {
+					t.Fatal("registry provider invoked")
+					return nil, nil
+				})
+				var wantErr error
+				switch outcome {
+				case "provider failure":
+					wantErr = failure
+				case "cancellation":
+					wantErr = context.Canceled
+				}
+				var calls []string
+				bindings := 0
+				binder := &agentStepBinder{AgentProvider: original, bind: func(router ports.ToolRouter) ports.AgentProvider {
+					bindings++
+					bound := mocks.NewMockAgentProvider(name)
+					invoke := func(callCtx context.Context, method, prompt string, opts map[string]any) (string, error) {
+						calls = append(calls, method)
+						assert.Equal(t, "question", prompt)
+						assert.Same(t, step.MCPProxy, opts[workflow.MCPProxyConfigKey])
+						assert.Zero(t, tool.closes)
+						defs, err := router.ListTools(callCtx)
+						require.NoError(t, err)
+						require.Len(t, defs, 1)
+						assert.Equal(t, "lookup", defs[0].Name)
+						result, err := router.CallTool(callCtx, defs[0].Name, nil)
+						require.NoError(t, err)
+						if outcome == "cancellation" {
+							cancel()
+							require.ErrorIs(t, callCtx.Err(), context.Canceled)
+						}
+						assert.Zero(t, tool.closes)
+						return result.Content[0].Text, wantErr
+					}
+					bound.SetExecuteFunc(func(c context.Context, prompt string, opts map[string]any, _, _ io.Writer) (*workflow.AgentResult, error) {
+						output, err := invoke(c, "Execute", prompt, opts)
+						return &workflow.AgentResult{Output: output}, err
+					})
+					bound.SetConversationFunc(func(c context.Context, state *workflow.ConversationState, prompt string, opts map[string]any, _, _ io.Writer) (*workflow.ConversationResult, error) {
+						output, err := invoke(c, "ExecuteConversation", prompt, opts)
+						return &workflow.ConversationResult{Output: output, State: state}, err
+					})
+					return bound
+				}}
+				require.NoError(t, registry.Register(binder))
+				store := newMockStateStore()
+				executor := newMockExecutor()
+				workflows := application.NewWorkflowService(newMockRepository(), store, executor, logger, nil)
+				service := application.NewExecutionService(workflows, executor, newMockParallelExecutor(), store, logger, newMockResolver(), nil)
+				service.SetAgentRegistry(registry)
+				service.SetToolProxyService(proxy)
+				run, err := service.RunWithWorkflowAndRunID(ctx, wf, nil, "agent-run")
+				assert.Equal(t, 1, bindings)
+				assert.Equal(t, 1, tool.closes)
+				if wantErr == nil {
+					require.NoError(t, err)
+				} else {
+					require.ErrorIs(t, err, wantErr)
+				}
+				require.NotNil(t, run)
+				state, ok := run.GetStepState(step.Name)
+				require.True(t, ok)
+				assert.Equal(t, "answer", state.Output)
+				if mode == "resumable" {
+					assert.Equal(t, []string{"ExecuteConversation"}, calls)
+					assert.NotNil(t, state.Conversation)
+				} else {
+					assert.Equal(t, []string{"Execute"}, calls)
+				}
+			})
+		}
+	}
 }

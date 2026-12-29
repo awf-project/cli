@@ -162,3 +162,7 @@
 {"ts":1798165595,"op":"assert","clause":"trigger('test_public_cli_otlp_transport_delivery','',project)"}
 {"ts":1798432735,"op":"assert","clause":"rule('centralize_cli_execution_dependency_wiring',architecture,'Always centralize fresh, resumed, and HTTP execution dependency wiring in one CLI-local assembler while preserving mode-specific lifecycle ownership.',high,'implement')"}
 {"ts":1798432735,"op":"assert","clause":"trigger('centralize_cli_execution_dependency_wiring','',project)"}
+{"ts":1798498524,"op":"assert","clause":"rule('bind_http_tool_routers_per_execution',architecture,'Always bind each execution\\'s HTTP tool router to a copy of the OpenAI-compatible provider so shared provider state remains unchanged.',high,'implement')"}
+{"ts":1798498524,"op":"assert","clause":"trigger('bind_http_tool_routers_per_execution','',project)"}
+{"ts":1798498524,"op":"assert","clause":"rule('consume_bound_tool_provider_across_execution_modes',architecture,'Always return and use the execution-bound tool provider across fresh, resumed, and HTTP execution paths.',high,'implement')"}
+{"ts":1798498525,"op":"assert","clause":"trigger('consume_bound_tool_provider_across_execution_modes','',project)"}

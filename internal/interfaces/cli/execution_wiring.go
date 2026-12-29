@@ -7,6 +7,7 @@ import (
 	"github.com/awf-project/cli/internal/application"
 	"github.com/awf-project/cli/internal/domain/ports"
 	"github.com/awf-project/cli/internal/infrastructure/agents"
+	"github.com/awf-project/cli/internal/infrastructure/roles"
 )
 
 type executionWiringParams struct {
@@ -40,7 +41,16 @@ func assembleExecutionWiring(
 	ctx context.Context,
 	params executionWiringParams,
 ) (*application.SetupResult, error) {
+	if params.AgentRoleRepository == nil {
+		params.AgentRoleRepository = roles.NewFilesystemAgentRoleRepository(params.Logger)
+	}
+	if params.CLIExecutor == nil {
+		params.CLIExecutor = agents.NewExecCLIExecutor()
+	}
+
 	options := []application.SetupOption{
+		application.WithAgentRoleRepository(params.AgentRoleRepository),
+		application.WithToolProxy(params.CLIExecutor),
 		application.WithAgentAliases(params.AgentAliases),
 		application.WithNotifyConfig(params.NotifyConfig),
 		application.WithProjectReference(params.ProjectReference),
@@ -51,12 +61,6 @@ func assembleExecutionWiring(
 	}
 	if len(params.TemplatePaths) > 0 {
 		options = append(options, application.WithTemplatePaths(params.TemplatePaths))
-	}
-	if params.AgentRoleRepository != nil {
-		options = append(options, application.WithAgentRoleRepository(params.AgentRoleRepository))
-	}
-	if params.CLIExecutor != nil {
-		options = append(options, application.WithToolProxy(params.CLIExecutor))
 	}
 	if params.PackName != "" || params.PackWorkflowLoader != nil {
 		options = append(options, application.WithPackContext(params.PackName, params.PackWorkflowLoader))

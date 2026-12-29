@@ -7,17 +7,21 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/awf-project/cli/internal/application"
+	domerrors "github.com/awf-project/cli/internal/domain/errors"
 	"github.com/awf-project/cli/internal/domain/pluginmodel"
 	"github.com/awf-project/cli/internal/domain/ports"
 	"github.com/awf-project/cli/internal/domain/transcript"
@@ -29,10 +33,31 @@ import (
 	"github.com/awf-project/cli/internal/infrastructure/store"
 	"github.com/awf-project/cli/internal/interfaces/cli/ui"
 	testmocks "github.com/awf-project/cli/internal/testutil/mocks"
+	"github.com/awf-project/cli/pkg/httpx"
+	chiMiddleware "github.com/go-chi/chi/v5/middleware"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestRunRejectsUnknownMCPProxyKeyAsUserError(t *testing.T) {
+	configureExecutionWiringServeEnvironment(t, t.TempDir())
+	dir, err := filepath.Abs("../../../tests/fixtures/mcp_proxy")
+	require.NoError(t, err)
+	t.Setenv("AWF_WORKFLOWS_PATH", dir)
+	cmd := NewRootCommand()
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs([]string{"--storage", t.TempDir(), "run", "mcp-proxy-unknown-key-test", "--skip-plugins"})
+	err = cmd.ExecuteContext(t.Context())
+	var structured *domerrors.StructuredError
+	require.ErrorAs(t, err, &structured)
+	assert.Equal(t, domerrors.ErrorCodeUserMCPProxyUnknownKey, structured.Code)
+	assert.Contains(t, structured.Message, "policy")
+	var exit *exitError
+	require.ErrorAs(t, err, &exit)
+	assert.Equal(t, ExitUser, exit.ExitCode())
+}
 
 func TestTerminalExecutionWiringPreservesCapabilities(t *testing.T) {
 	t.Run("fresh run keeps command-owned pack authority", checkFreshRunWiring)
@@ -372,15 +397,360 @@ func TestServeExecutionWiringPreservesFailureContracts(t *testing.T) {
 }
 
 func TestExecutionWiringPreservesCapabilitiesAcrossCommands(t *testing.T) {
-	for _, tt := range []struct {
-		name string
-		run  func(*testing.T)
-	}{
-		{name: "run", run: checkFreshRunWiring},
-		{name: "resume", run: checkResumeWiring},
-		{name: "serve", run: TestServeExecutionWiringPreservesCapabilities},
-	} {
-		t.Run(tt.name, tt.run)
+	for _, mode := range []string{"run", "serve", "resume"} {
+		t.Run(mode, func(t *testing.T) {
+			isolatedExecutionWiringCommand(t, mode, nil)
+		})
+	}
+}
+
+func TestExecutionWiringPreservesProviderErrorsAcrossCommands(t *testing.T) {
+	sentinel := errors.New("provider transport failure")
+	for _, mode := range []string{"run", "serve", "resume"} {
+		t.Run(mode, func(t *testing.T) {
+			isolatedExecutionWiringCommand(t, mode, sentinel)
+		})
+	}
+}
+
+// The command fixtures observe process-wide logging and lifecycle factories.
+// Isolate each scenario so those observations cannot affect other commands.
+func isolatedExecutionWiringCommand(t *testing.T, mode string, sentinel error) {
+	t.Helper()
+	const childKey = "AWF_EXECUTION_WIRING_TEST_CHILD"
+	if os.Getenv(childKey) == t.Name() {
+		checkExecutionWiringCommand(t, mode, sentinel)
+		return
+	}
+	executable, err := os.Executable()
+	require.NoError(t, err)
+	parts := strings.Split(t.Name(), "/")
+	for i := range parts {
+		parts[i] = "^" + regexp.QuoteMeta(parts[i]) + "$"
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, executable, "-test.run="+strings.Join(parts, "/"), "-test.v", "-test.count=1")
+	cmd.Env = append(os.Environ(), childKey+"="+t.Name())
+	output, err := cmd.CombinedOutput()
+	require.NoError(t, ctx.Err(), "isolated scenario timed out: %s", output)
+	require.NoError(t, err, "isolated scenario failed: %s", output)
+	assert.Contains(t, string(output), "--- PASS: "+t.Name())
+}
+
+type executionWiringDoer func(*http.Request) (*http.Response, error)
+
+func (do executionWiringDoer) Do(req *http.Request) (*http.Response, error) {
+	return do(req)
+}
+
+const (
+	wiringPack       = "probe-pack"
+	wiringRole       = "private-role-canary"
+	wiringArgument   = "private-tool-argument"
+	wiringResult     = "private-tool-result"
+	wiringCredential = "private-credential"
+	wiringPayload    = "private-provider-payload"
+	wiringPersisted  = "private-persisted-input"
+	wiringProxy      = "intercept_builtins"
+	wiringSecret     = "SECRET_independent-canary"
+)
+
+func checkExecutionWiringCommand(t *testing.T, mode string, sentinel error) {
+	t.Helper()
+	canaries := []string{wiringRole, wiringArgument, wiringResult, wiringCredential, wiringPayload, wiringPersisted, wiringProxy, wiringSecret}
+	root := t.TempDir()
+	output := new(bytes.Buffer)
+	logPath := filepath.Join(root, "command.log")
+	logFile, err := os.Create(logPath)
+	require.NoError(t, err)
+	previous := chiMiddleware.DefaultLogger
+	chiMiddleware.DefaultLogger = chiMiddleware.RequestLogger(&chiMiddleware.DefaultLogFormatter{
+		Logger:  log.New(logFile, "", log.LstdFlags),
+		NoColor: true,
+	})
+	t.Cleanup(func() {
+		chiMiddleware.DefaultLogger = previous
+		assert.NoError(t, logFile.Close())
+	})
+
+	cfg, packDir, entered, unblock := prepareExecutionWiringCommand(t, root, mode, sentinel)
+	states := store.NewJSONStore(filepath.Join(cfg.StoragePath, "states"))
+	id, runErr := executeWiringCommand(t, cfg, states, packDir, mode, sentinel, entered, unblock, output, canaries)
+	logs, err := os.ReadFile(logPath)
+	require.NoError(t, err)
+	assertExecutionWiringOutputSafe(t, string(logs), canaries...)
+	if mode == "serve" {
+		assert.Contains(t, string(logs), "/api/workflows/"+wiringPack+"/parent/run")
+	} else {
+		assert.Contains(t, output.String(), "executing agent step")
+	}
+	assertExecutionWiringOutputSafe(t, output.String(), canaries...)
+	assertExecutionWiringOutputSafe(t, fmt.Sprint(runErr), canaries...)
+	state, err := states.Load(t.Context(), id)
+	require.NoError(t, err)
+	require.NotNil(t, state)
+	assert.Equal(t, wiringPack, state.PackName)
+	if mode == "resume" {
+		assert.Equal(t, wiringPersisted, state.GetInputs()["saved"])
+		assert.Equal(t, "other-pack", state.GetInputs()["pack"])
+	}
+	prepared, found := state.GetStepState("prepare")
+	require.True(t, found)
+	assert.Equal(t, workflow.StatusCompleted, prepared.Status)
+	assert.Equal(t, "ready", strings.TrimSpace(prepared.Output))
+	probe, found := state.GetStepState("probe")
+	require.True(t, found)
+	if sentinel != nil {
+		assert.ErrorIs(t, runErr, sentinel)
+		assert.Equal(t, workflow.StatusFailed, state.Status)
+		assert.Equal(t, workflow.StatusFailed, probe.Status)
+		assertExecutionWiringOutputSafe(t, probe.Error, canaries...)
+	} else {
+		assert.NoError(t, runErr)
+		assert.Equal(t, workflow.StatusCompleted, state.Status)
+		assert.Equal(t, "ok", probe.Output)
+	}
+}
+
+func prepareExecutionWiringCommand(t *testing.T, root, mode string, sentinel error) (*Config, string, <-chan string, func()) {
+	t.Helper()
+	t.Chdir(root)
+	configureExecutionWiringServeEnvironment(t, root)
+	t.Setenv("AWF_ROLES_PATH", root)
+	t.Setenv("AWF_AUDIT_LOG", filepath.Join(root, "audit.jsonl"))
+	t.Setenv("AWF_WORKFLOWS_PATH", filepath.Join(root, "local"))
+	t.Setenv("AWF_CONFIG_PATH", filepath.Join(root, "config.yaml"))
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+	t.Setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "")
+	require.NoError(t, os.Mkdir(filepath.Join(root, "expert"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "expert", "AGENTS.md"), []byte(wiringRole), 0o600))
+	require.NoError(t, os.WriteFile(wiringArgument, []byte(wiringResult), 0o600))
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		defer req.Body.Close()
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(string(body), wiringResult) {
+			_, _ = io.WriteString(w, `{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}]}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"read-file","type":"function","function":{"name":"Read","arguments":"{\"path\":\"`+wiringArgument+`\"}"}}]}}]}`)
+	}))
+	t.Cleanup(server.Close)
+	config := fmt.Sprintf("agents:\n  probe:\n    provider: openai_compatible\n    options:\n      base_url: %q\n      model: probe-model\n      api_key: %q\n", server.URL, wiringCredential)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "config.yaml"), []byte(config), 0o600))
+	packDir := filepath.Join(root, "data", "awf", "workflow-packs", wiringPack)
+	dir := filepath.Join(packDir, "workflows")
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	createPackManifest(t, packDir, wiringPack, "1.0.0", []string{"parent", "child"})
+	createPackState(t, packDir, wiringPack, "1.0.0", true)
+	parent := strings.Replace(terminalWiringParentYAML, "initial: probe", `initial: prepare
+  prepare:
+    type: step
+    command: echo ready
+    on_success: probe`, 1)
+	parent = strings.Replace(parent, "test terminal wiring", wiringPayload+" "+wiringSecret, 1)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "parent.yaml"), []byte(parent), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "child.yaml"), []byte(terminalWiringChildYAML), 0o600))
+
+	cfg := DefaultConfig()
+	cfg.StoragePath = filepath.Join(root, "storage")
+	cfg.Verbose = true
+
+	entered := make(chan string, 1)
+	release := make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
+	if mode != "serve" || sentinel == nil {
+		unblock()
+	}
+	cfg.ExecutionSetupOptions = append(cfg.ExecutionSetupOptions, application.WithExecutionHTTPClientOptions(
+		httpx.WithDoerDecorator(func(next httpx.HTTPDoer) httpx.HTTPDoer {
+			return executionWiringDoer(func(req *http.Request) (*http.Response, error) {
+				if req.Method != http.MethodPost || req.URL.String() != server.URL+"/chat/completions" {
+					return next.Do(req)
+				}
+				body, err := io.ReadAll(req.Body)
+				if err != nil {
+					return nil, err
+				}
+				req.Body = io.NopCloser(bytes.NewReader(body))
+				if !bytes.Contains(body, []byte(wiringResult)) {
+					return next.Do(req)
+				}
+				select {
+				case entered <- string(body) + " " + req.Header.Get("Authorization"):
+				case <-req.Context().Done():
+					return nil, req.Context().Err()
+				}
+				select {
+				case <-release:
+				case <-req.Context().Done():
+					return nil, req.Context().Err()
+				}
+				if sentinel != nil {
+					return nil, sentinel
+				}
+				return next.Do(req)
+			})
+		}),
+	))
+
+	return cfg, packDir, entered, unblock
+}
+
+func executeWiringCommand(t *testing.T, cfg *Config, states *store.JSONStore, packDir, mode string, sentinel error, entered <-chan string, unblock func(), output *bytes.Buffer, canaries []string) (string, error) {
+	t.Helper()
+	var cleanup []string
+	var mu sync.Mutex
+	record := func(name string) func() {
+		return func() {
+			mu.Lock()
+			defer mu.Unlock()
+			cleanup = append(cleanup, name)
+		}
+	}
+	tracer := func(context.Context, infraotel.TracerConfig) (ports.Tracer, func(), error) {
+		return ports.NopTracer{}, record("tracer"), nil
+	}
+	cfg.pluginSystemInitializer = func(_ context.Context, _ *Config, logger ports.Logger) (*PluginSystemResult, error) {
+		return &PluginSystemResult{Service: application.NewPluginService(nil, nil, logger), Cleanup: record("plugins")}, nil
+	}
+	cfg.ExecutionSetupOptions = append(cfg.ExecutionSetupOptions, application.WithHTTPToolRouterDecorator(
+		func(_ string, router ports.ToolRouter, closeRouter func() error) (ports.ToolRouter, func() error) {
+			return router, func() error {
+				defer record("router")()
+				return closeRouter()
+			}
+		},
+	))
+
+	var id string
+	var runErr error
+	if mode == "serve" {
+		registries := make(chan *application.SessionRegistry, 1)
+		cfg.ObserveHTTPRegistry = func(reg *application.SessionRegistry) { registries <- reg }
+		deps := defaultServeDependencies()
+		deps.newTracer = tracer
+		deps.newAudit = func() (ports.AuditTrailWriter, func(), error) {
+			return &executionWiringAuditWriter{}, record("audit"), nil
+		}
+		deps.initPlugins = func(_ context.Context, _ []string, _, _ string, logger ports.Logger) (*pluginmgr.SystemResult, error) {
+			return &pluginmgr.SystemResult{Service: application.NewPluginService(nil, nil, logger), Cleanup: record("plugins")}, nil
+		}
+		deps.openHistory = func(string) (ports.HistoryStore, error) {
+			return &executionWiringHistoryStore{onClose: record("history")}, nil
+		}
+		cmd := newServeCommandWithDependencies(cfg, deps)
+		cmd.SetOut(output)
+		cmd.SetErr(output)
+		base, client, stop := startExecutionWiringServe(t, cmd)
+		defer unblock()
+		id = postExecutionWiringRun(t, client, base, wiringPack+"/parent", map[string]any{})
+		var session ports.RunSession
+		assertExecutionWiringRequest(t, entered)
+		if sentinel != nil {
+			select {
+			case registry := <-registries:
+				var found bool
+				session, found = registry.Get(id)
+				require.True(t, found)
+				unblock()
+			default:
+				t.Fatal("serve did not expose its session registry before listening")
+			}
+		}
+		status := waitExecutionWiringStatus(t, client, base, id, append(canaries, "provider transport failure")...)
+		if sentinel != nil {
+			assert.Equal(t, "failed", status)
+			require.Eventually(t, func() bool { return session.Err() != nil }, 5*time.Second, 10*time.Millisecond)
+			runErr = session.Err()
+		} else {
+			assert.Equal(t, "completed", status)
+		}
+		stop()
+		assert.Equal(t, []string{"router", "history", "tracer", "audit", "plugins"}, cleanup)
+	} else {
+		var cmd *cobra.Command
+		if mode == "resume" {
+			id = "failed-checkpoint"
+			saved := workflow.NewExecutionContext(id, "parent")
+			saved.PackName, saved.PackDir = wiringPack, packDir
+			saved.Status, saved.CurrentStep = workflow.StatusFailed, "prepare"
+			saved.SetStepState("prepare", workflow.StepState{Name: "prepare", Status: workflow.StatusFailed, ExitCode: 1})
+			saved.SetInput("saved", wiringPersisted)
+			require.NoError(t, states.Save(t.Context(), saved))
+			oldAudit, oldTranscript := newResumeAuditWriter, wireResumeTranscript
+			t.Cleanup(func() { newResumeAuditWriter, wireResumeTranscript = oldAudit, oldTranscript })
+			newResumeAuditWriter = func() (ports.AuditTrailWriter, func(), error) {
+				return &executionWiringAuditWriter{}, record("audit"), nil
+			}
+			wireResumeTranscript = func(runID, storage string) (ports.Recorder, func() error, error) {
+				recorder, closeTranscript, err := oldTranscript(runID, storage)
+				return recorder, func() error {
+					defer record("transcript")()
+					return closeTranscript()
+				}, err
+			}
+			old := newResumeTracer
+			newResumeTracer = tracer
+			t.Cleanup(func() { newResumeTracer = old })
+			cmd = newResumeCommand(cfg)
+			cmd.SetArgs([]string{id, "--input", "pack=other-pack"})
+		} else {
+			old := newRunTracer
+			newRunTracer = tracer
+			t.Cleanup(func() { newRunTracer = old })
+			cmd = newRunCommand(cfg)
+			cmd.SetArgs([]string{wiringPack + "/parent"})
+		}
+		cmd.SetOut(output)
+		cmd.SetErr(output)
+		cmd.SilenceUsage = true
+		cmd.SilenceErrors = true
+		runErr = cmd.ExecuteContext(t.Context())
+		if sentinel != nil {
+			var exit *exitError
+			if assert.ErrorAs(t, runErr, &exit) {
+				assert.Equal(t, 3, exit.ExitCode())
+			}
+		}
+		if mode == "resume" {
+			assert.Equal(t, []string{"router", "plugins", "audit", "transcript", "tracer"}, cleanup)
+		} else {
+			assert.Equal(t, []string{"router", "plugins", "tracer"}, cleanup)
+			ids, err := states.List(t.Context())
+			require.NoError(t, err)
+			for _, candidate := range ids {
+				saved, err := states.Load(t.Context(), candidate)
+				require.NoError(t, err)
+				if saved.WorkflowName == "parent" {
+					require.Empty(t, id)
+					id = candidate
+				}
+			}
+			require.NotEmpty(t, id)
+		}
+		assertExecutionWiringRequest(t, entered)
+	}
+
+	return id, runErr
+}
+
+func assertExecutionWiringRequest(t *testing.T, entered <-chan string) {
+	t.Helper()
+	select {
+	case request := <-entered:
+		for _, value := range []string{wiringRole, wiringArgument, wiringResult, wiringCredential, wiringPayload, wiringSecret} {
+			assert.Contains(t, request, value)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("provider did not receive the tool result")
 	}
 }
 
@@ -475,9 +845,10 @@ func postExecutionWiringRun(t *testing.T, client *http.Client, baseURL, identifi
 	return response.Body.ExecutionID
 }
 
-func waitExecutionWiringStatus(t *testing.T, client *http.Client, baseURL, executionID string) string {
+func waitExecutionWiringStatus(t *testing.T, client *http.Client, baseURL, executionID string, forbidden ...string) string {
 	t.Helper()
 	var status string
+	var terminalBody []byte
 	require.Eventually(t, func() bool {
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, baseURL+"/api/executions/"+executionID, http.NoBody)
 		if err != nil {
@@ -493,12 +864,15 @@ func waitExecutionWiringStatus(t *testing.T, client *http.Client, baseURL, execu
 				Status string `json:"status"`
 			} `json:"body"`
 		}
-		if json.NewDecoder(resp.Body).Decode(&response) != nil {
+		body, readErr := io.ReadAll(resp.Body)
+		if readErr != nil || json.Unmarshal(body, &response) != nil {
 			return false
 		}
+		terminalBody = body
 		status = response.Body.Status
 		return status == "completed" || status == "failed" || status == "cancelled"
 	}, 30*time.Second, 50*time.Millisecond)
+	assertExecutionWiringOutputSafe(t, string(terminalBody), forbidden...)
 	return status
 }
 
@@ -799,6 +1173,133 @@ func (s *executionWiringHistoryStore) CloseCount() int {
 	return s.closes
 }
 
+func TestExecutionWiringProvidesDefaultRoleAndToolCapabilities(t *testing.T) {
+	const (
+		roleBody   = "private-role-body"
+		toolArg    = "private-tool-argument"
+		credential = "private-api-key"
+		config     = "private-model-config"
+	)
+	root := t.TempDir()
+	configureExecutionWiringServeEnvironment(t, root)
+	t.Setenv("AWF_ROLES_PATH", root)
+	t.Setenv("TMPDIR", root)
+	t.Setenv("PATH", root)
+	t.Chdir(root)
+	require.NoError(t, os.Mkdir(filepath.Join(root, "expert"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "expert", "AGENTS.md"), []byte(roleBody), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(root, toolArg), []byte("tool-result"), 0o600))
+
+	logger := testmocks.NewMockLogger()
+	executor := testmocks.NewMockCommandExecutor()
+	executor.SetCommandResult("", &ports.CommandResult{ExitCode: 0})
+	result, err := assembleExecutionWiring(t.Context(), executionWiringParams{
+		Repository:      testmocks.NewMockWorkflowRepository(),
+		StateStore:      testmocks.NewMockStateStore(),
+		CommandExecutor: executor,
+		Logger:          logger,
+		ModeOptions:     []application.SetupOption{application.WithTracer(ports.NopTracer{})},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	assert.Empty(t, logger.GetMessages())
+	t.Cleanup(func() {
+		assertExecutionWiringOutputSafe(t, fmt.Sprint(logger.GetMessages()), roleBody, toolArg, credential, config)
+	})
+
+	t.Cleanup(result.Cleanup)
+
+	t.Run("filesystem role and live tool result reach the provider", func(t *testing.T) {
+		type request struct {
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+			Tools []any `json:"tools"`
+		}
+		requests := make(chan request, 2)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var payload request
+			defer r.Body.Close()
+			if decodeErr := json.NewDecoder(r.Body).Decode(&payload); decodeErr != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			select {
+			case requests <- payload:
+			default:
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if len(requests) == 1 {
+				_, _ = io.WriteString(w, `{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"read-file","type":"function","function":{"name":"Read","arguments":"{\"path\":\"`+toolArg+`\"}"}}]}}]}`)
+				return
+			}
+			_, _ = io.WriteString(w, `{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}]}`)
+		}))
+		t.Cleanup(server.Close)
+
+		wf := executionWiringAgentWorkflow("openai_compatible")
+		wf.Steps["review"].Agent.Options = map[string]any{"base_url": server.URL, "api_key": credential, "model": config}
+		_, runErr := result.ExecService.RunWithWorkflowAndRunID(t.Context(), wf, nil, "role-tool-run")
+		assertExecutionWiringOutputSafe(t, fmt.Sprint(runErr), roleBody, toolArg, credential, config)
+		require.NoError(t, runErr)
+		require.Len(t, requests, 2)
+		first, second := <-requests, <-requests
+		require.NotEmpty(t, first.Messages)
+		assert.Equal(t, "system", first.Messages[0].Role)
+		assert.Equal(t, roleBody, first.Messages[0].Content)
+		assert.NotEmpty(t, first.Tools)
+		require.NotEmpty(t, second.Messages)
+		last := second.Messages[len(second.Messages)-1]
+		assert.Equal(t, "tool", last.Role)
+		assert.Equal(t, "tool-result", last.Content)
+	})
+
+	t.Run("missing role stops execution", func(t *testing.T) {
+		wf := executionWiringAgentWorkflow("gemini")
+		wf.Steps["review"].Agent.Role = "missing"
+		_, runErr := result.ExecService.RunWithWorkflowAndRunID(t.Context(), wf, nil, "missing-role")
+		var missing *workflow.AgentRoleNotFoundError
+		assertExecutionWiringOutputSafe(t, fmt.Sprint(runErr), roleBody, toolArg, credential, config)
+		var structured *domerrors.StructuredError
+		require.ErrorAs(t, runErr, &structured)
+		assert.Equal(t, domerrors.ErrorCodeUserInputMissingRole, structured.Code)
+		assert.Equal(t, ExitUser, categorizeError(runErr))
+		require.ErrorAs(t, runErr, &missing)
+		assert.Equal(t, "missing", missing.Name)
+		assert.Empty(t, executor.GetCalls())
+	})
+
+	t.Run("stdio proxy supplies a temporary config to the provider", func(t *testing.T) {
+		_, runErr := result.ExecService.RunWithWorkflowAndRunID(t.Context(), executionWiringAgentWorkflow("gemini"), nil, "stdio-run")
+		require.ErrorContains(t, runErr, "gemini")
+		assertExecutionWiringOutputSafe(t, runErr.Error(), roleBody, toolArg, credential, config)
+		calls := executor.GetCalls()
+		require.NotEmpty(t, calls)
+		assert.Contains(t, calls[0].Program, "mcp-serve")
+		assert.Contains(t, calls[0].Program, "awf-mcp-proxy-")
+		paths, globErr := filepath.Glob(filepath.Join(root, "awf-mcp-proxy-*.json"))
+		require.NoError(t, globErr)
+		assert.Empty(t, paths)
+	})
+}
+
+func executionWiringAgentWorkflow(provider string) *workflow.Workflow {
+	return &workflow.Workflow{
+		Name: "agent-workflow", Initial: "review",
+		Steps: map[string]*workflow.Step{
+			"review": {
+				Name: "review", Type: workflow.StepTypeAgent, OnSuccess: "done",
+				Agent:    &workflow.AgentConfig{Provider: provider, Prompt: "review this", Role: "expert"},
+				MCPProxy: &workflow.MCPProxyConfig{Enable: true, InterceptBuiltins: true},
+			},
+			"done": {Name: "done", Type: workflow.StepTypeTerminal},
+		},
+	}
+}
+
 func TestExecutionWiringBuildsSharedCapabilities(t *testing.T) {
 	const secretCanary = "SECRET_execution-wiring-canary"
 
@@ -873,29 +1374,51 @@ func TestExecutionWiringBuildsSharedCapabilities(t *testing.T) {
 	assert.NotContains(t, fmt.Sprint(logger.GetMessages()), secretCanary)
 
 	t.Run("roles and tool proxy are observable before provider execution", func(t *testing.T) {
-		wf := &workflow.Workflow{
-			Name:    "agent-workflow",
-			Initial: "review",
-			Steps: map[string]*workflow.Step{
-				"review": {
-					Name: "review",
-					Type: workflow.StepTypeAgent,
-					Agent: &workflow.AgentConfig{
-						Provider: "reviewer",
-						Prompt:   "review this",
-						Role:     "expert",
-					},
-					MCPProxy: &workflow.MCPProxyConfig{Enable: true, InterceptBuiltins: true},
-				},
-			},
-		}
+		wf := executionWiringAgentWorkflow("reviewer")
 
 		_, runErr := result.ExecService.RunWithWorkflowAndRunID(t.Context(), wf, nil, "agent-run")
 
 		require.ErrorIs(t, runErr, proxyErr)
+		assertExecutionWiringOutputSafe(t, runErr.Error(), "role-content", secretCanary)
+		assertExecutionWiringOutputSafe(t, fmt.Sprint(logger.GetMessages()), "role-content", secretCanary)
 		assert.Equal(t, []string{"expert"}, roleNames)
 		require.Len(t, cliExecutor.GetStartCalls(), 1)
 		assert.Equal(t, "mcp-serve", cliExecutor.GetStartCalls()[0].Args[0])
+	})
+
+	t.Run("mode and injected options override shared capabilities in order", func(t *testing.T) {
+		for _, stage := range []string{"mode", "injected"} {
+			t.Run(stage, func(t *testing.T) {
+				var selected string
+				options := func(name string) []application.SetupOption {
+					roles := &testmocks.MockAgentRoleRepository{
+						LoadFunc: func(_ context.Context, role string) (*workflow.AgentRole, error) {
+							selected = name
+							return &workflow.AgentRole{Name: role, Content: "role-content"}, nil
+						},
+					}
+					cli := testmocks.NewMockCLIExecutor()
+					cli.StartFunc = func(context.Context, string, ...string) (ports.CLIProcess, error) {
+						return nil, fmt.Errorf("%s proxy: %w", name, proxyErr)
+					}
+					return []application.SetupOption{application.WithAgentRoleRepository(roles), application.WithToolProxy(cli)}
+				}
+				params := executionWiringParams{
+					Repository: repo, StateStore: stateStore, CommandExecutor: executor, Logger: logger,
+					AgentRoleRepository: roleRepo, CLIExecutor: cliExecutor, ModeOptions: options("mode"),
+				}
+				if stage == "injected" {
+					params.InjectedOptions = options("injected")
+				}
+				setup, setupErr := assembleExecutionWiring(t.Context(), params)
+				require.NoError(t, setupErr)
+				t.Cleanup(setup.Cleanup)
+				_, runErr := setup.ExecService.RunWithWorkflowAndRunID(t.Context(), executionWiringAgentWorkflow("gemini"), nil, stage)
+				require.ErrorIs(t, runErr, proxyErr)
+				assert.ErrorContains(t, runErr, stage+" proxy")
+				assert.Equal(t, stage, selected)
+			})
+		}
 	})
 
 	t.Run("plugin operations publish execution events", func(t *testing.T) {

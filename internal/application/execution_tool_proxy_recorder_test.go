@@ -27,20 +27,18 @@ func (fakeToolProvider) CallTool(context.Context, string, map[string]any) (*port
 
 func (fakeToolProvider) Close(context.Context) error { return nil }
 
-// routerCapturingProvider satisfies ports.AgentProvider (via the nil embedded interface —
-// startToolProxyImpl only calls SetToolRouter on the openai_compatible path) and captures
-// the in-process router handed to it.
 type routerCapturingProvider struct {
 	ports.AgentProvider
 	captured ports.ToolRouter
 }
 
-func (p *routerCapturingProvider) SetToolRouter(r ports.ToolRouter) { p.captured = r }
+func (p *routerCapturingProvider) BindToolRouter(r ports.ToolRouter) ports.AgentProvider {
+	bound := *p
+	bound.captured = r
+	return &bound
+}
 
-// TestStartToolProxy_WiresRecorderAndRunIDIntoRouter verifies F106 FR-008: the in-process
-// HTTP ToolRouter created for openai_compatible is wired with the run's recorder and run id,
-// so tool.call/tool.result are captured with fidelity:"router" and correlated to the run.
-func TestStartToolProxy_WiresRecorderAndRunIDIntoRouter(t *testing.T) {
+func TestToolProxyPreservesRecorderAndRunIDOnBoundProvider(t *testing.T) {
 	rec := &fakeRecorder{}
 	proxy := tools.NewProxyService(
 		mocks.NewMockCLIExecutor(),
@@ -53,16 +51,21 @@ func TestStartToolProxy_WiresRecorderAndRunIDIntoRouter(t *testing.T) {
 	prov := &routerCapturingProvider{}
 	step := &workflow.Step{Name: "s", MCPProxy: &workflow.MCPProxyConfig{Enable: true, InterceptBuiltins: true}}
 
-	cleanup, err := startToolProxyImpl(
+	provider, cleanup, err := startToolProxyImpl(
 		context.Background(), proxy, mocks.NewMockLogger(), step, map[string]any{},
-		"openai_compatible", prov, rec, "run-D",
+		openAICompatibleProviderName, prov, rec, "run-D",
 	)
 	require.NoError(t, err)
-	defer func() { _ = cleanup() }()
+	require.NotNil(t, cleanup)
+	t.Cleanup(func() { assert.NoError(t, cleanup()) })
 
-	require.NotNil(t, prov.captured, "the router must be injected into the provider")
+	bound, ok := provider.(*routerCapturingProvider)
+	require.True(t, ok)
+	require.NotSame(t, prov, bound)
+	require.Nil(t, prov.captured)
+	require.NotNil(t, bound.captured, "the router must be injected into the provider")
 
-	_, err = prov.captured.CallTool(context.Background(), "ping", map[string]any{"x": 1})
+	_, err = bound.captured.CallTool(context.Background(), "ping", map[string]any{"x": 1})
 	require.NoError(t, err)
 
 	require.Len(t, rec.events, 2, "router must emit tool.call and tool.result")

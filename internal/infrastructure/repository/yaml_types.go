@@ -237,11 +237,9 @@ func (m *yamlMCPProxy) UnmarshalYAML(node *yaml.Node) error {
 			}
 		}
 		if len(unknownKeys) > 0 {
-			// Report all unknown keys in a single error message using the canonical error code
-			// constant (single source of truth per T002 — never hardcode the string literal).
-			return fmt.Errorf("%s: unknown field(s) in mcp_proxy: %s",
-				string(domerrors.ErrorCodeUserMCPProxyUnknownKey),
-				strings.Join(unknownKeys, ", "))
+			code := domerrors.ErrorCodeUserMCPProxyUnknownKey
+			message := fmt.Sprintf("%s: unknown field(s) in mcp_proxy: %s", code, strings.Join(unknownKeys, ", "))
+			return domerrors.NewUserError(code, message, nil, nil)
 		}
 	}
 

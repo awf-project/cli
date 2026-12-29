@@ -4,7 +4,9 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
+	"testing/synctest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -83,4 +85,27 @@ func TestAtomicWrite_ExistingDir(t *testing.T) {
 	got, err := os.ReadFile(target)
 	require.NoError(t, err)
 	assert.Equal(t, "second", string(got), "second write must overwrite the first")
+}
+
+func TestAtomicWrite_ConcurrentTargetsAtSameInstant(t *testing.T) {
+	dir := t.TempDir()
+	// Hold time fixed so every writer sees the same timestamp.
+	synctest.Test(t, func(t *testing.T) {
+		for i := range 16 {
+			go func() {
+				content := strconv.Itoa(i)
+				target := filepath.Join(dir, content)
+				if !assert.NoError(t, atomicWrite(target, []byte(content))) {
+					return
+				}
+				got, err := os.ReadFile(target)
+				assert.NoError(t, err)
+				assert.Equal(t, content, string(got))
+			}()
+		}
+		synctest.Wait()
+	})
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, entries, 16)
 }

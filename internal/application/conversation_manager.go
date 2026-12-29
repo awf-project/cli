@@ -294,20 +294,16 @@ func (m *ConversationManager) ExecuteConversation(
 	}
 	m.applySystemPrompt(step, composedPrompt, options)
 
-	// F099: Start MCP tool proxy for the conversation if configured. The proxy lives for
-	// the full lifetime of the multi-turn loop; cleanup runs after the loop exits.
-	// F106: the ConversationManager does not own a transcript recorder, so router-fidelity
-	// tool capture is not wired on this multi-turn path (single-turn agent steps cover the
-	// primary US3 case); pass a nil recorder so capture is a graceful no-op here.
-	proxyCleanup, proxyErr := startConversationToolProxy(ctx, m.toolProxy, m.logger, step, options, resolvedProvider, provider, nil, "")
+	// Keep the same router across turns, including standalone conversations without a recorder.
+	var recorder ports.Recorder
+	if rec, ok := ctx.Value(recorderCtxKey{}).(ports.Recorder); ok {
+		recorder = rec
+	}
+	provider, proxyCleanup, proxyErr := startConversationToolProxy(ctx, m.toolProxy, m.logger, step, options, resolvedProvider, provider, recorder, execCtx.WorkflowID)
 	if proxyErr != nil {
 		return nil, fmt.Errorf("step %s: %w", step.Name, proxyErr)
 	}
-	defer func() {
-		if cleanupErr := proxyCleanup(); cleanupErr != nil {
-			m.logger.Warn("tool proxy cleanup failed", "step", step.Name, "error", cleanupErr)
-		}
-	}()
+	defer cleanupToolProxy(m.logger, step.Name, proxyCleanup)
 
 	// Prefer a per-run, session-bound reader injected by the facade (context-scoped)
 	// over the static setup-time reader. The session reader routes interactive turns

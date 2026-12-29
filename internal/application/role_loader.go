@@ -2,6 +2,7 @@ package application
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -104,6 +105,12 @@ func BuildRoleSystemPrompt(
 	}
 	role, err := ResolveAgentRole(ctx, repo, roleRef, workflowDir)
 	if err != nil {
+		var missing *workflow.AgentRoleNotFoundError
+		if errors.As(err, &missing) {
+			return "", domainerrors.NewUserError(
+				domainerrors.ErrorCodeUserInputMissingRole, err.Error(), map[string]any{"role": roleRef}, err,
+			)
+		}
 		return "", err
 	}
 	if role == nil {

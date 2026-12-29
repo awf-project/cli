@@ -2,10 +2,11 @@ package builtins
 
 import (
 	"context"
+	"crypto/rand"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"time"
 
 	"github.com/awf-project/cli/internal/domain/ports"
 )
@@ -69,19 +70,25 @@ func (p *Provider) writeHandler(_ context.Context, args map[string]any) (*ports.
 }
 
 // atomicWrite writes data to path using a temp file + rename to prevent partial writes.
-// The temp file uses PID+timestamp to avoid collisions from concurrent calls.
+// Reserve a unique file even when concurrent writers share a directory and clock tick.
 // Parent directories are created automatically (0755) when they do not exist.
 func atomicWrite(path string, data []byte) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil { //nolint:gosec // G301: 0755 is standard for directories; write access is controlled by rootDir guard in resolvePath
 		return err
 	}
-	tmp := filepath.Join(dir, fmt.Sprintf(".awf_write_%d_%d.tmp", os.Getpid(), time.Now().UnixNano()))
-
-	if err := os.WriteFile(tmp, data, 0o644); err != nil { //nolint:gosec // G306: 0644 is standard for user-created files; temp file is renamed atomically
+	tmp := filepath.Join(dir, ".awf_write_"+rand.Text()+".tmp")
+	file, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644) //nolint:gosec // Preserve the destination's creation mode subject to umask.
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
+	_, writeErr := file.Write(data)
+	closeErr := file.Close()
+	if err = errors.Join(writeErr, closeErr); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err = os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
