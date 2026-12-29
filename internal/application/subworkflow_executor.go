@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/awf-project/cli/internal/domain/ports"
+	"github.com/awf-project/cli/internal/domain/transcript"
 	"github.com/awf-project/cli/internal/domain/workflow"
 )
 
@@ -39,18 +40,28 @@ func SplitCallWorkflowName(name string) (packName, workflowName string) {
 	return "", name
 }
 
+func (s *ExecutionService) recordFailedCall(
+	parentCtx context.Context,
+	step *workflow.Step,
+	execCtx *workflow.ExecutionContext,
+	state *workflow.StepState,
+) {
+	state.Status = workflow.StatusFailed
+	execCtx.SetStepState(step.Name, *state)
+	s.emitTranscriptStep(parentCtx, execCtx, step, transcript.EventTypeStepCompleted)
+}
+
 func (s *ExecutionService) finalizeFailedCall(
-	ctx context.Context,
+	parentCtx, hookCtx context.Context,
 	step *workflow.Step,
 	execCtx *workflow.ExecutionContext,
 	state *workflow.StepState,
 	failureErr error,
 ) (string, error) {
-	state.Status = workflow.StatusFailed
-	execCtx.SetStepState(step.Name, *state)
+	s.recordFailedCall(parentCtx, step, execCtx, state)
 
 	intCtx := s.buildInterpolationContext(execCtx)
-	if hookErr := s.hookExecutor.ExecuteHooks(ctx, step.Hooks.Post, intCtx, false); hookErr != nil {
+	if hookErr := s.hookExecutor.ExecuteHooks(hookCtx, step.Hooks.Post, intCtx, false); hookErr != nil {
 		s.logger.Warn("post-hook failed", "step", step.Name, "error", hookErr)
 	}
 
@@ -144,7 +155,7 @@ func (s *ExecutionService) executeCallWorkflowStep(
 				CompletedAt: time.Now(),
 				Attempt:     1,
 			}
-			return s.finalizeFailedCall(ctx, step, execCtx, &state, failureErr)
+			return s.finalizeFailedCall(ctx, ctx, step, execCtx, &state, failureErr)
 		}
 	}
 
@@ -235,11 +246,11 @@ func (s *ExecutionService) executeCallWorkflowStep(
 	// Handle execution error
 	if execErr != nil {
 		result.Error = execErr
+		state.Error = execErr.Error()
 
 		// Check if parent context was cancelled (workflow-level cancellation)
 		if ctx.Err() != nil && (errors.Is(execErr, context.Canceled) || errors.Is(execErr, context.DeadlineExceeded)) {
 			state.Status = workflow.StatusFailed
-			state.Error = execErr.Error()
 			execCtx.SetStepState(step.Name, state)
 			return "", fmt.Errorf("step %s: %w", step.Name, execErr)
 		}
@@ -247,13 +258,10 @@ func (s *ExecutionService) executeCallWorkflowStep(
 		// Circular and max nesting errors are fatal - they must propagate immediately
 		// without going to on_failure, as they indicate a structural problem
 		if errors.Is(execErr, ErrCircularWorkflowCall) || errors.Is(execErr, ErrMaxNestingExceeded) {
-			state.Status = workflow.StatusFailed
-			state.Error = execErr.Error()
-			execCtx.SetStepState(step.Name, state)
+			s.recordFailedCall(ctx, step, execCtx, &state)
 			return "", execErr
 		}
 
-		state.Error = execErr.Error()
 		failureErr = fmt.Errorf("step %s: sub-workflow %s failed: %w", step.Name, config.Workflow, execErr)
 	}
 
@@ -264,7 +272,7 @@ func (s *ExecutionService) executeCallWorkflowStep(
 	}
 
 	if failureErr != nil {
-		return s.finalizeFailedCall(subCtx, step, execCtx, &state, failureErr)
+		return s.finalizeFailedCall(ctx, subCtx, step, execCtx, &state, failureErr)
 	}
 
 	// Success

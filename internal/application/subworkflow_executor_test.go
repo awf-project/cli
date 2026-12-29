@@ -2273,8 +2273,9 @@ func TestExecuteCallWorkflowStep_ParallelPackContextsAreIsolated(t *testing.T) {
 }
 
 type subworkflowTranscriptRecorder struct {
-	mu     sync.Mutex
-	events []transcript.ExchangeEvent
+	mu         sync.Mutex
+	events     []transcript.ExchangeEvent
+	closeCount int
 }
 
 func (r *subworkflowTranscriptRecorder) Record(_ context.Context, event transcript.ExchangeEvent) error {
@@ -2289,7 +2290,18 @@ func (r *subworkflowTranscriptRecorder) Subscribe() (<-chan transcript.ExchangeE
 	return ch, func() { close(ch) }
 }
 
-func (r *subworkflowTranscriptRecorder) Close() error { return nil }
+func (r *subworkflowTranscriptRecorder) Close() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.closeCount++
+	return nil
+}
+
+func (r *subworkflowTranscriptRecorder) CloseCount() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.closeCount
+}
 
 func (r *subworkflowTranscriptRecorder) Events() []transcript.ExchangeEvent {
 	r.mu.Lock()
@@ -2299,17 +2311,198 @@ func (r *subworkflowTranscriptRecorder) Events() []transcript.ExchangeEvent {
 	return events
 }
 
+func assertSubworkflowCallPair(t *testing.T, events []transcript.ExchangeEvent, runID, parentRunID string) (string, *transcript.StepPayload) {
+	t.Helper()
+	var started, completed []*transcript.ExchangeEvent
+	for i := range events {
+		event := &events[i]
+		assert.Equal(t, runID, event.RunID)
+		assert.Equal(t, parentRunID, event.ParentRunID)
+		if event.Type == transcript.EventTypeStepCallWorkflowStarted {
+			started = append(started, event)
+		}
+		if event.Type == transcript.EventTypeStepCallWorkflowCompleted {
+			completed = append(completed, event)
+		}
+	}
+	require.Len(t, started, 1)
+	require.Len(t, completed, 1)
+	assert.Equal(t, "call", started[0].Path)
+	assert.Equal(t, "call", completed[0].Path)
+	childRunID := started[0].ChildRunID
+	require.NotEmpty(t, childRunID)
+	assert.NotEqual(t, runID, childRunID)
+	assert.Equal(t, childRunID, completed[0].ChildRunID)
+	payload, ok := completed[0].Payload.(*transcript.StepPayload)
+	require.True(t, ok)
+	require.NotNil(t, payload)
+	return childRunID, payload
+}
+
+func assertChildTranscriptLineage(t *testing.T, parentRunID string, parent, child *subworkflowTranscriptRecorder) *transcript.StepPayload {
+	t.Helper()
+	childRunID, payload := assertSubworkflowCallPair(t, parent.Events(), parentRunID, "")
+	childEvents := child.Events()
+	var sawStarted, sawCompleted bool
+	for i := range childEvents {
+		event := &childEvents[i]
+		assert.Equal(t, childRunID, event.RunID)
+		assert.Equal(t, parentRunID, event.ParentRunID)
+		sawStarted = sawStarted || event.Type == transcript.EventTypeStepStarted
+		sawCompleted = sawCompleted || event.Type == transcript.EventTypeStepCompleted
+	}
+	assert.True(t, sawStarted)
+	assert.True(t, sawCompleted)
+	return payload
+}
+
+func assertSubworkflowStepCompletion(t *testing.T, events []transcript.ExchangeEvent, path string, status workflow.ExecutionStatus, wantError string) {
+	t.Helper()
+	var matches []*transcript.ExchangeEvent
+	for i := range events {
+		event := &events[i]
+		if event.Type == transcript.EventTypeStepCompleted && event.Path == path {
+			matches = append(matches, event)
+		}
+	}
+	require.Len(t, matches, 1, "step.completed at %s", path)
+	payload, ok := matches[0].Payload.(*transcript.StepPayload)
+	require.True(t, ok)
+	require.NotNil(t, payload)
+	assert.Equal(t, path, payload.Name)
+	assert.Equal(t, string(status), payload.Status)
+	assert.Equal(t, wantError, payload.Error)
+}
+
+func TestExecuteCallWorkflowStep_ClosesChildRecorderAcrossTerminalOutcomes(t *testing.T) {
+	const parentRunID = "parent-run"
+	for _, tc := range []struct {
+		name      string
+		child     *workflow.Workflow
+		result    *ports.CommandResult
+		status    workflow.ExecutionStatus
+		callError string
+		runError  string
+	}{
+		{
+			name:   "success",
+			child:  commandWorkflowFixture("child", "echo child"),
+			result: &ports.CommandResult{Stdout: "child output"},
+			status: workflow.StatusCompleted,
+		},
+		{
+			name: "failure",
+			child: &workflow.Workflow{
+				Name:    "failing-child",
+				Initial: "fail",
+				Steps: map[string]*workflow.Step{
+					"fail": {Name: "fail", Type: workflow.StepTypeCommand, Command: "exit 1", OnSuccess: "done"},
+					"done": {Name: "done", Type: workflow.StepTypeTerminal},
+				},
+			},
+			result:    &ports.CommandResult{ExitCode: 1, Stderr: "child execution sentinel"},
+			status:    workflow.StatusFailed,
+			callError: "step fail: child execution sentinel",
+			runError:  "step call: sub-workflow failing-child failed: step fail: child execution sentinel",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := callWorkflowFixture("parent", tc.child.Name, "done")
+			step := tc.child.Steps[tc.child.Initial]
+			execSvc, _ := NewTestHarness(t).
+				WithWorkflow(parent.Name, parent).
+				WithWorkflow(tc.child.Name, tc.child).
+				WithCommandResult(step.Command, tc.result).
+				Build()
+			parentRecorder := &subworkflowTranscriptRecorder{}
+			var childRecorders []*subworkflowTranscriptRecorder
+			execSvc.SetRecorder(parentRecorder)
+			execSvc.SetRecorderFactory(func(path string) (ports.Recorder, error) {
+				recorder := &subworkflowTranscriptRecorder{}
+				childRecorders = append(childRecorders, recorder)
+				return recorder, nil
+			})
+
+			execCtx, err := execSvc.RunWithWorkflowAndRunID(context.Background(), parent, nil, parentRunID)
+			require.NotNil(t, execCtx)
+			assert.Equal(t, tc.status, execCtx.Status)
+			if tc.runError == "" {
+				require.NoError(t, err)
+				assert.Equal(t, "done", execCtx.CurrentStep)
+			} else {
+				require.EqualError(t, err, tc.runError)
+			}
+			call, ok := execCtx.GetStepState("call")
+			require.True(t, ok)
+			assert.Equal(t, tc.status, call.Status)
+			assert.Equal(t, tc.callError, call.Error)
+
+			require.Len(t, childRecorders, 1)
+			childRecorder := childRecorders[0]
+			assert.NotSame(t, parentRecorder, childRecorder)
+			assert.Equal(t, 1, childRecorder.CloseCount())
+			assert.Zero(t, parentRecorder.CloseCount())
+			completed := assertChildTranscriptLineage(t, parentRunID, parentRecorder, childRecorder)
+			assert.Equal(t, "call", completed.Name)
+			assert.Equal(t, tc.callError, completed.Error)
+
+			if tc.status == workflow.StatusFailed {
+				assertSubworkflowStepCompletion(t, parentRecorder.Events(), "call", tc.status, tc.callError)
+			}
+			assertSubworkflowStepCompletion(t, childRecorder.Events(), step.Name, tc.status, tc.result.Stderr)
+		})
+	}
+}
+
+func assertFatalSubworkflowChain(t *testing.T, execSvc *application.ExecutionService, root *workflow.Workflow, depth int, wantErr error) {
+	t.Helper()
+	const rootID = "parent-run"
+	rootRecorder := &subworkflowTranscriptRecorder{}
+	children := make(map[string]*subworkflowTranscriptRecorder)
+	execSvc.SetRecorder(rootRecorder)
+	execSvc.SetRecorderFactory(func(path string) (ports.Recorder, error) {
+		name := filepath.Base(path)
+		require.NotContains(t, children, name)
+		recorder := &subworkflowTranscriptRecorder{}
+		children[name] = recorder
+		return recorder, nil
+	})
+
+	execCtx, err := execSvc.RunWithWorkflowAndRunID(t.Context(), root, nil, rootID)
+	require.ErrorIs(t, err, wantErr)
+	require.NotNil(t, execCtx)
+	assert.Equal(t, workflow.StatusFailed, execCtx.Status)
+	assert.Zero(t, rootRecorder.CloseCount())
+	require.Len(t, children, depth, "a rejected call must not create another child recorder")
+
+	parentID, runID := "", rootID
+	recorder := rootRecorder
+	for range depth {
+		events := recorder.Events()
+		childID, completed := assertSubworkflowCallPair(t, events, runID, parentID)
+		assert.Equal(t, err.Error(), completed.Error)
+		assertSubworkflowStepCompletion(t, events, "call", workflow.StatusFailed, err.Error())
+		name := childID + ".jsonl"
+		recorder = children[name]
+		require.NotNil(t, recorder)
+		delete(children, name)
+		assert.Equal(t, 1, recorder.CloseCount())
+		parentID, runID = runID, childID
+	}
+	events := recorder.Events()
+	for i := range events {
+		assert.NotEqual(t, transcript.EventTypeStepCallWorkflowStarted, events[i].Type)
+		assert.NotEqual(t, transcript.EventTypeStepCallWorkflowCompleted, events[i].Type)
+	}
+}
+
 func TestExecuteCallWorkflowStep_NestedCallsPreserveLineageGuards(t *testing.T) {
 	t.Run("circular call preserves sentinel", func(t *testing.T) {
 		wf := callWorkflowFixture("circular", "circular", "done")
+		wf.Steps["call"].OnFailure = "done"
 		execSvc, _ := NewTestHarness(t).WithWorkflow("circular", wf).Build()
 
-		execCtx, err := execSvc.RunWithWorkflowAndRunID(context.Background(), wf, nil, "circular-parent-run")
-
-		require.Error(t, err)
-		require.NotNil(t, execCtx)
-		assert.Equal(t, workflow.StatusFailed, execCtx.Status)
-		assert.ErrorIs(t, err, application.ErrCircularWorkflowCall)
+		assertFatalSubworkflowChain(t, execSvc, wf, 1, application.ErrCircularWorkflowCall)
 	})
 
 	t.Run("maximum nesting preserves sentinel", func(t *testing.T) {
@@ -2319,6 +2512,7 @@ func TestExecuteCallWorkflowStep_NestedCallsPreserveLineageGuards(t *testing.T) 
 			name := fmt.Sprintf("depth-%d", depth)
 			next := fmt.Sprintf("depth-%d", depth+1)
 			wf := callWorkflowFixture(name, next, "done")
+			wf.Steps["call"].OnFailure = "done"
 			if depth == 0 {
 				root = wf
 			}
@@ -2327,12 +2521,7 @@ func TestExecuteCallWorkflowStep_NestedCallsPreserveLineageGuards(t *testing.T) 
 		harness.WithWorkflow(fmt.Sprintf("depth-%d", workflow.MaxCallStackDepth+1), commandWorkflowFixture("leaf", "echo unreachable"))
 		execSvc, _ := harness.Build()
 
-		execCtx, err := execSvc.RunWithWorkflowAndRunID(context.Background(), root, nil, "depth-parent-run")
-
-		require.Error(t, err)
-		require.NotNil(t, execCtx)
-		assert.Equal(t, workflow.StatusFailed, execCtx.Status)
-		assert.ErrorIs(t, err, application.ErrMaxNestingExceeded)
+		assertFatalSubworkflowChain(t, execSvc, root, workflow.MaxCallStackDepth, application.ErrMaxNestingExceeded)
 	})
 
 	t.Run("child transcript preserves parent lineage", func(t *testing.T) {
@@ -2352,31 +2541,7 @@ func TestExecuteCallWorkflowStep_NestedCallsPreserveLineageGuards(t *testing.T) 
 
 		require.NoError(t, err)
 		assert.Equal(t, parentRunID, execCtx.WorkflowID)
-		parentEvents := parentRecorder.Events()
-		var childRunID, completedChildRunID string
-		for _, event := range parentEvents {
-			if event.Type == transcript.EventTypeStepCallWorkflowStarted {
-				childRunID = event.ChildRunID
-			}
-			if event.Type == transcript.EventTypeStepCallWorkflowCompleted {
-				completedChildRunID = event.ChildRunID
-			}
-		}
-		require.NotEmpty(t, childRunID)
-		require.NotEmpty(t, completedChildRunID)
-		assert.Equal(t, childRunID, completedChildRunID)
-		assert.NotEqual(t, parentRunID, childRunID)
-
-		childEvents := childRecorder.Events()
-		var sawStarted, sawCompleted bool
-		for _, event := range childEvents {
-			assert.Equal(t, childRunID, event.RunID)
-			assert.Equal(t, parentRunID, event.ParentRunID)
-			sawStarted = sawStarted || event.Type == transcript.EventTypeStepStarted
-			sawCompleted = sawCompleted || event.Type == transcript.EventTypeStepCompleted
-		}
-		assert.True(t, sawStarted)
-		assert.True(t, sawCompleted)
+		assertChildTranscriptLineage(t, parentRunID, parentRecorder, childRecorder)
 	})
 }
 
