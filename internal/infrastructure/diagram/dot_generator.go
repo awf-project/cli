@@ -289,7 +289,7 @@ func (g *Generator) generateParallelSubgraph(step *workflow.Step, wf *workflow.W
 	var sb strings.Builder
 
 	// Create subgraph cluster for branches
-	fmt.Fprintf(&sb, "    subgraph cluster_%s {\n", escapeDOTID(step.Name))
+	fmt.Fprintf(&sb, "    subgraph %s {\n", escapeDOTID("cluster_"+step.Name))
 	fmt.Fprintf(&sb, "        label=%q;\n", step.Name+" branches")
 	sb.WriteString("        style=dashed;\n")
 
