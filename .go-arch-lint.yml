@@ -304,6 +304,12 @@ components:
   plugin-notifier-contract:
     in: plugins/notifier/contract
 
+  plugin-sql:
+    in: plugins/sql
+
+  plugin-sql-contract:
+    in: plugins/sql/contract
+
   plugin-tracker:
     in: plugins/tracker
 
@@ -665,6 +671,17 @@ deps:
       - go-stdlib
 
   plugin-notifier-contract:
+    canUse:
+      - go-stdlib
+
+  plugin-sql:
+    mayDependOn:
+      - pkg-plugin-sdk
+      - plugin-sql-contract
+    canUse:
+      - go-stdlib
+
+  plugin-sql-contract:
     canUse:
       - go-stdlib
 
