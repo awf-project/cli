@@ -1,0 +1,71 @@
+name: github-webhook-handler
+version: "1.0.0"
+
+inputs:
+  - name: payload
+    type: string
+    required: true
+  - name: signature
+    type: string
+    required: true
+  - name: event
+    type: string
+    required: true
+
+states:
+  initial: verify
+
+  verify:
+    type: operation
+    operation: webhook.verify
+    inputs:
+      payload: "{{.inputs.payload}}"
+      signature: "{{.inputs.signature}}"
+      algorithm: sha256
+      prefix: "sha256="
+      secret: "{{.env.GITHUB_WEBHOOK_SECRET}}"
+    transitions:
+      - when: "states.verify.Response.valid == true"
+        goto: parse
+      - goto: error
+    on_failure: error
+
+  parse:
+    type: operation
+    operation: webhook.parse
+    inputs:
+      payload: "{{.inputs.payload}}"
+      content_type: application/json
+    on_success: event_type
+    on_failure: error
+
+  event_type:
+    type: operation
+    operation: webhook.event_type
+    inputs:
+      provider: github
+      headers:
+        X-GitHub-Event: "{{.inputs.event}}"
+    transitions:
+      - when: 'states.event_type.Response.event_type == "pull_request"'
+        goto: pull_request
+      - when: 'states.event_type.Response.event_type == "issues"'
+        goto: issues
+      - goto: ignored
+    on_failure: error
+
+  pull_request:
+    type: terminal
+    status: success
+
+  issues:
+    type: terminal
+    status: success
+
+  ignored:
+    type: terminal
+    status: success
+
+  error:
+    type: terminal
+    status: failure

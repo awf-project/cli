@@ -1,0 +1,40 @@
+name: register-github-webhook
+version: "1.0.0"
+
+inputs:
+  - name: repository
+    type: string
+    required: true
+
+states:
+  initial: build_url
+
+  build_url:
+    type: operation
+    operation: webhook.build_awf_url
+    inputs:
+      base_url: "{{.env.AWF_BASE_URL}}"
+      scope: local
+      workflow: github-webhook-handler
+    on_success: register
+    on_failure: error
+
+  register:
+    type: operation
+    operation: webhook.register
+    inputs:
+      provider: github
+      repository: "{{.inputs.repository}}"
+      target_url: "{{.states.build_url.Response.url}}"
+      events: [pull_request, issues]
+      secret: "{{.env.GITHUB_WEBHOOK_SECRET}}"
+    on_success: done
+    on_failure: error
+
+  done:
+    type: terminal
+    status: success
+
+  error:
+    type: terminal
+    status: failure

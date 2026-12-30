@@ -16,6 +16,7 @@ import (
 	"github.com/awf-project/cli/internal/domain/pluginmodel"
 	"github.com/awf-project/cli/internal/domain/ports"
 	"github.com/awf-project/cli/pkg/plugin/sdk"
+	"github.com/awf-project/cli/plugins/webhook"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -24,6 +25,10 @@ import (
 
 func TestMain(m *testing.M) {
 	if os.Getenv("AWF_PLUGIN") == "awf-plugin-v1" {
+		if path := os.Getenv(hookRecordEnv); path != "" && filepath.Base(os.Args[0]) == "awf-plugin-webhook" {
+			sdk.Serve(webhook.NewWebhookPluginWithHTTPDoer(hookRecorder{path: path}))
+			return
+		}
 		if dir := os.Getenv(probeDirEnv); dir != "" {
 			sdk.Serve(&lifecycleProbe{
 				BasePlugin: sdk.BasePlugin{PluginName: probeName, PluginVersion: probeVersion},

@@ -24,18 +24,21 @@ import (
 func TestOfficialPluginSourcesHaveOneAuthoritativeLocation(t *testing.T) {
 	repoRoot := getRepoRoot(t)
 
-	for _, path := range []string{"plugins/docker", "plugins/eval", "plugins/github", "plugins/http", "plugins/notify", "plugins/notifier"} {
+	for _, path := range []string{"plugins/docker", "plugins/eval", "plugins/webhook", "plugins/github", "plugins/http", "plugins/notify", "plugins/notifier"} {
 		info, err := os.Stat(filepath.Join(repoRoot, path))
 		require.NoError(t, err)
 		assert.True(t, info.IsDir(), path)
 	}
 
-	for _, path := range []string{"plugins/docker", "plugins/eval", "plugins/github", "plugins/http", "plugins/notify"} {
+	for _, path := range []string{"plugins/docker", "plugins/eval", "plugins/webhook", "plugins/github", "plugins/http", "plugins/notify"} {
 		assertPackageSource(t, filepath.Join(repoRoot, path))
 	}
 	for _, path := range []string{
 		"plugins/eval/cmd/main.go",
 		"plugins/eval/plugin.go",
+		"plugins/webhook/cmd/main.go",
+		"plugins/webhook/plugin.go",
+		"plugins/webhook/plugin.yaml",
 		"plugins/notifier/main.go",
 		"plugins/notifier/plugin.go",
 		"plugins/notifier/plugin.yaml",
@@ -47,11 +50,12 @@ func TestOfficialPluginSourcesHaveOneAuthoritativeLocation(t *testing.T) {
 		assert.False(t, info.IsDir(), "%s must be a file", path)
 	}
 
-	for _, path := range []string{"plugins/eval/main.go", "internal/infrastructure/eval", "internal/infrastructure/github", "internal/infrastructure/http", "internal/infrastructure/notify", "internal/infrastructure/notifier"} {
+	for _, path := range []string{"plugins/eval/main.go", "plugins/webhook/main.go", "internal/infrastructure/webhook", "internal/infrastructure/eval", "internal/infrastructure/github", "internal/infrastructure/http", "internal/infrastructure/notify", "internal/infrastructure/notifier"} {
 		_, err := os.Stat(filepath.Join(repoRoot, path))
 		assert.ErrorIs(t, err, os.ErrNotExist, path)
 	}
 	assertNoLegacyPluginSources(t, filepath.Join(repoRoot, "examples/plugins/awf-plugin-eval"))
+	assertNoLegacyPluginSources(t, filepath.Join(repoRoot, "examples/plugins/awf-plugin-webhook"))
 	assertNoLegacyPluginSources(t, filepath.Join(repoRoot, "examples/plugins/awf-plugin-notifier"))
 
 	for _, name := range []string{"tracker-jira", "tracker-linear"} {
@@ -67,19 +71,23 @@ func TestOfficialPluginSourcesHaveOneAuthoritativeLocation(t *testing.T) {
 	}
 
 	assertEvalPluginDiscovery(t, repoRoot)
+	manager := discoverOfficialPlugin(t, repoRoot, "webhook")
+	operation, found := manager.GetOperation("webhook.verify")
+	require.True(t, found)
+	assert.Contains(t, operation.Inputs, "signature")
 }
 
-func assertEvalPluginDiscovery(t *testing.T, repoRoot string) {
+func discoverOfficialPlugin(t *testing.T, repoRoot, name string) *pluginmgr.RPCPluginManager {
 	t.Helper()
 
 	root := t.TempDir()
-	dir := filepath.Join(root, "eval")
+	dir := filepath.Join(root, name)
 	require.NoError(t, os.Mkdir(dir, 0o700))
-	build := exec.CommandContext(t.Context(), "go", "build", "-o", pluginmgr.PluginBinaryPath(dir), "./plugins/eval/cmd")
+	build := exec.CommandContext(t.Context(), "go", "build", "-o", pluginmgr.PluginBinaryPath(dir), "./plugins/"+name+"/cmd")
 	build.Dir = repoRoot
 	output, err := build.CombinedOutput()
 	require.NoError(t, err, "%s", output)
-	manifest, err := os.ReadFile(filepath.Join(repoRoot, "plugins/eval", pluginmgr.ManifestFileName))
+	manifest, err := os.ReadFile(filepath.Join(repoRoot, "plugins", name, pluginmgr.ManifestFileName))
 	require.NoError(t, err)
 	//nolint:gosec // The destination is a fixed manifest filename under t.TempDir().
 	require.NoError(t, os.WriteFile(filepath.Join(dir, pluginmgr.ManifestFileName), manifest, 0o600))
@@ -91,7 +99,14 @@ func assertEvalPluginDiscovery(t *testing.T, repoRoot string) {
 	plugins, err := manager.Discover(t.Context())
 	require.NoError(t, err)
 	require.Len(t, plugins, 1)
-	require.NoError(t, manager.Init(t.Context(), "eval", nil))
+	require.NoError(t, manager.Init(t.Context(), name, nil))
+	return manager
+}
+
+func assertEvalPluginDiscovery(t *testing.T, repoRoot string) {
+	t.Helper()
+
+	manager := discoverOfficialPlugin(t, repoRoot, "eval")
 
 	operation, found := manager.GetOperation("eval.similarity")
 	require.True(t, found)
@@ -215,6 +230,8 @@ func isLegacyPluginImport(importPath string) bool {
 	for _, prefix := range []string{
 		"github.com/awf-project/cli/internal/infrastructure/eval",
 		"github.com/awf-project/cli/examples/plugins/awf-plugin-eval",
+		"github.com/awf-project/cli/internal/infrastructure/webhook",
+		"github.com/awf-project/cli/examples/plugins/awf-plugin-webhook",
 		"github.com/awf-project/cli/internal/infrastructure/github",
 		"github.com/awf-project/cli/internal/infrastructure/http",
 		"github.com/awf-project/cli/internal/infrastructure/notify",
