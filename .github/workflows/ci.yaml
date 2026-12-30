@@ -36,3 +36,6 @@ jobs:
 
       - name: Run Eval terminal integration
         run: go test -tags=integration -count=1 ./tests/integration/tui -run '^TestTUICommand_EvalUsesConfiguredModelOnlyWhenAuthorized$'
+
+      - name: Run Filesystem plugin integration
+        run: go test -tags=integration -count=1 ./tests/integration -run '^TestWorkflowFilesystem'
