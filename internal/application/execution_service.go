@@ -9,6 +9,8 @@ import (
 	"math"
 	"os"
 	"os/user"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -3563,20 +3565,103 @@ func (s *ExecutionService) resolveOperationValue(value any, intCtx *interpolatio
 
 // serializeOperationOutputs converts operation outputs to a string for step state.
 func (s *ExecutionService) serializeOperationOutputs(outputs map[string]any) string {
-	if len(outputs) == 0 {
-		return ""
-	}
-	// Simple key=value format for now
 	var result strings.Builder
-	first := true
-	for k, v := range outputs {
-		if !first {
-			result.WriteString("\n")
+	for i, key := range slices.Sorted(maps.Keys(outputs)) {
+		if i > 0 {
+			result.WriteByte('\n')
 		}
-		fmt.Fprintf(&result, "%s=%v", k, v)
-		first = false
+		result.WriteString(key)
+		result.WriteByte('=')
+		writeOperationValue(&result, reflect.ValueOf(outputs[key]), false)
 	}
 	return result.String()
+}
+
+// Only composite entries escape control characters. Standalone strings retain
+// their original text for consumers of the legacy key=value format.
+var operationTextEscapes = strings.NewReplacer("\\", "\\\\", "\r", "\\r", "\n", "\\n", "\t", "\\t")
+
+func writeOperationValue(out *strings.Builder, value reflect.Value, nested bool) {
+	for value.Kind() == reflect.Interface || value.Kind() == reflect.Pointer {
+		value = value.Elem()
+	}
+
+	switch value.Kind() {
+	case reflect.Invalid:
+		out.WriteString("<nil>")
+	case reflect.Map, reflect.Struct:
+		writeOperationFields(out, value)
+	case reflect.Array, reflect.Slice:
+		out.WriteByte('[')
+		for i := range value.Len() {
+			if i > 0 {
+				out.WriteByte(' ')
+			}
+			writeOperationValue(out, value.Index(i), true)
+		}
+		out.WriteByte(']')
+	case reflect.String:
+		text := value.String()
+		if nested {
+			text = operationTextEscapes.Replace(text)
+		}
+		out.WriteString(text)
+	default:
+		fmt.Fprintf(out, "%v", value.Interface())
+	}
+}
+
+// Maps and exported struct fields share the same ordering and text format.
+func writeOperationFields(out *strings.Builder, value reflect.Value) {
+	type entry struct {
+		name string
+		text string
+	}
+	var fields []entry
+	addField := func(name string, field reflect.Value) {
+		var text strings.Builder
+		writeOperationValue(&text, field, true)
+		fields = append(fields, entry{name: name, text: text.String()})
+	}
+
+	if value.Kind() == reflect.Map {
+		iter := value.MapRange()
+		for iter.Next() {
+			key := iter.Key()
+			name := key.String()
+			if key.Kind() != reflect.String {
+				name = fmt.Sprint(key.Interface())
+			}
+			addField(name, iter.Value())
+		}
+	} else {
+		for i := range value.NumField() {
+			field := value.Type().Field(i)
+			if field.IsExported() {
+				addField(field.Name, value.Field(i))
+			}
+		}
+	}
+
+	// Distinct keys can share a name (e.g. 1 and "1"). Retain both and
+	// break ties by rendered value so map iteration cannot affect the text.
+	slices.SortFunc(fields, func(a, b entry) int {
+		if order := strings.Compare(a.name, b.name); order != 0 {
+			return order
+		}
+		return strings.Compare(a.text, b.text)
+	})
+
+	out.WriteString("map[")
+	for i, field := range fields {
+		if i > 0 {
+			out.WriteByte(' ')
+		}
+		out.WriteString(operationTextEscapes.Replace(field.name))
+		out.WriteByte(':')
+		out.WriteString(field.text)
+	}
+	out.WriteByte(']')
 }
 
 // classifyErrorType categorizes errors into types matching CLI exit code taxonomy.

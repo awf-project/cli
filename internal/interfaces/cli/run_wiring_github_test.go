@@ -12,7 +12,10 @@ package cli_test
 import (
 	"bytes"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/awf-project/cli/internal/interfaces/cli"
@@ -61,6 +64,7 @@ states:
 func TestRunCommand_WiresGitHubClientToProvider(t *testing.T) {
 	// GIVEN: A workflow with github operation
 	tmpDir := setupTestDir(t)
+	calls := installWiringGH(t, tmpDir)
 
 	// Create storage directories
 	_ = os.MkdirAll(filepath.Join(tmpDir, ".awf", "states"), 0o755)
@@ -91,6 +95,8 @@ states:
 	cmd.SetArgs([]string{"--storage=" + tmpDir, "run", "client-test"})
 
 	err := cmd.Execute()
+	require.Error(t, err)
+	assertWiringCreate(t, calls, "pr", out.String())
 	// THEN: Client is properly wired to provider (no nil pointer panics)
 	if err != nil {
 		errMsg := err.Error()
@@ -256,15 +262,74 @@ states:
 	}
 }
 
+func installWiringGH(t *testing.T, root string) string {
+	t.Helper()
+	calls := filepath.Join(root, "calls")
+	require.NoError(t, os.Mkdir(calls, 0o700))
+	t.Setenv("GH_CALLS", calls)
+	t.Setenv("HOME", root)
+	t.Setenv("XDG_DATA_HOME", filepath.Join(root, "data"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(root, "config"))
+	t.Setenv("GH_CONFIG_DIR", filepath.Join(root, "gh-config"))
+	t.Setenv("AWF_PLUGINS_PATH", "")
+	for _, key := range []string{"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"} {
+		t.Setenv(key, "")
+	}
+	t.Setenv("OTEL_SDK_DISABLED", "true")
+	t.Setenv("GH_HOST", "")
+	t.Setenv("XDG_STATE_HOME", filepath.Join(root, "state"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(root, "cache"))
+	bin := filepath.Join(root, "bin")
+	require.NoError(t, os.Mkdir(bin, 0o700))
+	t.Setenv("PATH", bin)
+	const script = `#!/bin/sh
+set -eu
+printf '%s\0' "$@" > "$GH_CALLS/$$"
+case "$1:$2:$3" in
+ issue:edit:1|issue:edit:2) exit 0 ;;
+ issue:create:*) echo 'authentication required' >&2; exit 1 ;;
+ pr:create:*) echo 'permission denied' >&2; exit 1 ;;
+ *) exit 64 ;;
+esac
+`
+	path := filepath.Join(bin, "gh")
+	require.NoError(t, os.WriteFile(path+".tmp", []byte(script), 0o700))
+	require.NoError(t, os.Rename(path+".tmp", path))
+	found, err := exec.LookPath("gh")
+	require.NoError(t, err)
+	require.Equal(t, path, found)
+	return calls
+}
+
+func assertWiringCreate(t *testing.T, calls, kind, output string) {
+	t.Helper()
+	records, err := os.ReadDir(calls)
+	require.NoError(t, err)
+	require.Len(t, records, 1)
+	raw, err := os.ReadFile(filepath.Join(calls, records[0].Name()))
+	require.NoError(t, err)
+	args := strings.Split(string(raw), "\x00")
+	require.Empty(t, args[len(args)-1])
+	args = args[:len(args)-1]
+	require.GreaterOrEqual(t, len(args), 2)
+	assert.Equal(t, []string{kind, "create"}, args[:2])
+	assert.Contains(t, output, "gh "+kind+" create")
+	if kind == "issue" {
+		assert.Contains(t, output, "authentication required")
+	} else {
+		assert.Contains(t, output, "permission denied")
+	}
+	require.Equal(t, 1, strings.Count(string(raw), "--body\x00"))
+	body := slices.Index(args, "--body")
+	require.GreaterOrEqual(t, body, 0)
+	require.Less(t, body+1, len(args))
+	assert.Equal(t, "", args[body+1])
+}
+
 func TestRunCommand_BatchOperationWiring(t *testing.T) {
-	// GIVEN: A workflow using github batch operation
-	tmpDir := setupTestDir(t)
-
-	// Create storage directories
-	_ = os.MkdirAll(filepath.Join(tmpDir, ".awf", "states"), 0o755)
-	_ = os.MkdirAll(filepath.Join(tmpDir, "history"), 0o755)
-
-	workflowContent := `name: batch-test
+	root := setupTestDir(t)
+	calls := installWiringGH(t, root)
+	createTestWorkflow(t, root, "batch-test.yaml", `name: batch-test
 version: "1.0.0"
 states:
   initial: start
@@ -273,34 +338,37 @@ states:
     operation: github.batch
     inputs:
       operations:
-        - type: add_labels
-          issue: 1
-          labels: ["bug"]
-        - type: add_labels
-          issue: 2
-          labels: ["feature"]
+        - name: github.add_labels
+          inputs: {number: 1, labels: ["bug"], repo: test/repo}
+        - name: github.add_labels
+          inputs: {number: 2, labels: ["feature"], repo: test/repo}
       strategy: best_effort
     on_success: done
   done:
     type: terminal
-`
-	createTestWorkflow(t, tmpDir, "batch-test.yaml", workflowContent)
-
-	// WHEN: Running workflow with batch operation
+`)
 	cmd := cli.NewRootCommand()
 	var out bytes.Buffer
 	cmd.SetOut(&out)
 	cmd.SetErr(&out)
-	cmd.SetArgs([]string{"--storage=" + tmpDir, "run", "batch-test"})
-
-	err := cmd.Execute()
-	// THEN: Batch operation handler should be wired and invoked
-	if err != nil {
-		errMsg := err.Error()
-		// Provider should handle batch operations
-		assert.NotContains(t, errMsg, "no operation provider", "batch operations require wired provider")
-		assert.NotContains(t, errMsg, "nil pointer", "batch execution should not panic")
+	cmd.SetArgs([]string{"--storage=" + root, "run", "batch-test", "--skip-plugins"})
+	require.NoError(t, cmd.ExecuteContext(t.Context()))
+	records, err := os.ReadDir(calls)
+	require.NoError(t, err)
+	require.Len(t, records, 2)
+	expected := map[string][]string{
+		"1": {"issue", "edit", "1", "--add-label", "bug", "--repo", "test/repo"},
+		"2": {"issue", "edit", "2", "--add-label", "feature", "--repo", "test/repo"},
 	}
+	for _, record := range records {
+		raw, readErr := os.ReadFile(filepath.Join(calls, record.Name()))
+		require.NoError(t, readErr)
+		args := strings.Split(string(raw), "\x00")
+		require.GreaterOrEqual(t, len(args), 4)
+		require.True(t, slices.Equal(expected[args[2]], args[:len(args)-1]), "unexpected label invocation")
+		delete(expected, args[2])
+	}
+	assert.Empty(t, expected)
 }
 
 func TestRunCommand_MissingGitHubAuth_GracefulError(t *testing.T) {
@@ -311,15 +379,7 @@ func TestRunCommand_MissingGitHubAuth_GracefulError(t *testing.T) {
 	_ = os.MkdirAll(filepath.Join(tmpDir, ".awf", "states"), 0o755)
 	_ = os.MkdirAll(filepath.Join(tmpDir, "history"), 0o755)
 
-	// Unset GitHub auth environment variables
-	oldToken := os.Getenv("GITHUB_TOKEN")
-	defer func() {
-		if oldToken != "" {
-			_ = os.Setenv("GITHUB_TOKEN", oldToken)
-		}
-	}()
-	_ = os.Unsetenv("GITHUB_TOKEN")
-
+	calls := installWiringGH(t, tmpDir)
 	workflowContent := `name: auth-test
 version: "1.0.0"
 states:
@@ -345,12 +405,8 @@ states:
 
 	err := cmd.Execute()
 
-	// THEN: Workflow should fail with error from gh CLI
-	// The GitHub provider now executes real gh commands which fail without proper auth/inputs
-	require.Error(t, err, "expected error from gh CLI execution")
-	output := out.String()
-	// Verify error indicates gh CLI execution failure (missing --title and --body when non-interactive)
-	assert.Contains(t, output, "gh issue create")
+	require.Error(t, err)
+	assertWiringCreate(t, calls, "issue", out.String())
 }
 
 func TestRunCommand_InvalidOperationInputs_GracefulError(t *testing.T) {
@@ -438,6 +494,7 @@ states:
 func TestRunCommand_FullWiringStack_NoNilPointers(t *testing.T) {
 	// GIVEN: A workflow exercising the full wiring stack
 	tmpDir := setupTestDir(t)
+	installWiringGH(t, tmpDir)
 
 	// Create storage directories
 	_ = os.MkdirAll(filepath.Join(tmpDir, ".awf", "states"), 0o755)

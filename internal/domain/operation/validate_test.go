@@ -3,6 +3,7 @@ package operation_test
 import (
 	"errors"
 	"fmt"
+	"math"
 	"testing"
 
 	"github.com/awf-project/cli/internal/domain/operation"
@@ -882,7 +883,152 @@ func TestValidateInputs_MultipleErrors(t *testing.T) {
 	assert.Contains(t, errMsg, "count", "error should mention count field")
 }
 
+func TestValidateInputsWithDeclaredConstraints(t *testing.T) {
+	schema := &pluginmodel.OperationSchema{
+		Inputs: map[string]pluginmodel.InputSchema{
+			"number": {
+				Type:     pluginmodel.InputTypeInteger,
+				Required: true,
+				Constraints: []pluginmodel.Constraint{
+					{Name: "positive_integer", Value: true},
+					{Name: "decimal_string", Value: true},
+				},
+			},
+			"fields": {
+				Type:    pluginmodel.InputTypeArray,
+				Default: []string{"title"},
+				Constraints: []pluginmodel.Constraint{
+					{Name: "non_empty", Value: true},
+					{Name: "nonblank_items", Value: true},
+					{Name: "allowed_values", Value: []string{"title", "body"}},
+				},
+			},
+			"labels": {
+				Type:        pluginmodel.InputTypeArray,
+				Constraints: []pluginmodel.Constraint{{Name: "nonblank_items", Value: true}},
+			},
+		},
+	}
+	t.Run("applies omitted defaults and accepts decimal digits", func(t *testing.T) {
+		inputs := map[string]any{"number": "42"}
+		require.NoError(t, operation.ValidateInputs(schema, inputs))
+		assert.Equal(t, []string{"title"}, inputs["fields"])
+		assert.Equal(t, 42, inputs["number"])
+	})
+	t.Run("accepts integral JSON numbers and supported selections", func(t *testing.T) {
+		inputs := map[string]any{"number": 42.0, "fields": []any{"body", "title"}, "labels": []string{}}
+		require.NoError(t, operation.ValidateInputs(schema, inputs))
+	})
+	for _, tc := range []struct {
+		name, field string
+		value       any
+	}{
+		{"zero", "number", 0},
+		{"negative", "number", -1},
+		{"fraction", "number", 1.5},
+		{"nonfinite", "number", math.Inf(1)},
+		{"whitespace", "number", " 42 "},
+		{"unsafe float", "number", float64(1 << 53)},
+		{"integer overflow", "number", uint64(math.MaxUint64)},
+		{"decimal overflow", "number", "18446744073709551616"},
+		{"signed string", "number", "+42"},
+		{"exponent", "number", "4e2"},
+		{"explicit null", "fields", nil},
+		{"empty selection", "fields", []string{}},
+		{"unsupported field", "fields", []any{"title", "other"}},
+		{"non-string entry", "labels", []any{"valid", 7}},
+		{"typed non-string list", "labels", []int{1}},
+		{"blank entry", "labels", []string{"valid", " \t"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inputs := map[string]any{"number": 42, tc.field: tc.value}
+			err := operation.ValidateInputs(schema, inputs)
+			require.ErrorIs(t, err, operation.ErrInvalidInputs)
+			assert.Contains(t, err.Error(), tc.field)
+			if tc.value == nil {
+				assert.Nil(t, inputs["fields"])
+			}
+		})
+	}
+	t.Run("checks integer widths and decoded allowed values", func(t *testing.T) {
+		fields := schema.Inputs["fields"]
+		fields.Constraints = []pluginmodel.Constraint{{Name: "allowed_values", Value: []any{"title", "body"}}}
+		decoded := &pluginmodel.OperationSchema{Inputs: map[string]pluginmodel.InputSchema{
+			"fields": fields, "number": schema.Inputs["number"],
+		}}
+		for _, number := range []any{int64(42), uint8(42), uint64(42)} {
+			require.NoError(t, operation.ValidateInputs(decoded, map[string]any{"number": number, "fields": []string{"title"}}))
+		}
+		require.ErrorIs(t, operation.ValidateInputs(decoded, map[string]any{"number": 42, "fields": []string{"other"}}), operation.ErrInvalidInputs)
+	})
+	t.Run("unconstrained inputs retain legacy behavior", func(t *testing.T) {
+		legacy := &pluginmodel.OperationSchema{Inputs: map[string]pluginmodel.InputSchema{
+			"number": {Type: pluginmodel.InputTypeInteger},
+			"fields": {Type: pluginmodel.InputTypeArray, Default: []string{"title"}},
+		}}
+		inputs := map[string]any{"number": -1, "fields": []any{" ", 7}}
+		require.NoError(t, operation.ValidateInputs(legacy, inputs))
+		inputs["fields"] = nil
+		require.NoError(t, operation.ValidateInputs(legacy, inputs))
+		assert.Equal(t, []string{"title"}, inputs["fields"])
+		inputs["number"] = "42"
+		require.ErrorIs(t, operation.ValidateInputs(legacy, inputs), operation.ErrInvalidInputs)
+	})
+}
+
 func TestValidateInputsDetailed_ReturnsSortedRedactedFindingsWithoutMutation(t *testing.T) {
+	t.Run("legacy fractional errors redact only detailed values", func(t *testing.T) {
+		schema := &pluginmodel.OperationSchema{Inputs: map[string]pluginmodel.InputSchema{
+			"count": {Type: pluginmodel.InputTypeInteger},
+		}}
+		inputs := map[string]any{"count": 9876.125}
+		findings, err := operation.ValidateInputsDetailed(schema, inputs)
+		require.ErrorIs(t, err, operation.ErrInvalidInputs)
+		require.Len(t, findings, 1)
+		assert.NotContains(t, findings[0].Message, "9876.125")
+		assert.NotContains(t, err.Error(), "9876.125")
+		assert.ErrorContains(t, operation.ValidateInputs(schema, inputs), "9876.125")
+	})
+	t.Run("private defaults and fractional errors", func(t *testing.T) {
+		nested := func() map[string]any {
+			return map[string]any{"items": []any{map[string]any{"name": "private"}}}
+		}
+		schema := &pluginmodel.OperationSchema{Inputs: map[string]pluginmodel.InputSchema{
+			"number": {Type: pluginmodel.InputTypeInteger, Constraints: []pluginmodel.Constraint{
+				{Name: "positive_integer", Value: true},
+				{Name: "decimal_string", Value: true},
+			}},
+			"options":  {Type: pluginmodel.InputTypeObject, Default: nested()},
+			"metadata": {Type: pluginmodel.InputTypeObject},
+		}}
+		for _, tc := range []struct {
+			name   string
+			number any
+		}{
+			{"decimal string", "42"},
+			{"fractional input", 9876.125},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				number := tc.number
+				inputs := map[string]any{"number": number, "metadata": nested()}
+				findings, err := operation.ValidateInputsDetailed(schema, inputs)
+				assert.Equal(t, map[string]any{"number": number, "metadata": nested()}, inputs)
+				assert.Equal(t, nested(), schema.Inputs["options"].Default)
+				if number == "42" {
+					require.NoError(t, err)
+					assert.Empty(t, findings)
+					return
+				}
+				require.ErrorIs(t, err, operation.ErrInvalidInputs)
+				require.Len(t, findings, 1)
+				assert.Equal(t, "number", findings[0].Field)
+				assert.NotEmpty(t, findings[0].Message)
+				assert.NotContains(t, findings[0].Message, "9876.125")
+				assert.NotContains(t, err.Error(), "9876.125")
+			})
+		}
+	})
+
 	schema := &pluginmodel.OperationSchema{
 		Name: "test.operation",
 		Inputs: map[string]pluginmodel.InputSchema{
@@ -916,6 +1062,8 @@ func TestValidateInputsDetailed_ReturnsSortedRedactedFindingsWithoutMutation(t *
 	assert.Contains(t, findings[0].Message, "a_endpoint")
 	assert.Equal(t, "z_token", findings[1].Field)
 	assert.Contains(t, findings[1].Message, "z_token")
+	assert.NotContains(t, err.Error(), "private-webhook-value")
+	assert.NotContains(t, err.Error(), "super-secret-token")
 	assert.NotContains(t, fmt.Sprint(findings), "private-webhook-value")
 	assert.NotContains(t, fmt.Sprint(findings), "super-secret-token")
 	assert.NotContains(t, inputs, "defaulted")

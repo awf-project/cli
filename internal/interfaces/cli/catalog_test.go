@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -20,7 +21,7 @@ func TestCatalogVersions(t *testing.T) {
 	for version, digest := range map[string]string{
 		"1.0.0": "8e333b65ab33d86d6c02947eb5e1f14e21433cf7d29eaf389e3e01c0e578a2aa",
 		"1.1.0": "3a98731dd58d8c690164cc0dbaa256074c4eca3b6d10104b0aa65d4955db348f",
-		"1.2.0": "42cb2d78f21adf05c3ea2769e24b4813858d3205ac0b9ca8554d4a8762e7acb9",
+		"1.2.0": "da62dc889cd9c5123d812801a206e8469ec3214bb6574f273805020507f61931",
 	} {
 		first, err := executeSchemaCommand(&Config{}, "catalog", version)
 		require.NoError(t, err)
@@ -68,7 +69,7 @@ func TestCatalogRegistryParity(t *testing.T) {
 	accepted := map[string]workflow.StepType{}
 	for i := range core.Steps {
 		step := &core.Steps[i]
-		for _, name := range append([]string{step.Type}, step.Aliases...) {
+		for _, name := range slices.Concat([]string{step.Type}, step.Aliases) {
 			accepted[name] = workflow.StepType(step.Type)
 			for _, template := range step.Templates {
 				wf, decodeErr := decodeCatalogStep(t, strings.Replace(template, "type: "+step.Type, "type: "+name, 1))
@@ -89,16 +90,34 @@ func TestCatalogRegistryParity(t *testing.T) {
 	}
 	builtins := application.NewBuiltinOperationProvider(ports.NopLogger{}, application.NotifyConfig{})
 	require.Len(t, core.Operations, len(builtins.ListOperations()))
+	github := make(map[string]schemaOperationRecord)
+	for _, op := range builtins.ListOperations() {
+		if strings.HasPrefix(op.Name, "github.") {
+			require.NotContains(t, github, op.Name)
+			github[op.Name] = renderOperationSchemas([]pluginmodel.OperationSchema{*op}, true)[0]
+		}
+	}
+	require.Len(t, github, 8)
 	for i := range core.Operations {
 		op := &core.Operations[i]
 		actual, found := builtins.GetOperation(op.Name)
 		require.True(t, found, op.Name)
+		if strings.HasPrefix(op.Name, "github.") {
+			require.Contains(t, github, op.Name)
+			expected, marshalErr := json.Marshal(github[op.Name])
+			require.NoError(t, marshalErr)
+			published, marshalErr := json.Marshal(op)
+			require.NoError(t, marshalErr)
+			require.JSONEq(t, string(expected), string(published), op.Name)
+			delete(github, op.Name)
+		}
 		require.Len(t, op.Inputs, len(actual.Inputs))
 		for key, input := range actual.Inputs {
 			require.Equal(t, input.Type, op.Inputs[key].Type)
 			require.Equal(t, input.Required, op.Inputs[key].Required)
 		}
 	}
+	require.Empty(t, github)
 }
 
 func TestCatalogValidation(t *testing.T) {

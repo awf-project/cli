@@ -569,6 +569,7 @@ deps:
 
   plugin-github:
     mayDependOn:
+      - domain-operation
       - domain-workflow
       - domain-ports
       - domain-errors

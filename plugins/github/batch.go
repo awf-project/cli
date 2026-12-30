@@ -2,10 +2,9 @@ package github
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
-
-	"golang.org/x/sync/errgroup"
 
 	"github.com/awf-project/cli/internal/domain/pluginmodel"
 	"github.com/awf-project/cli/internal/domain/ports"
@@ -13,26 +12,13 @@ import (
 
 // BatchExecutor handles batch execution of GitHub operations with configurable
 // concurrency and execution strategies (all_succeed, any_succeed, best_effort).
-//
-// Follows the proven errgroup + semaphore pattern from AWF's ParallelExecutor.
-// See ADR-004 in the implementation plan for rationale.
 type BatchExecutor struct {
 	provider *GitHubOperationProvider
-	logger   ports.Logger
 }
 
-// NewBatchExecutor creates a new batch executor for GitHub operations.
-//
-// Parameters:
-//   - provider: GitHub operation provider for executing individual operations
-//   - logger: structured logger for operation tracing
-//
-// Returns:
-//   - *BatchExecutor: configured executor ready for batch processing
-func NewBatchExecutor(provider *GitHubOperationProvider, logger ports.Logger) *BatchExecutor {
+func NewBatchExecutor(provider *GitHubOperationProvider, _ ports.Logger) *BatchExecutor {
 	return &BatchExecutor{
 		provider: provider,
-		logger:   logger,
 	}
 }
 
@@ -46,333 +32,180 @@ type BatchConfig struct {
 
 // BatchResult represents the aggregate result of batch execution.
 type BatchResult struct {
-	Total     int                            // Total operations attempted
-	Succeeded int                            // Successfully completed operations
-	Failed    int                            // Failed operations
+	Total     int // Total operations supplied
+	Succeeded int // Successfully completed operations
+	Failed    int // Failed operations
+	Cancelled int
+	Skipped   int
+	Children  []BatchChildResult
 	Results   []*pluginmodel.OperationResult // Individual operation results
 }
 
-// Execute runs multiple GitHub operations in batch according to the configured strategy.
-//
-// Parameters:
-//   - ctx: context for cancellation and timeout
-//   - operations: array of operation definitions (each contains name and inputs)
-//   - config: batch execution configuration (strategy, concurrency)
-//
-// Returns:
-//   - *BatchResult: aggregate results with success/failure counts
-//   - error: returns error if strategy is "all_succeed" and any operation fails
-//
-// Strategies:
-//   - all_succeed: cancel remaining on first failure (errgroup.WithContext)
-//   - any_succeed: return success if at least one operation succeeds
-//   - best_effort: complete all operations regardless of individual failures (default)
-func (e *BatchExecutor) Execute(
-	ctx context.Context,
-	operations []map[string]any,
-	config BatchConfig,
-) (*BatchResult, error) {
-	// Validate context
-	if err := ctx.Err(); err != nil {
-		return &BatchResult{
-			Total:     len(operations),
-			Succeeded: 0,
-			Failed:    len(operations),
-			Results:   []*pluginmodel.OperationResult{},
-		}, fmt.Errorf("batch execution cancelled: %w", err)
-	}
-
-	// Initialize result
-	result := &BatchResult{
-		Total:     len(operations),
-		Succeeded: 0,
-		Failed:    0,
-		Results:   make([]*pluginmodel.OperationResult, 0, len(operations)),
-	}
-
-	// Handle empty operations
-	if len(operations) == 0 {
-		return result, nil
-	}
-
-	// Normalize strategy
-	strategy := config.Strategy
-	if strategy == "" {
-		strategy = "best_effort"
-	}
-
-	// Validate operations format
-	for i, op := range operations {
-		if err := e.validateOperation(op); err != nil {
-			return result, fmt.Errorf("operation %d: %w", i, err)
-		}
-	}
-
-	// Execute based on strategy
-	var err error
-	switch strategy {
-	case "all_succeed":
-		err = e.executeAllSucceed(ctx, operations, config, result)
-	case "any_succeed":
-		err = e.executeAnySucceed(ctx, operations, config, result)
-	case "best_effort":
-		err = e.executeBestEffort(ctx, operations, config, result)
-	default:
-		// Treat unknown strategy as best_effort
-		err = e.executeBestEffort(ctx, operations, config, result)
-	}
-
-	return result, err
+type BatchChildResult struct {
+	Index  int
+	Name   string
+	Status string
+	pluginmodel.OperationResult
+	cause error
 }
 
-// validateOperation checks if an operation has required fields.
-func (e *BatchExecutor) validateOperation(op map[string]any) error {
-	// Check for "name" field
-	nameRaw, hasName := op["name"]
-	if !hasName {
-		return fmt.Errorf("operation missing required field: name")
+// Execute validates the entire list before admitting any work. A zero config
+// omits both options so direct callers share the workflow defaults.
+func (e *BatchExecutor) Execute(ctx context.Context, operations []map[string]any, config BatchConfig) (*BatchResult, error) {
+	inputs := map[string]any{"operations": operations}
+	if config.Strategy != "" {
+		inputs["strategy"] = config.Strategy
 	}
-
-	// Validate name is a string
-	name, ok := nameRaw.(string)
-	if !ok {
-		return fmt.Errorf("operation name must be a string, got %T", nameRaw)
+	if config.MaxConcurrent != 0 {
+		inputs["concurrency"] = config.MaxConcurrent
 	}
-	if name == "" {
-		return fmt.Errorf("operation name cannot be empty")
+	batch, err := prepareBatch(inputs)
+	if err != nil {
+		return batch.rejected, err
 	}
-
-	// Check for "inputs" field (can be missing, but if present must be a map)
-	if inputsRaw, hasInputs := op["inputs"]; hasInputs {
-		if _, ok := inputsRaw.(map[string]any); !ok {
-			return fmt.Errorf("operation inputs must be a map, got %T", inputsRaw)
-		}
-	}
-
-	return nil
+	return executePreparedBatch(ctx, batch, e.provider.dispatchPrepared)
 }
 
-// executeAllSucceed runs all operations, cancels remaining on first failure.
-func (e *BatchExecutor) executeAllSucceed(
-	ctx context.Context,
-	operations []map[string]any,
-	config BatchConfig,
-	result *BatchResult,
-) error {
-	g, gCtx := errgroup.WithContext(ctx)
-	var mu sync.Mutex
-	sem := e.makeSemaphore(config.MaxConcurrent)
-
-	for _, op := range operations {
-		op := op
-		g.Go(func() error {
-			// Acquire semaphore
-			if sem != nil {
-				select {
-				case sem <- struct{}{}:
-					defer func() { <-sem }()
-				case <-gCtx.Done():
-					return gCtx.Err()
-				}
-			}
-
-			// Execute operation
-			opResult, err := e.executeOperation(gCtx, op)
-
-			mu.Lock()
-			defer mu.Unlock()
-
-			result.Results = append(result.Results, opResult)
-
-			if err != nil {
-				result.Failed++
-				return fmt.Errorf("operation %s failed: %w", op["name"], err)
-			}
-
-			result.Succeeded++
-			return nil
-		})
+func newSkippedBatch(size int) *BatchResult {
+	report := &BatchResult{Children: make([]BatchChildResult, size)}
+	for i := range report.Children {
+		child := &report.Children[i]
+		child.Index = i
+		child.Status = "skipped"
+		child.Outputs = map[string]any{}
 	}
-
-	if err := g.Wait(); err != nil {
-		return fmt.Errorf("batch execution: %w", err)
-	}
-	return nil
+	return report
 }
 
-// executeAnySucceed runs all operations, returns success when first one succeeds.
-func (e *BatchExecutor) executeAnySucceed(
-	ctx context.Context,
-	operations []map[string]any,
-	config BatchConfig,
-	result *BatchResult,
-) error {
-	ctx, cancel := context.WithCancel(ctx)
+func executePreparedBatch(ctx context.Context, batch preparedBatch, dispatch func(context.Context, preparedOperation) (*pluginmodel.OperationResult, error)) (*BatchResult, error) {
+	workerCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	report := newSkippedBatch(len(batch.Operations))
+	for i, op := range batch.Operations {
+		report.Children[i].Name = op.Name
+	}
+
+	// Admission and the first decisive result share a lock. Cancellation
+	// closes admission before a worker can claim another index.
 	var mu sync.Mutex
-	var wg sync.WaitGroup
-	sem := e.makeSemaphore(config.MaxConcurrent)
-
-	successChan := make(chan struct{}, 1)
-	var firstSuccess bool
-
-	for _, op := range operations {
-		op := op
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-
-			// Acquire semaphore
-			if sem != nil {
-				select {
-				case sem <- struct{}{}:
-					defer func() { <-sem }()
-				case <-ctx.Done():
-					mu.Lock()
-					result.Results = append(result.Results, &pluginmodel.OperationResult{
-						Success: false,
-						Error:   ctx.Err().Error(),
-						Outputs: make(map[string]any),
-					})
-					result.Failed++
-					mu.Unlock()
-					return
-				}
-			}
-
-			// Execute operation
-			opResult, err := e.executeOperation(ctx, op)
-
+	var workers sync.WaitGroup
+	var stopErr error
+	next := 0
+	worker := func() {
+		defer workers.Done()
+		for {
 			mu.Lock()
-			defer mu.Unlock()
-
-			result.Results = append(result.Results, opResult)
-
-			if err != nil {
-				result.Failed++
+			if next == len(batch.Operations) || workerCtx.Err() != nil {
+				mu.Unlock()
 				return
 			}
+			index := next
+			next++
+			mu.Unlock()
 
-			result.Succeeded++
-
-			// Check if this is the first success
-			if !firstSuccess {
-				firstSuccess = true
-				cancel() // Cancel remaining operations
-
-				// Non-blocking send to success channel
-				select {
-				case successChan <- struct{}{}:
-				default:
-				}
-			}
-		}()
-	}
-
-	// Wait for either success or all to complete
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-
-	select {
-	case <-successChan:
-		// At least one succeeded, wait for remaining to be cancelled
-		<-done
-	case <-done:
-		// All completed
-	}
-
-	if result.Succeeded > 0 {
-		return nil
-	}
-
-	return fmt.Errorf("all %d operations failed", result.Total)
-}
-
-// executeBestEffort runs all operations and collects all results, never fails.
-func (e *BatchExecutor) executeBestEffort(
-	ctx context.Context,
-	operations []map[string]any,
-	config BatchConfig,
-	result *BatchResult,
-) error {
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	sem := e.makeSemaphore(config.MaxConcurrent)
-
-	for _, op := range operations {
-		op := op
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-
-			// Acquire semaphore
-			if sem != nil {
-				select {
-				case sem <- struct{}{}:
-					defer func() { <-sem }()
-				case <-ctx.Done():
-					mu.Lock()
-					result.Results = append(result.Results, &pluginmodel.OperationResult{
-						Success: false,
-						Error:   ctx.Err().Error(),
-						Outputs: make(map[string]any),
-					})
-					result.Failed++
-					mu.Unlock()
-					return
-				}
-			}
-
-			// Execute operation
-			opResult, err := e.executeOperation(ctx, op)
-
+			result, err := dispatch(workerCtx, batch.Operations[index])
 			mu.Lock()
-			defer mu.Unlock()
-
-			result.Results = append(result.Results, opResult)
-
-			if err != nil {
-				result.Failed++
-			} else {
-				result.Succeeded++
+			child := &report.Children[index]
+			child.record(result, err)
+			switch {
+			case workerCtx.Err() != nil:
+				// Preserve the first decisive result when other workers finish.
+			case batch.Config.Strategy == "all_succeed" && !child.Success:
+				stopErr = child.cause
+				cancel()
+			case batch.Config.Strategy == "any_succeed" && child.Success:
+				cancel()
 			}
-		}()
+			mu.Unlock()
+		}
 	}
+	for range min(batch.Config.MaxConcurrent, len(batch.Operations)) {
+		workers.Add(1)
+		go worker()
+	}
+	workers.Wait()
+	report.collect()
 
-	wg.Wait()
-	return nil // best_effort never returns error
+	if err := ctx.Err(); err != nil {
+		return report, fmt.Errorf("batch execution interrupted: %w", err)
+	}
+	if stopErr != nil {
+		return report, stopErr
+	}
+	if batch.Config.Strategy == "any_succeed" && report.Succeeded == 0 {
+		return report, fmt.Errorf("none of the %d operations succeeded (%d failed, %d cancelled)", report.Total, report.Failed, report.Cancelled)
+	}
+	return report, nil
 }
 
-// executeOperation executes a single operation via the provider.
-func (e *BatchExecutor) executeOperation(
-	ctx context.Context,
-	op map[string]any,
-) (*pluginmodel.OperationResult, error) {
-	// Extract operation name (already validated by validateOperation)
-	name, ok := op["name"].(string)
-	if !ok {
-		return nil, fmt.Errorf("operation name must be a string")
+func (child *BatchChildResult) record(result *pluginmodel.OperationResult, err error) {
+	if result != nil {
+		if result.Outputs != nil {
+			child.Outputs = result.Outputs
+		}
+		if err == nil && result.Success {
+			child.Status = "succeeded"
+			child.Success = true
+			return
+		}
+		child.Error = result.Error
 	}
-
-	// Extract inputs (may be nil)
-	inputs, ok := op["inputs"].(map[string]any)
-	if !ok {
-		inputs = make(map[string]any)
+	child.Status = "failed"
+	switch {
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		child.Status = "cancelled"
+		if child.Error == "" {
+			child.Error = child.Name + " cancelled"
+		}
+	case child.Error == "":
+		child.Error = child.Name + " failed"
 	}
-
-	// Execute via provider dispatch
-	return e.provider.Execute(ctx, name, inputs)
+	if err == nil {
+		err = errors.New(child.Error)
+	}
+	child.cause = err
 }
 
-// makeSemaphore creates a semaphore channel for concurrency limiting.
-// Returns nil if maxConcurrent is 0 or negative (unlimited).
-func (e *BatchExecutor) makeSemaphore(maxConcurrent int) chan struct{} {
-	if maxConcurrent <= 0 {
-		return nil
+func (report *BatchResult) collect() {
+	report.Total = len(report.Children)
+	report.Results = make([]*pluginmodel.OperationResult, report.Total)
+	for i := range report.Children {
+		child := &report.Children[i]
+		report.Results[i] = &child.OperationResult
+		switch child.Status {
+		case "succeeded":
+			report.Succeeded++
+		case "failed":
+			report.Failed++
+		case "cancelled":
+			report.Cancelled++
+		case "skipped":
+			report.Skipped++
+		}
 	}
-	return make(chan struct{}, maxConcurrent)
+}
+
+func (report *BatchResult) publicResult(strategy string, err error) *pluginmodel.OperationResult {
+	slots := make([]map[string]any, report.Total)
+	for i := range report.Children {
+		child := &report.Children[i]
+		slots[i] = map[string]any{
+			"index": child.Index, "name": child.Name, "status": child.Status,
+			"Success": child.Success, "Outputs": child.Outputs, "Error": child.Error,
+		}
+	}
+	result := &pluginmodel.OperationResult{
+		Success: err == nil && (strategy == "any_succeed" || report.Succeeded == report.Total),
+		Outputs: map[string]any{
+			"total": report.Total, "succeeded": report.Succeeded, "failed": report.Failed,
+			"cancelled": report.Cancelled, "skipped": report.Skipped, "results": slots,
+		},
+	}
+	if err != nil {
+		result.Error = err.Error()
+	} else if !result.Success {
+		result.Error = fmt.Sprintf("github.batch: %d failed, %d cancelled", report.Failed, report.Cancelled)
+	}
+	return result
 }

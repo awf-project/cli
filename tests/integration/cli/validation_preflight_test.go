@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -19,6 +20,7 @@ import (
 func setupPreflightTestDir(t *testing.T) string {
 	t.Helper()
 	dir := setupInitTestDir(t)
+	t.Setenv("AWF_MCP_PROXY_NO_PURGE", "1")
 	t.Setenv("XDG_DATA_HOME", filepath.Join(dir, "data"))
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "config"))
 	t.Setenv("AWF_AUDIT_LOG", "")
@@ -53,22 +55,98 @@ func assertNoPreflightStart(t *testing.T, dir string) {
 }
 
 func TestRunCommandRejectsUnresolvedInputsAndMalformedOperationsBeforeExecution(t *testing.T) {
-	for _, tc := range []struct {
+	type preflightCase struct {
 		name, state, diagnostic string
-	}{
+	}
+	baseCases := []preflightCase{
 		{"undefined command input", "type: step\n    command: 'echo {{inputs.missing}}'", "undefined input"},
 		{"missing GitHub title", "type: operation\n    operation: github.create_issue\n    inputs: {}", "title"},
 		{"missing HTTP URL", "type: operation\n    operation: http.request\n    inputs:\n      method: GET", "url"},
 		{"missing notification message", "type: operation\n    operation: notify.send\n    inputs:\n      backend: desktop", "message"},
-	} {
+	}
+	const empty = `select at least one field.*omit .*fields.*default`
+	const invalid = `non[- ]?empty array of supported,? non[- ]?blank string names.*omit`
+	views := []string{"github.get_pr", "github.get_issue"}
+	selections := []struct {
+		name, yaml, correction string
+	}{
+		{"empty", "[]", empty},
+		{"scalar", "private-scalar", invalid},
+		{"mapping", "{private-key: private-value}", invalid},
+		{"null", "null", invalid},
+		{"non-string", "[title, 987654]", invalid},
+		{"blank", "[title, '   ']", invalid},
+		{"unsupported", "[title, private-field]", invalid},
+	}
+	cases := slices.Clone(baseCases)
+	for _, view := range views {
+		for _, selection := range selections {
+			state := "type: operation\n    operation: " + view +
+				"\n    inputs:\n      number: 42\n      fields: " + selection.yaml
+			cases = append(cases, preflightCase{view + "/" + selection.name, state, selection.correction})
+		}
+	}
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := setupPreflightTestDir(t)
+			view := strings.HasPrefix(tc.name, "github.")
+			if view {
+				installPreflightGH(t, dir)
+			}
 			// Even a preceding valid step must not run when a later field is invalid.
 			err, output := runPreflightWorkflow(t, dir, "name: preflight\nversion: '1.0.0'\nstates:\n  initial: canary\n  canary:\n    type: step\n    command: 'touch executed'\n    on_success: invalid\n  invalid:\n    "+tc.state+"\n    on_success: done\n  done:\n    type: terminal\n")
 			require.Error(t, err, output)
-			assert.Contains(t, err.Error(), tc.diagnostic)
 			assertNoPreflightStart(t, dir)
+			if !view {
+				assert.Contains(t, err.Error(), tc.diagnostic)
+				return
+			}
+			assertViewPreflightDiagnostic(t, err.Error(), output, tc.diagnostic)
+			assertNoPreflightGH(t, dir)
+			validateOutput, validateErr := executeAutoFacadeCommand(t, []string{
+				"--no-color", "--format=json", "--storage=" + dir, "validate", "preflight", "--skip-plugins",
+			})
+			require.Error(t, validateErr, validateOutput)
+			assertViewPreflightDiagnostic(t, validateOutput, validateErr.Error(), tc.diagnostic)
+			assertNoPreflightStart(t, dir)
+			assertNoPreflightGH(t, dir)
 		})
+	}
+}
+
+func installPreflightGH(t *testing.T, dir string) {
+	t.Helper()
+	t.Setenv("HOME", dir)
+	t.Setenv("XDG_STATE_HOME", filepath.Join(dir, "state"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(dir, "cache"))
+	t.Setenv("GH_CONFIG_DIR", filepath.Join(dir, "gh-config"))
+	for _, key := range []string{
+		"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+		"OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+	} {
+		t.Setenv(key, "")
+	}
+	t.Setenv("OTEL_SDK_DISABLED", "true")
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("GH_CALL_MARKER", filepath.Join(dir, "gh-called"))
+	const script = "#!/bin/sh\n: > \"$GH_CALL_MARKER\"\nexit 64\n"
+	path := filepath.Join(dir, "gh")
+	require.NoError(t, os.WriteFile(path+".tmp", []byte(script), 0o700)) //nolint:gosec // Test-owned executable fixture.
+	require.NoError(t, os.Rename(path+".tmp", path))
+}
+
+func assertNoPreflightGH(t *testing.T, dir string) {
+	t.Helper()
+	_, err := os.Stat(filepath.Join(dir, "gh-called"))
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func assertViewPreflightDiagnostic(t *testing.T, diagnostic, other, correction string) {
+	t.Helper()
+	assert.Regexp(t, `(?i)steps\.invalid\.inputs\.fields[^;\n]*`+correction, diagnostic)
+	for _, private := range []string{"private-", "987654", "title", "body", "headRefName", "mergedAt", "workflow.started"} {
+		assert.NotContains(t, diagnostic, private)
+		assert.NotContains(t, other, private)
 	}
 }
 

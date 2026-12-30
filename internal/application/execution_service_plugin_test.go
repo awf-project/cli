@@ -362,9 +362,8 @@ func TestExecutePluginOperation_ExecutionErrorPropagation(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			provider := newMockOperationProvider()
-			provider.addOperation("test.operation", "Test operation", "test-plugin")
-			provider.execError = tt.providerError
+			result := &pluginmodel.OperationResult{Outputs: map[string]any{"partial": "saved"}}
+			provider := newPairedOperationProvider(result, tt.providerError)
 
 			wf := &workflow.Workflow{
 				Name:    "error-test",
@@ -384,15 +383,17 @@ func TestExecutePluginOperation_ExecutionErrorPropagation(t *testing.T) {
 
 			ctx, err := execSvc.RunWithWorkflowAndRunID(context.Background(), wf, nil, "error-test-run")
 
-			require.Error(t, err)
+			assert.Equal(t, 1, provider.calls)
+			require.ErrorIs(t, err, tt.providerError)
 			assert.Contains(t, err.Error(), "operation")
 			assert.Contains(t, err.Error(), tt.expectedMsg)
 
-			// Step state set to StatusFailed
 			state, exists := ctx.States["operation"]
 			require.True(t, exists)
 			assert.Equal(t, workflow.StatusFailed, state.Status)
 			assert.Contains(t, state.Error, tt.expectedMsg)
+			assert.Equal(t, result.Outputs, state.Response)
+			assert.Equal(t, "partial=saved", state.Output)
 		})
 	}
 }
@@ -720,44 +721,52 @@ func TestExecutePluginOperation_InputResolution(t *testing.T) {
 // TestExecutePluginOperation_OutputSerialization verifies that operation outputs
 // are correctly serialized and stored in step state.
 func TestExecutePluginOperation_OutputSerialization(t *testing.T) {
+	issue := map[string]any{"title": "fixture issue", "number": 42}
+	reordered := map[string]any{"number": 42, "title": "fixture issue"}
+	child := pluginmodel.OperationResult{Success: true, Outputs: issue}
+	const batchText = "results=[map[Error: Outputs:map[number:42 title:fixture issue] Success:true index:0 name:github.get_issue status:succeeded]]"
+	const issueText = "number=42\ntitle=fixture issue"
+	const childText = "child=map[Error: Outputs:map[number:42 title:fixture issue] Success:true]"
 	tests := []struct {
 		name           string
 		outputs        map[string]any
-		expectInState  bool
-		expectedOutput any
+		expectedOutput string
 	}{
+		{"nil outputs", nil, ""},
+		{"empty outputs", map[string]any{}, ""},
+		{"scalar", map[string]any{"result": "success"}, "result=success"},
+		{"literal scalar", map[string]any{"text": "a\\b\r\n\t c"}, "text=a\\b\r\n\t c"},
+		{"nested output", map[string]any{"data": map[string]any{"nested": "value", "array": []any{1, 2, 3}}}, "data=map[array:[1 2 3] nested:value]"},
 		{
-			name:           "outputs map serialized to step state",
-			outputs:        map[string]any{"result": "success"},
-			expectInState:  true,
-			expectedOutput: "result=success",
+			"distinct keys with identical text",
+			map[string]any{"data": map[any]any{1: "int", "1": "string"}},
+			"data=map[1:int 1:string]",
+		},
+		{"title first", issue, issueText},
+		{"number first", reordered, issueText},
+		{"batch status first", map[string]any{"results": []map[string]any{{
+			"status": "succeeded", "name": "github.get_issue", "index": 0, "Success": true, "Outputs": issue, "Error": "",
+		}}}, batchText},
+		{"batch error first", map[string]any{"results": []map[string]any{{
+			"Error": "", "Outputs": reordered, "Success": true, "index": 0, "name": "github.get_issue", "status": "succeeded",
+		}}}, batchText},
+		{"struct value", map[string]any{"child": child}, childText},
+		{"struct pointer", map[string]any{"child": &child}, childText},
+		{
+			"composite escapes",
+			map[string]any{"data": map[string]any{"a\\\r\n\t": [2]string{"a b", "\\\r\n\t"}}},
+			"data=map[a\\\\\\r\\n\\t:[a b \\\\\\r\\n\\t]]",
 		},
 		{
-			name:          "nil outputs -> empty step output",
-			outputs:       nil,
-			expectInState: false,
-		},
-		{
-			name: "nested output structures serialized correctly",
-			outputs: map[string]any{
-				"data": map[string]any{
-					"nested": "value",
-					"array":  []any{1, 2, 3},
-				},
-			},
-			expectInState:  true,
-			expectedOutput: "data=map[array:[1 2 3] nested:value]",
+			"nil and empty composites",
+			map[string]any{"data": []any{nil, (*string)(nil), map[string]any(nil), map[string]any{}, []int(nil), []int{}}},
+			"data=[<nil> <nil> map[] map[] [] []]",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			provider := newMockOperationProvider()
-			provider.addOperation("test.operation", "Test operation", "test-plugin")
-			provider.results["test.operation"] = &pluginmodel.OperationResult{
-				Success: true,
-				Outputs: tt.outputs,
-			}
+			provider := newPairedOperationProvider(&pluginmodel.OperationResult{Success: true, Outputs: tt.outputs}, nil)
 
 			wf := &workflow.Workflow{
 				Name:    "output-test",
@@ -788,66 +797,57 @@ func TestExecutePluginOperation_OutputSerialization(t *testing.T) {
 			state, exists := ctx.States["operation"]
 			require.True(t, exists)
 
-			if tt.expectInState {
-				assert.NotNil(t, state.Output)
-				assert.Equal(t, tt.expectedOutput, state.Output)
-			}
+			assert.Equal(t, 1, provider.calls)
+			assert.Equal(t, tt.expectedOutput, state.Output)
+			assert.Equal(t, tt.outputs, state.Response)
 		})
 	}
 }
 
-// TestExecutePluginOperation_StepStateRecording verifies that step state
-// is correctly recorded for all execution paths.
+type pairedOperationProvider struct {
+	*mockOperationProvider
+	result *pluginmodel.OperationResult
+	err    error
+	calls  int
+}
+
+func newPairedOperationProvider(result *pluginmodel.OperationResult, err error) *pairedOperationProvider {
+	provider := newMockOperationProvider()
+	provider.addOperation("test.operation", "Test operation", "test-plugin")
+	return &pairedOperationProvider{mockOperationProvider: provider, result: result, err: err}
+}
+
+func (p *pairedOperationProvider) Execute(context.Context, string, map[string]any) (*pluginmodel.OperationResult, error) {
+	p.calls++
+	return p.result, p.err
+}
+
 func TestExecutePluginOperation_StepStateRecording(t *testing.T) {
 	tests := []struct {
 		name           string
+		result         *pluginmodel.OperationResult
 		providerError  error
-		operationFails bool
-		resultOutputs  map[string]any
 		expectedStatus workflow.ExecutionStatus
-		expectedOutput any
-		expectError    bool
+		expectedOutput string
+		expectedStep   string
 	}{
 		{
-			name:           "success: StatusCompleted, Output set, times recorded",
-			resultOutputs:  map[string]any{"result": "ok"},
-			expectedStatus: workflow.StatusCompleted,
-			expectedOutput: "result=ok",
-			expectError:    false,
+			"success", &pluginmodel.OperationResult{Success: true, Outputs: map[string]any{"result": "ok"}},
+			nil, workflow.StatusCompleted, "result=ok", "done",
 		},
 		{
-			name:           "execution error: StatusFailed, Error set, times recorded",
-			providerError:  errors.New("provider error"),
-			expectedStatus: workflow.StatusFailed,
-			expectError:    false,
+			"provider error with partial output", &pluginmodel.OperationResult{Outputs: map[string]any{"partial": "saved"}},
+			errors.New("provider error"), workflow.StatusFailed, "partial=saved", "failure_step",
 		},
 		{
-			name:           "operation failure: StatusFailed, Error from result, times recorded",
-			operationFails: true,
-			expectedStatus: workflow.StatusFailed,
-			expectError:    false,
+			"explicit failure with output", &pluginmodel.OperationResult{Error: "operation failed", Outputs: map[string]any{"reason": "rejected"}},
+			nil, workflow.StatusFailed, "reason=rejected", "failure_step",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			provider := newMockOperationProvider()
-			provider.addOperation("test.operation", "Test operation", "test-plugin")
-
-			switch {
-			case tt.providerError != nil:
-				provider.execError = tt.providerError
-			case tt.operationFails:
-				provider.results["test.operation"] = &pluginmodel.OperationResult{
-					Success: false,
-					Error:   "operation failed",
-				}
-			default:
-				provider.results["test.operation"] = &pluginmodel.OperationResult{
-					Success: true,
-					Outputs: tt.resultOutputs,
-				}
-			}
+			provider := newPairedOperationProvider(tt.result, tt.providerError)
 
 			step := builders.NewStepBuilder("operation").
 				WithType(workflow.StepTypeOperation).
@@ -855,7 +855,7 @@ func TestExecutePluginOperation_StepStateRecording(t *testing.T) {
 				WithOnSuccess("done").
 				Build()
 
-			if tt.providerError != nil || tt.operationFails {
+			if tt.expectedStatus == workflow.StatusFailed {
 				step.OnFailure = "failure_step"
 			}
 
@@ -882,11 +882,9 @@ func TestExecutePluginOperation_StepStateRecording(t *testing.T) {
 
 			ctx, err := execSvc.RunWithWorkflowAndRunID(context.Background(), wf, nil, "state-test-run")
 
-			if tt.expectError {
-				require.Error(t, err)
-			} else {
-				require.NoError(t, err)
-			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.expectedStep, ctx.CurrentStep)
+			assert.Equal(t, 1, provider.calls)
 
 			state, exists := ctx.States["operation"]
 			require.True(t, exists)
@@ -896,14 +894,12 @@ func TestExecutePluginOperation_StepStateRecording(t *testing.T) {
 			assert.False(t, state.CompletedAt.IsZero(), "CompletedAt should be recorded")
 			assert.Equal(t, 1, state.Attempt)
 
-			// Verify error or output
-			switch {
-			case tt.providerError != nil:
+			assert.Equal(t, tt.result.Outputs, state.Response)
+			assert.Equal(t, tt.expectedOutput, state.Output)
+			if tt.providerError != nil {
 				assert.Contains(t, state.Error, tt.providerError.Error())
-			case tt.operationFails:
-				assert.Equal(t, "operation failed", state.Error)
-			case tt.expectedOutput != nil:
-				assert.Equal(t, tt.expectedOutput, state.Output)
+			} else {
+				assert.Equal(t, tt.result.Error, state.Error)
 			}
 		})
 	}

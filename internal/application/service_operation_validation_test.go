@@ -2,8 +2,10 @@ package application_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/awf-project/cli/internal/application"
@@ -41,6 +43,7 @@ func (p *validationOperationProvider) Execute(context.Context, string, map[strin
 }
 
 func TestValidateLoadedWorkflowRejectsInvalidOperationInputs(t *testing.T) {
+	t.Run("pairs qualified corrections for known and supplied inputs", checkOperationValidationPairsCorrections)
 	t.Run("accumulates absent operations and invalid required fields", checkOperationValidationAccumulatesAbsentOperationsAndInvalidRequiredFields)
 	t.Run("rejects unresolved required input when run inputs are supplied", checkOperationValidationRejectsUnresolvedRequiredInputWhenRunInputsAreSupplied)
 	t.Run("resolves operation names from defaults and supplied run inputs", checkOperationValidationResolvesOperationNamesFromDefaultsAndSuppliedRunInputs)
@@ -55,6 +58,67 @@ func TestValidateLoadedWorkflowRejectsInvalidOperationInputs(t *testing.T) {
 	t.Run("quotes unusual operation schema keys in diagnostic paths", checkOperationValidationQuotesUnusualOperationSchemaKeysInDiagnosticPaths)
 	t.Run("returns typed validation error for nil operation schema", checkOperationValidationReturnsTypedValidationErrorForNilOperationSchema)
 	t.Run("does not normalize the caller workflow during validation", checkOperationValidationDoesNotNormalizeTheCallerWorkflowDuringValidation)
+}
+
+func checkOperationValidationPairsCorrections(t *testing.T) {
+	for _, tc := range []struct {
+		name, view string
+		number     any
+		supplied   map[string]any
+	}{
+		{"known pull request", "github.get_pr", 9876.125, nil},
+		{"supplied issue", "github.get_issue", "{{inputs.target}}", map[string]any{"target": "private-target"}},
+		{"missing required number and invalid optional fields", "github.get_issue", nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider, service := newOperationValidationFixture()
+			wf := operationValidationWorkflow(map[string]*workflow.Step{
+				"invalid": operationValidationStep("invalid", tc.view, map[string]any{
+					"number": tc.number,
+					"fields": []any{"private-field", "private-field"},
+				}),
+				"deferred": operationValidationStep("deferred", tc.view, map[string]any{
+					"number": "{{states.prepare.output}}",
+					"fields": []any{"{{states.prepare.output}}"},
+				}),
+			})
+			if tc.number == nil {
+				delete(wf.Steps["invalid"].OperationInputs, "number")
+			}
+			if tc.supplied != nil {
+				wf.Inputs = []workflow.Input{{Name: "target", Type: "string", Required: true}}
+			}
+			before, err := json.Marshal(wf)
+			require.NoError(t, err)
+			var validationErr error
+			if tc.supplied == nil {
+				validationErr = service.ValidateLoadedWorkflow(t.Context(), wf, tc.name, ports.ValidateOptions{})
+			} else {
+				validationErr = service.ValidateLoadedWorkflowWithInputs(t.Context(), wf, tc.name, ports.ValidateOptions{}, tc.supplied)
+				assert.Equal(t, map[string]any{"target": "private-target"}, tc.supplied)
+			}
+			after, err := json.Marshal(wf)
+			require.NoError(t, err)
+			assert.Equal(t, before, after)
+			assert.False(t, provider.executed)
+			require.ErrorIs(t, validationErr, operation.ErrInvalidInputs)
+			structured := collectStructuredErrors(validationErr)
+			require.Len(t, structured, 1)
+			failure := structured[0]
+			assertStructuredOperationFailure(t, failure, tc.view, "invalid", []string{
+				"steps.invalid.inputs.fields", "steps.invalid.inputs.number",
+			}, operation.ErrInvalidInputs)
+			assert.Contains(t, validationErr.Error(), failure.Message)
+			assert.Regexp(t, `(?i)steps\.invalid\.inputs\.fields[^;\n]*non[- ]?empty array[^;\n]*supported[^;\n]*non[- ]?blank[^;\n]*omit`, failure.Message)
+			assert.Regexp(t, `(?i)steps\.invalid\.inputs\.number[^;\n]*positive[^;\n]*integer`, failure.Message)
+			assert.Equal(t, 1, strings.Count(failure.Message, "steps.invalid.inputs.fields"))
+			assert.Equal(t, 1, strings.Count(failure.Message, "steps.invalid.inputs.number"))
+			assert.Less(t, strings.Index(failure.Message, "steps.invalid.inputs.fields"), strings.Index(failure.Message, "steps.invalid.inputs.number"))
+			for _, private := range []string{"private-target", "private-field", "9876.125", "title", "body", "files", "fractional part", "expected integer, got string", "invalid inputs: field"} {
+				assert.NotContains(t, validationErr.Error(), private)
+			}
+		})
+	}
 }
 
 func checkOperationValidationAccumulatesAbsentOperationsAndInvalidRequiredFields(t *testing.T) {
@@ -669,7 +733,26 @@ func TestOperationValidationNestedDiagnosticsAreDeterministic(t *testing.T) {
 }
 
 func validationOperationSchemas() map[string]*pluginmodel.OperationSchema {
+	views := func(name string, allowed []string) *pluginmodel.OperationSchema {
+		return &pluginmodel.OperationSchema{
+			Name:       name,
+			PluginName: "github",
+			Inputs: map[string]pluginmodel.InputSchema{
+				"number": {Type: pluginmodel.InputTypeInteger, Required: true, Constraints: []pluginmodel.Constraint{
+					{Name: "positive_integer", Value: true},
+					{Name: "decimal_string", Value: true},
+				}},
+				"fields": {Type: pluginmodel.InputTypeArray, Default: []string{"title"}, Constraints: []pluginmodel.Constraint{
+					{Name: "non_empty", Value: true},
+					{Name: "nonblank_items", Value: true},
+					{Name: "allowed_values", Value: allowed},
+				}},
+			},
+		}
+	}
 	return map[string]*pluginmodel.OperationSchema{
+		"github.get_issue": views("github.get_issue", []string{"title", "body"}),
+		"github.get_pr":    views("github.get_pr", []string{"title", "body", "files"}),
 		"github.create_issue": {
 			Name: "github.create_issue",
 			Inputs: map[string]pluginmodel.InputSchema{

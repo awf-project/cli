@@ -63,3 +63,37 @@ func TestPersistenceSnapshotRetainsResumeDataWithoutMutatingLiveContext(t *testi
 	require.NoError(t, json.Unmarshal([]byte(`{"States":{"work":{"Name":"work"}}}`), &legacy))
 	require.Empty(t, legacy.States["work"].Model)
 }
+
+func TestPersistenceSnapshotAllowsOnlyExactGitHubReadDiagnostics(t *testing.T) {
+	for _, operation := range []string{"github.get_issue", "github.get_pr", "github.list_comments"} {
+		t.Run(operation, func(t *testing.T) {
+			message := operation + ": failed to decode gh response"
+			live := NewExecutionContext("run", "reads")
+			live.SetStepState("read", StepState{Status: StatusFailed, Error: message})
+			live.SetStepState("payload", StepState{Status: StatusFailed, Error: message + ": PRIVATE"})
+			live.SetStepState("argument", StepState{Status: StatusFailed, Error: "PRIVATE " + message})
+
+			snapshot := live.PersistenceSnapshot().PersistenceSnapshot()
+			require.Equal(t, message, snapshot.States["read"].Error)
+			require.Equal(t, "step execution failed", snapshot.States["payload"].Error)
+			require.Equal(t, "step execution failed", snapshot.States["argument"].Error)
+		})
+	}
+}
+
+func TestPersistenceSnapshotRedactsUncertainWriteErrors(t *testing.T) {
+	live := NewExecutionContext("run", "writes")
+	for name, marker := range map[string]any{"uncertain": true, "confirmed": false, "text": "true", "null": nil} {
+		live.SetStepState(name, StepState{
+			Status: StatusFailed, Error: "PRIVATE",
+			Response: map[string]any{"write_outcome_unknown": marker},
+		})
+	}
+	saved := live.PersistenceSnapshot().PersistenceSnapshot()
+	require.Equal(t, "verify the write outcome before retrying", saved.States["uncertain"].Error)
+	require.Equal(t, true, saved.States["uncertain"].Response["write_outcome_unknown"])
+	for _, name := range []string{"confirmed", "text", "null"} {
+		require.Equal(t, "step execution failed", saved.States[name].Error)
+	}
+	require.Equal(t, "PRIVATE", live.States["uncertain"].Error)
+}

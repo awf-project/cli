@@ -589,13 +589,13 @@ func (s *WorkflowService) validateOperationStep(stepName string, step *workflow.
 	if !ok {
 		cause := fmt.Errorf("%w: %s", operation.ErrOperationNotFound, operationName)
 		failures = append(failures, operationValidationError(operationName, stepName,
-			[]string{operationFieldPath(stepName, "operation")}, nil, cause))
+			[]string{operationFieldPath(stepName, "operation")}, nil, nil, cause))
 		return failures
 	}
 	if schema == nil {
 		cause := fmt.Errorf("%w: operation %s returned a nil schema", operation.ErrInvalidInputs, operationName)
 		failures = append(failures, operationValidationError(operationName, stepName,
-			[]string{operationFieldPath(stepName, "inputs")}, nil, cause))
+			[]string{operationFieldPath(stepName, "inputs")}, nil, nil, cause))
 		return failures
 	}
 
@@ -612,7 +612,7 @@ func (s *WorkflowService) validateOperationStep(stepName string, step *workflow.
 		}
 		requiredFields := missingRequiredOperationFields(validationSchema, resolved)
 		failures = append(failures, operationValidationError(
-			operationName, stepName, fieldPaths, requiredFields, validationErr,
+			operationName, stepName, fieldPaths, requiredFields, findings, validationErr,
 		))
 	}
 	return failures
@@ -826,6 +826,7 @@ func missingRequiredOperationFields(schema *pluginmodel.OperationSchema, inputs 
 func operationValidationError(
 	operationName, stepName string,
 	fieldPaths, requiredFields []string,
+	findings []operation.InputValidationFinding,
 	cause error,
 ) error {
 	message := fmt.Sprintf("invalid inputs for operation %q in step %q", operationName, stepName)
@@ -848,6 +849,10 @@ func operationValidationError(
 	case strings.HasPrefix(operationName, "notifier.") && len(fieldPaths) > 0:
 		message += ": invalid field " + strings.Join(fieldPaths, ", ")
 	}
+	corrections := operationCorrections(stepName, findings)
+	if len(corrections) > 0 {
+		message += "; " + strings.Join(corrections, "; ")
+	}
 	validationErr := domerrors.NewStructuredError(domerrors.ErrorCodeUserInputValidationFailed,
 		message,
 		map[string]any{"operation": operationName, "step": stepName, "field_paths": fieldPaths}, cause)
@@ -855,6 +860,19 @@ func operationValidationError(
 		return &notifierOperationError{cause: validationErr}
 	}
 	return validationErr
+}
+
+func operationCorrections(stepName string, findings []operation.InputValidationFinding) []string {
+	var pairs []string
+	inputsPath := operationFieldPath(stepName, "inputs")
+	for _, finding := range findings {
+		if finding.Correction != "" {
+			path := workflow.AppendTemplateFieldPath(inputsPath, finding.Field)
+			pairs = append(pairs, path+": "+finding.Correction)
+		}
+	}
+	sort.Strings(pairs)
+	return slices.Compact(pairs)
 }
 
 func operationFieldPath(stepName, suffix string) string {

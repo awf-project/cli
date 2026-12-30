@@ -187,6 +187,14 @@ func TestWorkflowSchemaCatalog(t *testing.T) {
 			Examples []map[string]any `json:"examples"`
 		}
 		require.NoError(t, json.Unmarshal(first.Content, &generatedDocument))
+		expectedValidity := map[string]bool{"valid-all-execution-forms": true, "invalid-undefined-input": false}
+		for _, example := range firstExamples {
+			if valid, ok := expectedValidity[example.Name]; ok {
+				assert.Equal(t, valid, example.ExpectedValid, example.Name)
+				delete(expectedValidity, example.Name)
+			}
+		}
+		assert.Empty(t, expectedValidity)
 		assertGeneratedInventoryExample(t, generatedDocument.Examples)
 		assertGeneratedExamples(t, first, firstExamples)
 	})
