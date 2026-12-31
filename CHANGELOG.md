@@ -82,6 +82,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `awf diagram` writes valid DOT for a parallel step whose name has a dash. The
+  cluster name was quoted only in part, which graphviz rejects.
 - opencode steps pass `system_prompt`, and so an agent role, on single-turn
   steps too, inlined into the message as on a conversation's first turn.
 - opencode receives the prompt after `--`, so a prompt or an attached file name

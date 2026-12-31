@@ -386,9 +386,9 @@ func TestGenerator_generateParallelSubgraph_SpecialCharactersInName(t *testing.T
 	g := NewGenerator(nil)
 	subgraph := g.generateParallelSubgraph(parallelStep, wf)
 
-	// Should handle special characters in step names
-	if !strings.Contains(subgraph, "subgraph") {
-		t.Error("generateParallelSubgraph() should handle step names with dashes")
+	// The whole cluster name is one quoted ID: cluster_"parallel-with-dash" is a DOT syntax error
+	if !strings.Contains(subgraph, `subgraph "cluster_parallel-with-dash" {`) {
+		t.Errorf("generateParallelSubgraph() should quote the whole cluster name, got:\n%s", subgraph)
 	}
 }
 
