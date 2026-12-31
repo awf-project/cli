@@ -295,7 +295,7 @@ Hiring services from the author's companies directly funds AWF development:
 - [d11n Studio](https://d11n.studio) - AI Solutions
 - [akawaka](https://akawaka.fr) - Web Development
 
-All commercial clients receive a free commercial license for AWF.
+See [Commercial License](#commercial-license) for details on eligibility.
 
 ## License
 
@@ -311,9 +311,12 @@ This project is licensed under the [EUPL-1.2](LICENSE) (European Union Public Li
 
 Companies seeking exemption from copyleft obligations can obtain a commercial license.
 
-**Free commercial license for:**
-- [Project sponsors](https://github.com/sponsors/pocky)
-- Active contributors
-- Clients of [Vanoix](https://vanoix.com), [akawaka](https://akawaka.fr), [d11n Studio](https://d11n.studio) (author's company)
+The project owner may grant a free commercial license at their discretion to:
+
+- **[Project sponsors](https://github.com/sponsors/pocky)** based on the level and duration of their sponsorship.
+- **Contributors** in recognition of substantial or sustained work on AWF, including code, documentation, or maintenance.
+- **Clients of [Vanoix](https://vanoix.com)** whose service agreement explicitly includes an AWF commercial license at no additional cost.
+
+Sponsorship, contributions, or a client relationship alone do not confer a commercial license. Each license must be granted in writing and specify the license holder, scope, and duration. An individual license does not extend to the holder’s employer.
 
 **Contact:** awf@alexandre.vanoix.com
