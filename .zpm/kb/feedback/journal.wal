@@ -166,3 +166,5 @@
 {"ts":1798498524,"op":"assert","clause":"trigger('bind_http_tool_routers_per_execution','',project)"}
 {"ts":1798498524,"op":"assert","clause":"rule('consume_bound_tool_provider_across_execution_modes',architecture,'Always return and use the execution-bound tool provider across fresh, resumed, and HTTP execution paths.',high,'implement')"}
 {"ts":1798498525,"op":"assert","clause":"trigger('consume_bound_tool_provider_across_execution_modes','',project)"}
+{"ts":1798744161,"op":"assert","clause":"rule('register_rpc_plugin_cleanup_per_subprocess_test',test,'Always register a local `t.Cleanup` immediately after constructing the RPC plugin manager in each subprocess test; do not hide cleanup registration in a shared helper.',high,'implement')"}
+{"ts":1798744162,"op":"assert","clause":"trigger('register_rpc_plugin_cleanup_per_subprocess_test','',project)"}

@@ -372,6 +372,11 @@ func TestRPCPluginManager_Init_EstablishesGRPCConnection(t *testing.T) {
 	parser := NewManifestParser()
 	loader := NewFileSystemLoader(parser)
 	manager := NewRPCPluginManager(loader)
+	t.Cleanup(func() {
+		if err := manager.ShutdownAll(context.Background()); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+	})
 	manager.SetPluginsDir(fixturesPath)
 	ctx := context.Background()
 
@@ -410,6 +415,11 @@ func TestRPCPluginManager_Init_CallsGetInfoRPC(t *testing.T) {
 	parser := NewManifestParser()
 	loader := NewFileSystemLoader(parser)
 	manager := NewRPCPluginManager(loader)
+	t.Cleanup(func() {
+		if err := manager.ShutdownAll(context.Background()); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+	})
 	manager.SetPluginsDir(fixturesPath)
 	ctx := context.Background()
 
@@ -440,6 +450,11 @@ func TestRPCPluginManager_Init_CallsInitRPC(t *testing.T) {
 	parser := NewManifestParser()
 	loader := NewFileSystemLoader(parser)
 	manager := NewRPCPluginManager(loader)
+	t.Cleanup(func() {
+		if err := manager.ShutdownAll(context.Background()); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+	})
 	manager.SetPluginsDir(fixturesPath)
 	ctx := context.Background()
 
@@ -511,6 +526,11 @@ func TestRPCPluginManager_Init_NilConfig(t *testing.T) {
 	parser := NewManifestParser()
 	loader := NewFileSystemLoader(parser)
 	manager := NewRPCPluginManager(loader)
+	t.Cleanup(func() {
+		if err := manager.ShutdownAll(context.Background()); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+	})
 	manager.SetPluginsDir(fixturesPath)
 	ctx := context.Background()
 
@@ -599,6 +619,11 @@ func TestRPCPluginManager_Init_PluginManifestPopulated(t *testing.T) {
 	parser := NewManifestParser()
 	loader := NewFileSystemLoader(parser)
 	manager := NewRPCPluginManager(loader)
+	t.Cleanup(func() {
+		if err := manager.ShutdownAll(context.Background()); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+	})
 	manager.SetPluginsDir(fixturesPath)
 	ctx := context.Background()
 
@@ -722,6 +747,11 @@ func TestRPCPluginManager_Init_AlreadyRunning(t *testing.T) {
 	parser := NewManifestParser()
 	loader := NewFileSystemLoader(parser)
 	manager := NewRPCPluginManager(loader)
+	t.Cleanup(func() {
+		if err := manager.ShutdownAll(context.Background()); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+	})
 	manager.SetPluginsDir(fixturesPath)
 	ctx := context.Background()
 
@@ -744,6 +774,11 @@ func TestRPCPluginManager_Init_GRPCRoundTrip(t *testing.T) {
 	parser := NewManifestParser()
 	loader := NewFileSystemLoader(parser)
 	manager := NewRPCPluginManager(loader)
+	t.Cleanup(func() {
+		if err := manager.ShutdownAll(context.Background()); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+	})
 	manager.SetPluginsDir(fixturesPath)
 	ctx := context.Background()
 
@@ -3414,6 +3449,11 @@ func TestBrokerActivation_PluginConnectionStoresBroker(t *testing.T) {
 	parser := NewManifestParser()
 	loader := NewFileSystemLoader(parser)
 	manager := NewRPCPluginManager(loader)
+	t.Cleanup(func() {
+		if err := manager.ShutdownAll(context.Background()); err != nil {
+			t.Errorf("cleanup: %v", err)
+		}
+	})
 	manager.SetPluginsDir(fixturesPath)
 	ctx := context.Background()
 
