@@ -1,6 +1,9 @@
 package github
 
 import (
+	"encoding/json"
+	"maps"
+	"slices"
 	"testing"
 
 	"github.com/awf-project/cli/internal/domain/pluginmodel"
@@ -11,11 +14,15 @@ import (
 func TestAllOperations_ReturnsEightOperations(t *testing.T) {
 	ops := AllOperations()
 	assert.Len(t, ops, 8)
+	assertAllOperationNames(t, ops)
 }
 
 func TestAllOperations_AllOperationsHaveValidNames(t *testing.T) {
-	ops := AllOperations()
+	assertAllOperationNames(t, AllOperations())
+}
 
+func assertAllOperationNames(t *testing.T, ops []pluginmodel.OperationSchema) {
+	t.Helper()
 	expectedNames := map[string]bool{
 		"github.get_issue":     true,
 		"github.get_pr":        true,
@@ -27,7 +34,8 @@ func TestAllOperations_AllOperationsHaveValidNames(t *testing.T) {
 		"github.batch":         true,
 	}
 
-	for _, op := range ops {
+	for i := range ops {
+		op := &ops[i]
 		assert.True(t, expectedNames[op.Name], "operation name %q not in expected set", op.Name)
 		delete(expectedNames, op.Name)
 	}
@@ -62,129 +70,171 @@ func TestAllOperations_AllOperationsHaveOutputs(t *testing.T) {
 // --- Individual Operation Schema Tests (Happy Path) ---
 
 func TestGetIssueOperation_Schema(t *testing.T) {
-	ops := AllOperations()
-	op := findOperation(t, ops, "github.get_issue")
-
-	assert.True(t, op.Inputs["number"].Required)
-	assert.Equal(t, pluginmodel.InputTypeInteger, op.Inputs["number"].Type)
-
-	assert.False(t, op.Inputs["repo"].Required)
-	assert.Equal(t, pluginmodel.InputTypeString, op.Inputs["repo"].Type)
-
-	assert.False(t, op.Inputs["fields"].Required)
-	assert.Equal(t, pluginmodel.InputTypeArray, op.Inputs["fields"].Type)
-
-	expectedOutputs := []string{"number", "title", "body", "state", "labels"}
-	assert.ElementsMatch(t, expectedOutputs, op.Outputs)
+	checkViewSchema(t, "github.get_issue", issueFields, map[string]string{
+		"number": "integer", "title": "string", "body": "string", "state": "string", "labels": "array",
+	})
 }
 
 func TestGetPROperation_Schema(t *testing.T) {
-	ops := AllOperations()
-	op := findOperation(t, ops, "github.get_pr")
+	outputs := checkViewSchema(t, "github.get_pr", prFields, map[string]string{
+		"number": "integer", "title": "string", "body": "string", "state": "string", "labels": "array",
+		"headRefName": "string", "baseRefName": "string", "mergeable": "string", "mergedAt": "string", "files": "array",
+	})
+	assert.Equal(t, true, outputs["mergedAt"]["nullable"])
+	assert.Contains(t, []any{"date-time", "timestamp"}, outputs["mergedAt"]["format"])
+	items := outputItems(t, outputs["files"])
+	assert.Equal(t, "string", items.Properties["path"].Type)
+	assert.Contains(t, items.Required, "path")
+}
 
-	assert.True(t, op.Inputs["number"].Required)
-	assert.Equal(t, pluginmodel.InputTypeInteger, op.Inputs["number"].Type)
-
-	assert.False(t, op.Inputs["repo"].Required)
-	assert.False(t, op.Inputs["fields"].Required)
-
-	assert.Contains(t, op.Outputs, "headRefName")
-	assert.Contains(t, op.Outputs, "baseRefName")
-	assert.Contains(t, op.Outputs, "mergeable")
-	assert.Contains(t, op.Outputs, "mergedAt")
+func checkViewSchema(t *testing.T, name string, defaults []string, types map[string]string) map[string]map[string]any {
+	t.Helper()
+	op := findOperation(t, AllOperations(), name)
+	checkInputs(t, op, map[string]string{"number": "integer", "fields": "array"}, []string{"number"})
+	fields := op.Inputs["fields"]
+	assert.Equal(t, defaults, fields.Default)
+	rules := constraintValues(t, fields.Constraints)
+	assert.Equal(t, true, rules["non_empty"])
+	assert.Equal(t, true, rules["nonblank_items"])
+	allowed, err := json.Marshal(rules["allowed_values"])
+	require.NoError(t, err)
+	var selections []string
+	require.NoError(t, json.Unmarshal(allowed, &selections))
+	assert.ElementsMatch(t, slices.Collect(maps.Keys(types)), selections)
+	outputs := checkOutputs(t, op, types)
+	for key := range types {
+		assert.Equal(t, false, outputs[key]["required"], key)
+	}
+	outputItems(t, outputs["labels"])
+	return outputs
 }
 
 func TestCreatePROperation_Schema(t *testing.T) {
-	ops := AllOperations()
-	op := findOperation(t, ops, "github.create_pr")
-
-	assert.True(t, op.Inputs["title"].Required)
-	assert.True(t, op.Inputs["head"].Required)
-	assert.True(t, op.Inputs["base"].Required)
-
-	assert.False(t, op.Inputs["body"].Required)
-	assert.False(t, op.Inputs["repo"].Required)
-	assert.False(t, op.Inputs["draft"].Required)
-
-	assert.Equal(t, pluginmodel.InputTypeBoolean, op.Inputs["draft"].Type)
-
-	assert.Contains(t, op.Outputs, "already_exists")
-	assert.Contains(t, op.Outputs, "number")
-	assert.Contains(t, op.Outputs, "url")
+	op := findOperation(t, AllOperations(), "github.create_pr")
+	checkInputs(t, op, map[string]string{"title": "string", "head": "string", "base": "string", "body": "string", "draft": "boolean"}, []string{"title", "head", "base"})
+	assert.Equal(t, "", op.Inputs["body"].Default)
+	assert.Equal(t, false, op.Inputs["draft"].Default)
+	checkOutputs(t, op, map[string]string{"number": "string", "url": "string", "already_exists": "string", "write_outcome_unknown": "boolean"})
 }
 
 func TestCreateIssueOperation_Schema(t *testing.T) {
-	ops := AllOperations()
-	op := findOperation(t, ops, "github.create_issue")
-
-	assert.True(t, op.Inputs["title"].Required)
-
-	assert.False(t, op.Inputs["body"].Required)
-	assert.False(t, op.Inputs["labels"].Required)
-	assert.False(t, op.Inputs["assignees"].Required)
-
-	assert.Equal(t, pluginmodel.InputTypeArray, op.Inputs["labels"].Type)
-	assert.Equal(t, pluginmodel.InputTypeArray, op.Inputs["assignees"].Type)
-
-	expectedOutputs := []string{"number", "url"}
-	assert.ElementsMatch(t, expectedOutputs, op.Outputs)
+	op := findOperation(t, AllOperations(), "github.create_issue")
+	checkInputs(t, op, map[string]string{"title": "string", "body": "string", "labels": "array", "assignees": "array"}, []string{"title"})
+	assert.Equal(t, "", op.Inputs["body"].Default)
+	checkOutputs(t, op, map[string]string{"number": "string", "url": "string", "write_outcome_unknown": "boolean"})
 }
 
 func TestAddLabelsOperation_Schema(t *testing.T) {
-	ops := AllOperations()
-	op := findOperation(t, ops, "github.add_labels")
-
-	assert.True(t, op.Inputs["number"].Required)
-	assert.True(t, op.Inputs["labels"].Required)
-	assert.Equal(t, pluginmodel.InputTypeArray, op.Inputs["labels"].Type)
-
-	assert.False(t, op.Inputs["repo"].Required)
-
-	assert.Contains(t, op.Outputs, "labels")
+	op := findOperation(t, AllOperations(), "github.add_labels")
+	checkInputs(t, op, map[string]string{"number": "integer", "labels": "array"}, []string{"number", "labels"})
+	assert.Equal(t, true, constraintValues(t, op.Inputs["labels"].Constraints)["non_empty"])
+	checkOutputs(t, op, map[string]string{"labels": "string", "write_outcome_unknown": "boolean"})
 }
 
 func TestListCommentsOperation_Schema(t *testing.T) {
-	ops := AllOperations()
-	op := findOperation(t, ops, "github.list_comments")
-
-	assert.True(t, op.Inputs["number"].Required)
-
-	assert.False(t, op.Inputs["repo"].Required)
-	assert.False(t, op.Inputs["limit"].Required)
-	assert.Equal(t, pluginmodel.InputTypeInteger, op.Inputs["limit"].Type)
-
-	expectedOutputs := []string{"comments", "total"}
-	assert.ElementsMatch(t, expectedOutputs, op.Outputs)
+	op := findOperation(t, AllOperations(), "github.list_comments")
+	checkInputs(t, op, map[string]string{"number": "integer", "limit": "integer"}, []string{"number"})
+	outputs := checkOutputs(t, op, map[string]string{"comments": "array", "total": "integer"})
+	outputItems(t, outputs["comments"])
 }
 
 func TestAddCommentOperation_Schema(t *testing.T) {
-	ops := AllOperations()
-	op := findOperation(t, ops, "github.add_comment")
-
-	assert.True(t, op.Inputs["number"].Required)
-	assert.True(t, op.Inputs["body"].Required)
-
-	assert.False(t, op.Inputs["repo"].Required)
-
-	expectedOutputs := []string{"comment_id", "url"}
-	assert.ElementsMatch(t, expectedOutputs, op.Outputs)
+	op := findOperation(t, AllOperations(), "github.add_comment")
+	checkInputs(t, op, map[string]string{"number": "integer", "body": "string"}, []string{"number", "body"})
+	checkOutputs(t, op, map[string]string{"comment_id": "string", "url": "string", "write_outcome_unknown": "boolean"})
 }
 
 func TestBatchOperation_Schema(t *testing.T) {
-	ops := AllOperations()
-	op := findOperation(t, ops, "github.batch")
+	op := findOperation(t, AllOperations(), "github.batch")
+	checkInputs(t, op, map[string]string{"operations": "array", "strategy": "string", "concurrency": "integer"}, []string{"operations"})
+	assert.Equal(t, "best_effort", op.Inputs["strategy"].Default)
+	assert.Equal(t, 3, op.Inputs["concurrency"].Default)
+	assert.Equal(t, true, constraintValues(t, op.Inputs["operations"].Constraints)["non_empty"])
+	outputs := checkOutputs(t, op, map[string]string{"total": "integer", "succeeded": "integer", "failed": "integer", "cancelled": "integer", "skipped": "integer", "results": "array"})
+	items := outputItems(t, outputs["results"])
+	types := map[string]string{"index": "integer", "name": "string", "status": "string", "Success": "boolean", "Outputs": "object", "Error": "string"}
+	assert.Len(t, items.Properties, len(types))
+	for key, typ := range types {
+		assert.Equal(t, typ, items.Properties[key].Type, key)
+	}
+	child := items.Properties["Outputs"]
+	assert.Equal(t, "boolean", child.Properties["write_outcome_unknown"].Type)
+	assert.NotContains(t, child.Required, "write_outcome_unknown")
+}
 
-	assert.True(t, op.Inputs["operations"].Required)
-	assert.Equal(t, pluginmodel.InputTypeArray, op.Inputs["operations"].Type)
+func constraintValues(t *testing.T, constraints []pluginmodel.Constraint) map[string]any {
+	t.Helper()
+	values := map[string]any{}
+	for _, rule := range constraints {
+		require.NotContains(t, values, rule.Name)
+		values[rule.Name] = rule.Value
+	}
+	return values
+}
 
-	assert.False(t, op.Inputs["strategy"].Required)
-	assert.False(t, op.Inputs["concurrency"].Required)
+func checkInputs(t *testing.T, op pluginmodel.OperationSchema, types map[string]string, required []string) {
+	t.Helper()
+	if op.Name != "github.batch" {
+		types["repo"] = "string"
+	}
+	assert.Len(t, op.Inputs, len(types))
+	for key, typ := range types {
+		input, ok := op.Inputs[key]
+		require.True(t, ok, key)
+		assert.Equal(t, typ, input.Type, key)
+		assert.Equal(t, slices.Contains(required, key), input.Required, key)
+		assert.False(t, input.ExplicitNullDefault, key)
+		if !slices.Contains([]string{"fields", "body", "draft", "strategy", "concurrency"}, key) || input.Required {
+			assert.Nil(t, input.Default, key)
+		}
+		rules := constraintValues(t, input.Constraints)
+		switch typ {
+		case "integer":
+			assert.Equal(t, true, rules["positive_integer"], key)
+			assert.Equal(t, true, rules["decimal_string"], key)
+		case "array":
+			if key != "operations" {
+				assert.Equal(t, true, rules["nonblank_items"], key)
+			}
+		case "string":
+			if input.Required {
+				assert.Equal(t, "nonblank", input.Validation, key)
+			}
+		}
+	}
+}
 
-	assert.Equal(t, pluginmodel.InputTypeString, op.Inputs["strategy"].Type)
-	assert.Equal(t, pluginmodel.InputTypeInteger, op.Inputs["concurrency"].Type)
+func checkOutputs(t *testing.T, op pluginmodel.OperationSchema, types map[string]string) map[string]map[string]any {
+	t.Helper()
+	assert.ElementsMatch(t, slices.Collect(maps.Keys(types)), op.Outputs)
+	assert.Len(t, op.OutputSchemas, len(types))
+	outputs := map[string]map[string]any{}
+	for _, output := range op.OutputSchemas {
+		require.NotContains(t, outputs, output.Name)
+		assert.Equal(t, types[output.Name], output.Type, output.Name)
+		outputs[output.Name] = constraintValues(t, output.Constraints)
+		if output.Name == "write_outcome_unknown" {
+			assert.Equal(t, false, outputs[output.Name]["required"])
+			assert.Regexp(t, "(?i)\\b(only|solely)\\b[^.]*\\b(uncertain|unconfirmed|unknown)\\b", output.Description)
+		}
+	}
+	return outputs
+}
 
-	expectedOutputs := []string{"total", "succeeded", "failed", "results"}
-	assert.ElementsMatch(t, expectedOutputs, op.Outputs)
+type githubItemSchema struct {
+	Type       string
+	Properties map[string]githubItemSchema
+	Required   []string
+}
+
+func outputItems(t *testing.T, rules map[string]any) githubItemSchema {
+	t.Helper()
+	raw, err := json.Marshal(rules["items"])
+	require.NoError(t, err)
+	var items githubItemSchema
+	require.NoError(t, json.Unmarshal(raw, &items))
+	assert.Equal(t, "object", items.Type)
+	return items
 }
 
 func TestAllOperations_ImmutabilityCheck(t *testing.T) {

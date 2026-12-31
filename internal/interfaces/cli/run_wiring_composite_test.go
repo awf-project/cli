@@ -329,6 +329,7 @@ states:
 func TestRunCommand_CompositeProvider_GitHubOperations(t *testing.T) {
 	// GIVEN: A workflow using github operations through composite provider
 	tmpDir := setupTestDir(t)
+	calls := installWiringGH(t, tmpDir)
 
 	// Create storage directories
 	_ = os.MkdirAll(filepath.Join(tmpDir, ".awf", "states"), 0o755)
@@ -359,6 +360,8 @@ states:
 	cmd.SetArgs([]string{"--storage=" + tmpDir, "run", "github-via-composite"})
 
 	err := cmd.Execute()
+	require.Error(t, err)
+	assertWiringCreate(t, calls, "pr", out.String())
 	// THEN: Composite provider dispatches to GitHub provider correctly
 	if err != nil {
 		errMsg := err.Error()
@@ -683,6 +686,7 @@ states:
 func TestRunCommand_CompositeProvider_GitHubBatchOperation(t *testing.T) {
 	// GIVEN: A workflow using github batch operation through composite
 	tmpDir := setupTestDir(t)
+	installWiringGH(t, tmpDir)
 
 	// Create storage directories
 	_ = os.MkdirAll(filepath.Join(tmpDir, ".awf", "states"), 0o755)
@@ -851,6 +855,7 @@ states:
 func TestRunCommand_CompositeWiringStack_NoNilPointers(t *testing.T) {
 	// GIVEN: A workflow exercising the full composite wiring stack
 	tmpDir := setupTestDir(t)
+	installWiringGH(t, tmpDir)
 
 	// Create storage directories
 	_ = os.MkdirAll(filepath.Join(tmpDir, ".awf", "states"), 0o755)
@@ -910,6 +915,7 @@ states:
 func TestRunCommand_CompositeProvider_BothProvidersAvailable(t *testing.T) {
 	// GIVEN: A workflow that verifies both providers are in the composite
 	tmpDir := setupTestDir(t)
+	installWiringGH(t, tmpDir)
 
 	// Create storage directories
 	_ = os.MkdirAll(filepath.Join(tmpDir, ".awf", "states"), 0o755)

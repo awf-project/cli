@@ -1,7 +1,10 @@
 package workflow
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"sync"
@@ -57,6 +60,66 @@ type StepState struct {
 
 	// F082: Filtered human-readable output for display; not persisted (derivable from Output).
 	DisplayOutput string `json:"-"`
+}
+
+// UnmarshalJSON preserves precise numbers in Response without changing how
+// other step fields (including JSON and Data) are decoded.
+func (s *StepState) UnmarshalJSON(data []byte) error {
+	type stepState StepState
+	saved := struct {
+		*stepState
+		Response json.RawMessage
+	}{stepState: (*stepState)(s)}
+	if err := json.Unmarshal(data, &saved); err != nil {
+		return fmt.Errorf("decode step state: %w", err)
+	}
+	if saved.Response == nil {
+		return nil
+	}
+	value, err := DecodeResponseValue(saved.Response)
+	if err != nil {
+		return err
+	}
+	response, ok := value.(map[string]any)
+	if !ok && value != nil {
+		return errors.New("step response must be a JSON object or null")
+	}
+	s.Response = response
+	return nil
+}
+
+// DecodeResponseValue uses the same numeric representation for live operation
+// outputs and reloaded responses. Keep ordinary numbers as float64 for existing
+// consumers, but preserve large integer tokens before rounding can occur.
+func DecodeResponseValue(raw json.RawMessage) (any, error) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return nil, fmt.Errorf("decode response value: %w", err)
+	}
+	return responseValue(value), nil
+}
+
+func responseValue(value any) any {
+	switch v := value.(type) {
+	case json.Number:
+		if n, err := v.Int64(); err == nil && (n >= 1<<53 || n <= -(1<<53)) {
+			return n
+		}
+		if n, err := v.Float64(); err == nil && n > -(1<<53) && n < 1<<53 {
+			return n
+		}
+	case map[string]any:
+		for key, item := range v {
+			v[key] = responseValue(item)
+		}
+	case []any:
+		for i, item := range v {
+			v[i] = responseValue(item)
+		}
+	}
+	return value
 }
 
 // LoopContext holds the current loop iteration state.
@@ -359,11 +422,17 @@ func (c *ExecutionContext) PersistenceSnapshot() *ExecutionContext {
 	}
 	for name := range c.States {
 		state := c.States[name]
-		// Error strings may contain provider payloads. Persist only known lifecycle causes.
+		// Match complete diagnostics only. A prefix or suffix can contain private provider data.
 		switch state.Error {
-		case "", "context canceled", "context deadline exceeded", "execution timed out":
+		case "", "context canceled", "context deadline exceeded", "execution timed out",
+			"github.get_issue: failed to decode gh response",
+			"github.get_pr: failed to decode gh response",
+			"github.list_comments: failed to decode gh response":
 		default:
 			state.Error = "step execution failed"
+		}
+		if state.Status == StatusFailed && state.Response["write_outcome_unknown"] == true {
+			state.Error = "verify the write outcome before retrying"
 		}
 		state.DisplayOutput = ""
 		snapshot.States[name] = state

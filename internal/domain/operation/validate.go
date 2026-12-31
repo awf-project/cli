@@ -2,10 +2,12 @@ package operation
 
 import (
 	"fmt"
+	"maps"
+	"math"
 	"net/mail"
 	"net/url"
+	"reflect"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -15,6 +17,8 @@ import (
 type InputValidationFinding struct {
 	Field   string
 	Message string
+	// Correction is fixed public guidance for an opted-in constraint.
+	Correction string
 }
 
 func ValidateInputsDetailed(schema *pluginmodel.OperationSchema, inputs map[string]any) ([]InputValidationFinding, error) {
@@ -22,18 +26,7 @@ func ValidateInputsDetailed(schema *pluginmodel.OperationSchema, inputs map[stri
 	return validateInputs(schema, working, true)
 }
 
-// ValidateInputs validates runtime inputs against an operation schema.
-//
-// This function performs the following validations:
-// - Required fields: Checks that all required inputs are provided and non-empty
-// - Type correctness: Validates that each input matches its declared type (string, integer, boolean, array, object)
-// - Default values: Applies default values for optional inputs that are not provided
-// - Type coercion: Handles JSON float64-to-int coercion for integer types
-// - Validation rules: Applies validation rules (e.g., "url", "email") when the Validation field is set
-//
-// The inputs map is modified in-place to apply default values for missing optional parameters.
-//
-// Returns ErrInvalidInputs if validation fails, with details in the error message.
+// ValidateInputs checks runtime inputs and applies defaults and coercions in place.
 func ValidateInputs(schema *pluginmodel.OperationSchema, inputs map[string]any) error {
 	_, err := validateInputs(schema, inputs, false)
 	return err
@@ -53,23 +46,18 @@ func validateInputs(schema *pluginmodel.OperationSchema, inputs map[string]any, 
 	var findings []InputValidationFinding
 	var messages []string
 
-	// Get sorted list of input names for deterministic iteration
-	inputNames := getSortedInputNames(schema.Inputs)
-
-	// Validate each input
-	for _, inputName := range inputNames {
+	for _, inputName := range getSortedInputNames(schema.Inputs) {
 		inputSchema := schema.Inputs[inputName]
 		value, exists := inputs[inputName]
 
-		if issues := validateInput(inputName, &inputSchema, value, exists, inputs, schema.PluginName); issues != nil {
-			for _, issue := range issues {
-				message := issue.message
-				if redact {
-					message = issue.redacted
-				}
-				findings = append(findings, InputValidationFinding{Field: inputName, Message: message})
-				messages = append(messages, message)
+		issues := validateInput(inputName, &inputSchema, value, exists, inputs, schema.PluginName)
+		for _, issue := range issues {
+			message := issue.message
+			if redact {
+				message = issue.redacted
 			}
+			findings = append(findings, InputValidationFinding{Field: inputName, Message: message, Correction: issue.correction})
+			messages = append(messages, message)
 		}
 	}
 
@@ -103,30 +91,28 @@ func cloneInputValue(value any) any {
 }
 
 type inputValidationIssue struct {
-	message  string
-	redacted string
+	message    string
+	redacted   string
+	correction string
 }
 
-// getSortedInputNames returns a sorted list of input names for deterministic iteration
 func getSortedInputNames(inputs map[string]pluginmodel.InputSchema) []string {
-	names := make([]string, 0, len(inputs))
-	for name := range inputs {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	return names
+	return slices.Sorted(maps.Keys(inputs))
 }
 
 // validateInput validates a single input field and returns any errors
 func validateInput(name string, schema *pluginmodel.InputSchema, value any, exists bool, inputs map[string]any, pluginName string) []inputValidationIssue {
 	var issues []inputValidationIssue
+	constraints := declaredConstraints(schema)
 
-	// Check required fields
-	if schema.Required {
-		if !exists || value == nil || (value == "" && schema.Type == pluginmodel.InputTypeString && !slices.ContainsFunc(schema.Constraints, allowsEmptyString)) {
-			message := fmt.Sprintf("required field %q is missing or empty", name)
-			return []inputValidationIssue{{message: message, redacted: message}}
-		}
+	emptyString := value == "" && schema.Type == pluginmodel.InputTypeString && !slices.ContainsFunc(schema.Constraints, allowsEmptyString)
+	if schema.Required && (!exists || value == nil || emptyString) {
+		message := fmt.Sprintf("required field %q is missing or empty", name)
+		return []inputValidationIssue{{message: message, redacted: message, correction: constraints.guidance()}}
+	}
+
+	if correction := constraints.guidance(); exists && value == nil && correction != noCorrection {
+		return invalidConstraint(name, correction)
 	}
 
 	if schema.Validation == "delegation-target" && exists && value == nil {
@@ -134,31 +120,39 @@ func validateInput(name string, schema *pluginmodel.InputSchema, value any, exis
 		return []inputValidationIssue{{message: message, redacted: message}}
 	}
 
-	// Apply default values for missing optional fields
 	if !exists || value == nil {
-		if schema.Default != nil {
-			inputs[name] = schema.Default
-			value = schema.Default
-		} else {
+		if schema.Default == nil {
 			return nil
 		}
+		value = schema.Default
+		inputs[name] = value
 	}
-	// Interpolation resolves input references to strings in validation and execution.
-	if text, ok := value.(string); ok && schema.Type == pluginmodel.InputTypeNumber {
-		text = strings.TrimSpace(text)
-		if strings.Trim(text, "0123456789.eE+-") == "" {
-			if parsed, err := strconv.ParseFloat(text, 64); err == nil && pluginmodel.IsFiniteNumber(parsed) {
-				value = parsed
-				inputs[name] = parsed
-			}
+	if text, ok := value.(string); ok {
+		value = coerceInput(text, schema.Type, constraints.decimal)
+		if value != text {
+			inputs[name] = value
 		}
 	}
-	// Validate type correctness
+
+	if constraints.positive && !positiveInteger(value) {
+		return invalidConstraint(name, constraints.guidance())
+	}
 	if err := validateType(name, value, schema.Type); err != nil {
-		return []inputValidationIssue{{message: err.Error(), redacted: err.Error()}}
+		if correction := constraints.guidance(); correction != noCorrection {
+			return invalidConstraint(name, correction)
+		}
+		redacted := err.Error()
+		if schema.Type == pluginmodel.InputTypeInteger {
+			redacted = fmt.Sprintf("field %q: expected integer, got %T", name, value)
+		}
+		return []inputValidationIssue{{message: err.Error(), redacted: redacted}}
+	}
+	if schema.Type == pluginmodel.InputTypeArray {
+		if correction := constraints.checkArray(value); correction != noCorrection {
+			return invalidConstraint(name, correction)
+		}
 	}
 
-	// Apply validation rules if set
 	if schema.Validation != "" {
 		if err := validateRule(name, value, schema.Validation, pluginName); err != nil {
 			issues = append(issues, inputValidationIssue{
@@ -171,26 +165,141 @@ func validateInput(name string, schema *pluginmodel.InputSchema, value any, exis
 	return issues
 }
 
-// formatValidationErrors formats multiple validation errors into a single error message
+func coerceInput(value, inputType string, decimal bool) any {
+	if decimal {
+		// Reserve the sign bit so the parsed value always fits a native int.
+		if parsed, err := strconv.ParseUint(value, 10, strconv.IntSize-1); err == nil {
+			return int(parsed)
+		}
+	}
+	// Interpolation resolves input references to strings in validation and execution.
+	if inputType == pluginmodel.InputTypeNumber {
+		text := strings.TrimSpace(value)
+		if strings.Trim(text, "0123456789.eE+-") == "" {
+			if parsed, err := strconv.ParseFloat(text, 64); err == nil && pluginmodel.IsFiniteNumber(parsed) {
+				return parsed
+			}
+		}
+	}
+	return value
+}
+
+const noCorrection = ""
+
+type inputConstraints struct {
+	positive bool
+	decimal  bool
+	nonEmpty bool
+	nonblank bool
+	allowed  any
+}
+
+func declaredConstraints(schema *pluginmodel.InputSchema) inputConstraints {
+	var rules inputConstraints
+	for _, constraint := range schema.Constraints {
+		switch schema.Type {
+		case pluginmodel.InputTypeInteger:
+			switch constraint.Name {
+			case "positive_integer":
+				rules.positive = constraint.Value == true
+			case "decimal_string":
+				rules.decimal = constraint.Value == true
+			}
+		case pluginmodel.InputTypeArray:
+			switch constraint.Name {
+			case "non_empty":
+				rules.nonEmpty = constraint.Value == true
+			case "nonblank_items":
+				rules.nonblank = constraint.Value == true
+			case "allowed_values":
+				rules.allowed = constraint.Value
+			}
+		}
+	}
+	return rules
+}
+
+func (rules inputConstraints) guidance() string {
+	switch {
+	case rules.positive:
+		return "provide a positive integer in range"
+	case rules.decimal:
+		return "provide an integer or decimal digits in range"
+	case rules.allowed != nil && rules.nonEmpty:
+		return "provide a nonempty array of supported nonblank string names for this operation or omit the field for defaults"
+	case rules.allowed != nil:
+		return "provide an array of supported nonblank string names for this operation or omit the field for defaults"
+	case rules.nonblank && rules.nonEmpty:
+		return "provide a nonempty array of nonblank strings"
+	case rules.nonblank:
+		return "provide an array of nonblank strings"
+	case rules.nonEmpty:
+		return "provide a nonempty array"
+	default:
+		return noCorrection
+	}
+}
+
+func invalidConstraint(name, correction string) []inputValidationIssue {
+	message := fmt.Sprintf("field %q: %s", name, correction)
+	return []inputValidationIssue{{message: message, redacted: message, correction: correction}}
+}
+
+// Type validation has already limited values to the declared integer or slice types.
+func (rules inputConstraints) checkArray(value any) string {
+	items := reflect.ValueOf(value)
+	if rules.nonEmpty && items.Len() == 0 {
+		if rules.allowed != nil {
+			return "select at least one field or omit fields for defaults"
+		}
+		return rules.guidance()
+	}
+	if !rules.nonblank && rules.allowed == nil {
+		return noCorrection
+	}
+	for i := range items.Len() {
+		item, ok := items.Index(i).Interface().(string)
+		if !ok || strings.TrimSpace(item) == "" || !rules.permits(item) {
+			return rules.guidance()
+		}
+	}
+	return noCorrection
+}
+
+func positiveInteger(value any) bool {
+	switch number := value.(type) {
+	case float64:
+		// JSON integers must be exactly representable and within the safe range.
+		return number > 0 && number < 1<<53 && number <= math.MaxInt && math.Trunc(number) == number
+	case uint, uint8, uint16, uint32, uint64:
+		unsigned := reflect.ValueOf(number).Uint()
+		return unsigned > 0 && unsigned <= math.MaxInt
+	case int, int8, int16, int32, int64:
+		signed := reflect.ValueOf(number).Int()
+		return signed > 0 && signed <= math.MaxInt
+	default:
+		return false
+	}
+}
+
+func (rules inputConstraints) permits(item string) bool {
+	switch allowed := rules.allowed.(type) {
+	case nil:
+		return true
+	case []string:
+		return slices.Contains(allowed, item)
+	case []any:
+		return slices.Contains(allowed, any(item))
+	default:
+		return false
+	}
+}
+
 func formatValidationErrors(errors []string) error {
 	if len(errors) == 0 {
 		return nil
 	}
-
-	if len(errors) == 1 {
-		return fmt.Errorf("%w: %s", ErrInvalidInputs, errors[0])
-	}
-
-	// Multiple errors: join with semicolons
-	var errMsg string
-	for i, e := range errors {
-		if i == 0 {
-			errMsg = e
-		} else {
-			errMsg += "; " + e
-		}
-	}
-	return fmt.Errorf("%w: %s", ErrInvalidInputs, errMsg)
+	return fmt.Errorf("%w: %s", ErrInvalidInputs, strings.Join(errors, "; "))
 }
 
 // validateType checks if the value matches the expected type, handling JSON float64-to-int coercion

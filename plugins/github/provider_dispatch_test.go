@@ -2,8 +2,14 @@ package github
 
 import (
 	"context"
+	"encoding/json"
+	"os/exec"
+	"slices"
+	"strconv"
+	"strings"
 	"testing"
 
+	"github.com/awf-project/cli/internal/domain/operation"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -13,116 +19,40 @@ import (
 // operation names to their corresponding handler methods.
 
 func TestGitHubOperationProvider_Execute_DispatchesToCorrectHandler(t *testing.T) {
-	// This test verifies that Execute() correctly routes each operation name
-	// to its corresponding handler based on the operation schema registry.
-	tests := []struct {
-		name          string
-		operation     string
-		inputs        map[string]any
-		expectSuccess bool
-		expectError   bool
-	}{
-		// P1 Operations - should dispatch to implemented handlers
-		{
-			name:          "dispatch get_issue to handler",
-			operation:     "github.get_issue",
-			inputs:        map[string]any{"number": 123, "repo": "owner/repo"},
-			expectSuccess: true,
-			expectError:   false,
-		},
-		{
-			name:          "dispatch get_pr to handler",
-			operation:     "github.get_pr",
-			inputs:        map[string]any{"number": 456, "repo": "owner/repo"},
-			expectSuccess: true,
-			expectError:   false,
-		},
-		{
-			name:      "dispatch create_pr to handler",
-			operation: "github.create_pr",
-			inputs: map[string]any{
-				"title": "Test PR",
-				"head":  "feature",
-				"base":  "main",
-				"repo":  "owner/repo",
-			},
-			expectSuccess: true,  // mock succeeds
-			expectError:   false, // mock succeeds
-		},
-		{
-			name:          "dispatch create_issue to handler",
-			operation:     "github.create_issue",
-			inputs:        map[string]any{"title": "Test Issue", "repo": "owner/repo"},
-			expectSuccess: true,
-			expectError:   false,
-		},
-		// P2 Operations - should dispatch to implemented handlers
-		{
-			name:      "dispatch add_labels to handler",
-			operation: "github.add_labels",
-			inputs: map[string]any{
-				"number": 123,
-				"labels": []string{"bug", "enhancement"},
-				"repo":   "owner/repo",
-			},
-			expectSuccess: true,
-			expectError:   false,
-		},
-		{
-			name:          "dispatch list_comments to handler",
-			operation:     "github.list_comments",
-			inputs:        map[string]any{"number": 123, "repo": "owner/repo"},
-			expectSuccess: true,
-			expectError:   false,
-		},
-		{
-			name:      "dispatch add_comment to handler",
-			operation: "github.add_comment",
-			inputs: map[string]any{
-				"number": 123,
-				"body":   "Test comment",
-				"repo":   "owner/repo",
-			},
-			expectSuccess: true,
-			expectError:   false,
-		},
-		{
-			name:      "dispatch batch to handler",
-			operation: "github.batch",
-			inputs: map[string]any{
-				"operations": []map[string]any{
-					{"name": "github.get_issue", "inputs": map[string]any{"number": 1}},
-				},
-				"strategy": "best_effort",
-				"repo":     "owner/repo",
-			},
-			expectSuccess: true,
-			expectError:   false,
-		},
+	t.Setenv("GH_HOST", "")
+	for name, tc := range dispatchCases() {
+		t.Run(name, func(t *testing.T) { checkDispatch(t, name, tc) })
 	}
+}
 
-	provider := newTestProvider()
-	ctx := context.Background()
+type dispatchCase struct {
+	inputs map[string]any
+	args   []string
+}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result, err := provider.Execute(ctx, tt.operation, tt.inputs)
-
-			if tt.expectError {
-				require.Error(t, err, "expected dispatch to return error")
-			} else {
-				require.NoError(t, err, "expected dispatch to succeed")
-			}
-
-			if tt.expectSuccess {
-				require.NotNil(t, result, "expected result for successful dispatch")
-				assert.True(t, result.Success, "expected successful result")
-			} else {
-				require.NotNil(t, result, "expected result even for unimplemented operation")
-				assert.False(t, result.Success, "expected unsuccessful result for unimplemented")
-			}
-		})
+func dispatchCases() map[string]dispatchCase {
+	return map[string]dispatchCase{
+		"github.get_issue":     {map[string]any{"number": "42"}, []string{"issue", "view", "42", "--json", strings.Join(issueFields, ",")}},
+		"github.get_pr":        {map[string]any{"number": float64(23)}, []string{"pr", "view", "23", "--json", strings.Join(prFields, ",")}},
+		"github.create_pr":     {map[string]any{"title": "Fix", "head": "feature", "base": "main", "draft": "true", "body": "details"}, []string{"pr", "create", "--title", "Fix", "--head", "feature", "--base", "main", "--body", "details", "--draft"}},
+		"github.create_issue":  {map[string]any{"title": "Bug", "body": "details"}, []string{"issue", "create", "--title", "Bug", "--body", "details"}},
+		"github.add_labels":    {map[string]any{"number": 42, "labels": []string{"bug", "help"}}, []string{"issue", "edit", "42", "--add-label", "bug", "--add-label", "help"}},
+		"github.list_comments": {map[string]any{"number": 42}, []string{"issue", "view", "42", "--json", "comments"}},
+		"github.add_comment":   {map[string]any{"number": 42, "body": "note"}, []string{"issue", "comment", "42", "--body", "note"}},
+		batchName:              {map[string]any{"operations": []map[string]any{batchWrite()}}, []string{"issue", "comment", "42", "--body", "note", "--repo", "owner/one"}},
 	}
+}
+
+func checkDispatch(t *testing.T, name string, tc dispatchCase) {
+	t.Helper()
+	runner := &mockGHRunner{script: fixtureGH}
+	result, err := NewGitHubOperationProvider(runner, nil).Execute(t.Context(), name, tc.inputs)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	assert.True(t, result.Success)
+	calls := runner.callsSnapshot()
+	require.Len(t, calls, 1)
+	assert.True(t, slices.Equal(tc.args, calls[0]), "incorrect dispatch for %s", name)
 }
 
 func TestGitHubOperationProvider_Execute_DispatchRejectsUnknownOperation(t *testing.T) {
@@ -195,6 +125,7 @@ func TestGitHubOperationProvider_Execute_DispatchUsesOperationRegistry(t *testin
 }
 
 func TestGitHubOperationProvider_Execute_DispatchOrderIndependent(t *testing.T) {
+	t.Setenv("GH_HOST", "")
 	// Verify that dispatch works correctly regardless of the order
 	// operations are called (no state pollution between executions).
 	provider := newTestProvider()
@@ -272,70 +203,128 @@ func TestGitHubOperationProvider_Execute_DispatchPassesContextToHandler(t *testi
 }
 
 func TestGitHubOperationProvider_Execute_DispatchHandlesAllRegisteredOperations(t *testing.T) {
-	// Verify that every operation in the registry has a corresponding handler
-	// by attempting to execute each one.
-	provider := newTestProvider()
-
-	// Get all registered operations
-	operations := provider.ListOperations()
-	require.NotNil(t, operations, "should return operations list")
-
-	ctx := context.Background()
-
+	t.Setenv("GH_HOST", "")
+	operations := newTestProvider().ListOperations()
+	cases := dispatchCases()
+	require.Len(t, operations, 8)
 	for _, op := range operations {
 		t.Run(op.Name, func(t *testing.T) {
-			// Create minimal valid inputs based on operation schema
-			inputs := make(map[string]any)
-			inputs["repo"] = "owner/repo"
+			tc, ok := cases[op.Name]
+			require.True(t, ok)
+			checkDispatch(t, op.Name, tc)
+			delete(cases, op.Name)
+		})
+	}
+	assert.Empty(t, cases)
+}
 
-			// Add required inputs based on operation name
-			switch op.Name {
-			case "github.get_issue", "github.get_pr":
-				inputs["number"] = 123
-			case "github.create_pr":
-				inputs["title"] = "Test"
-				inputs["head"] = "feature"
-				inputs["base"] = "main"
-			case "github.create_issue":
-				inputs["title"] = "Test"
-			case "github.add_labels":
-				inputs["number"] = 123
-				inputs["labels"] = []string{"bug"}
-			case "github.list_comments":
-				inputs["number"] = 123
-			case "github.add_comment":
-				inputs["number"] = 123
-				inputs["body"] = "Comment"
-			case "github.batch":
-				inputs["operations"] = []map[string]any{}
-				inputs["strategy"] = "best_effort"
-			}
-
-			result, err := provider.Execute(ctx, op.Name, inputs)
-
-			// Each operation should have a handler - dispatch should not panic
-			require.NotPanics(t, func() {
-				_, _ = provider.Execute(ctx, op.Name, inputs)
-			}, "dispatch should not panic for registered operation: %s", op.Name)
-
-			require.NoError(t, err, "operation %s should succeed with mock", op.Name)
-			require.NotNil(t, result, "result should not be nil")
-			assert.True(t, result.Success, "operation %s should return success", op.Name)
+func TestGitHubOperationProvider_Execute_DispatchValidatesBeforeHandlerCall(t *testing.T) {
+	runner := &mockGHRunner{script: fixtureGH}
+	provider := NewGitHubOperationProvider(runner, nil)
+	result, err := provider.Execute(t.Context(), "github.definitely_does_not_exist", nil)
+	require.ErrorContains(t, err, "unknown")
+	assert.Nil(t, result)
+	for name := range dispatchCases() {
+		t.Run(name, func(t *testing.T) {
+			result, err := provider.Execute(t.Context(), name, map[string]any{})
+			require.ErrorIs(t, err, operation.ErrInvalidInputs)
+			assert.Nil(t, result)
+			assert.Empty(t, runner.callsSnapshot())
 		})
 	}
 }
 
-func TestGitHubOperationProvider_Execute_DispatchValidatesBeforeHandlerCall(t *testing.T) {
-	// Verify that Execute validates operation existence BEFORE attempting
-	// to call a handler (fail-fast principle).
-	provider := newTestProvider()
-	ctx := context.Background()
+func TestGitHubReadFields(t *testing.T) {
+	const selected = `{"number":509,"title":"Fix parser","body":"Keep paths","files":[{"path":"src/parser.go","additions":3}]}`
+	for _, tc := range []struct {
+		name, view, fields, payload, expected string
+		selection                             []string
+	}{
+		{
+			"DefaultPR", "pr", "number,title,body,state,headRefName,baseRefName,mergeable,mergedAt,labels",
+			`{"number":509,"title":"Fix parser","body":"Keep paths","state":"OPEN","headRefName":"fix","baseRefName":"main","mergeable":"MERGEABLE","mergedAt":null,"labels":[{"name":"bug"}],"files":[]}`,
+			`{"number":509,"title":"Fix parser","body":"Keep paths","state":"OPEN","headRefName":"fix","baseRefName":"main","mergeable":"MERGEABLE","mergedAt":null,"labels":[{"name":"bug"}]}`, nil,
+		},
+		{"IssueTitle", "issue", "title", selected, `{"title":"Fix parser"}`, []string{"title"}},
+		{"PRFiles", "pr", "files", selected, `{"files":[{"path":"src/parser.go","additions":3}]}`, []string{"files"}},
+		{"SelectedFields", "pr", "title,body,files", selected, `{"title":"Fix parser","body":"Keep paths","files":[{"path":"src/parser.go","additions":3}]}`, []string{"title", "body", "files"}},
+		{"RepeatedFields", "pr", "title,body,files", selected, `{"title":"Fix parser","body":"Keep paths","files":[{"path":"src/parser.go","additions":3}]}`, []string{"title", "body", "title", "files"}},
+		{"UTC", "pr", "mergedAt", `{"mergedAt":"2024-02-29T12:34:56Z"}`, `{"mergedAt":"2024-02-29T12:34:56Z"}`, []string{"mergedAt"}},
+		{"FractionalOffset", "pr", "mergedAt", `{"mergedAt":"2024-02-29T12:34:56.123456789-03:30"}`, `{"mergedAt":"2024-02-29T12:34:56.123456789-03:30"}`, []string{"mergedAt"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inputs := map[string]any{"number": 509, "repo": "owner/repo"}
+			if tc.selection != nil {
+				inputs["fields"] = tc.selection
+			}
+			runner := &mockGHRunner{output: []byte(tc.payload)}
+			result, err := NewGitHubOperationProvider(runner, nil).Execute(t.Context(), "github.get_"+tc.view, inputs)
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			assert.True(t, result.Success)
+			assert.Equal(t, [][]string{{tc.view, "view", "509", "--json", tc.fields, "--repo", "owner/repo"}}, runner.callsSnapshot())
+			assertReadOutputs(t, result.Outputs, tc.expected)
+		})
+	}
+	t.Run("ExactIntegers", func(t *testing.T) {
+		if strconv.IntSize < 64 {
+			t.Skip("target requires a 64-bit int")
+		}
+		const target = "9007199254740993"
+		for _, tc := range []struct {
+			view, payload string
+			fields        []string
+		}{
+			{"issue", `{"number":9007199254740993}`, []string{"number"}},
+			{"pr", `{"files":[{"path":"src/parser.go","stats":{"additions":9007199254740993}}],"number":9007199254740993}`, []string{"number", "files"}},
+		} {
+			runner := &mockGHRunner{output: []byte(tc.payload)}
+			result, err := NewGitHubOperationProvider(runner, nil).Execute(t.Context(), "github.get_"+tc.view,
+				map[string]any{"number": target, "fields": tc.fields})
+			require.NoError(t, err)
+			require.True(t, result.Success)
+			assert.Equal(t, [][]string{{tc.view, "view", target, "--json", strings.Join(tc.fields, ",")}}, runner.callsSnapshot())
+			raw, err := json.Marshal(result.Outputs)
+			require.NoError(t, err)
+			assert.Equal(t, tc.payload, string(raw))
+		}
+	})
+	for _, tc := range invalidReadSelections() {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := &mockGHRunner{}
+			_, err := NewGitHubOperationProvider(runner, nil).Execute(t.Context(), tc.operation, map[string]any{"number": 509, "fields": tc.value})
+			assert.Empty(t, runner.callsSnapshot())
+			require.ErrorIs(t, err, operation.ErrInvalidInputs)
+			assertPreparationDiagnostic(t, err.Error(), "fields", tc.guidance)
+		})
+	}
 
-	// Use an operation that definitely doesn't exist
-	result, err := provider.Execute(ctx, "github.definitely_does_not_exist", map[string]any{})
-
-	// Real implementation should validate operation exists before attempting dispatch
-	require.Error(t, err, "dispatch should validate operation existence first")
-	assert.Contains(t, err.Error(), "unknown", "error should indicate operation is unknown")
-	assert.Nil(t, result, "result should be nil for unknown operation")
+	t.Run("RunnerExit", func(t *testing.T) {
+		installGHScript(t, "exit 23\n")
+		provider := NewGitHubOperationProvider(NewClient(nil), nil)
+		result, err := provider.Execute(t.Context(), "github.get_issue", map[string]any{"number": 509})
+		var exit *exec.ExitError
+		require.ErrorAs(t, err, &exit)
+		assert.Equal(t, 23, exit.ExitCode())
+		require.NotNil(t, result)
+		assert.False(t, result.Success)
+		assert.Empty(t, result.Outputs)
+	})
+	for _, tc := range []struct {
+		name, operation string
+		cause           error
+	}{
+		{"RunnerCancelled", "github.get_pr", context.Canceled},
+		{"RunnerDeadline", "github.list_comments", context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := &mockGHRunner{err: tc.cause}
+			result, err := NewGitHubOperationProvider(runner, nil).Execute(t.Context(), tc.operation, map[string]any{"number": 509})
+			require.ErrorIs(t, err, tc.cause)
+			require.NotNil(t, result)
+			assert.False(t, result.Success)
+			assert.Empty(t, result.Outputs)
+			assert.Len(t, runner.callsSnapshot(), 1)
+		})
+	}
 }
