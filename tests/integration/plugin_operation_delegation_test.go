@@ -536,6 +536,11 @@ func TestMain(m *testing.M) {
 			delegationFixtureRoleObserver,
 			delegationFixtureRoleSchema:
 			plugin = newDelegationFixturePlugin(role)
+		case sqlPostgres, sqlMySQL, sqlMariaDB:
+			if os.Getenv("AWF_SQL_RECORDER_UNAVAILABLE") == string(role) {
+				os.Exit(2)
+			}
+			plugin = newDelegationFixturePlugin(role)
 		case delegationFixtureRoleTrackerFake:
 			plugin = newDelegationFixturePlugin(role)
 		case delegationFixtureRoleSlack:
@@ -950,6 +955,11 @@ func (p *delegationFixturePlugin) Operations() []string {
 		AtUnixNano: time.Now().UnixNano(),
 	})
 	switch p.role {
+	case sqlPostgres, sqlMySQL, sqlMariaDB:
+		if p.config["scenario"] == "unadvertised" {
+			return []string{"tables"}
+		}
+		return []string{"query", "execute", "transaction", "schema", "tables", "explain"}
 	case delegationFixtureRoleTrackerFake:
 		return []string{"get_issue", "create_issue", "update_issue", "transition", "add_comment", "search"}
 	case delegationFixtureRoleCaller:
@@ -1005,6 +1015,8 @@ func (p *delegationFixturePlugin) HandleOperation(
 	inputs map[string]any,
 ) (*sdk.OperationResult, error) {
 	switch {
+	case p.role == sqlPostgres || p.role == sqlMySQL || p.role == sqlMariaDB:
+		return p.recordSQL(ctx, name, inputs)
 	case p.role == delegationFixtureRoleTrackerFake && (name == "update_issue" || name == "transition" || name == "add_comment"):
 		if err := p.record(delegationEventExecute, name, inputs); err != nil {
 			return nil, err

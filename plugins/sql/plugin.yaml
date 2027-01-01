@@ -1,0 +1,39 @@
+name: sql
+version: 1.0.0
+awf_version: ">=0.13.0"
+description: Portable SQL operations for AWF workflows
+author: AWF Project
+license: MIT
+capabilities:
+  - operations
+  - delegation
+delegation:
+  allow:
+    - sql-postgres.query
+    - sql-postgres.execute
+    - sql-postgres.transaction
+    - sql-postgres.schema
+    - sql-postgres.tables
+    - sql-postgres.explain
+    - sql-mysql.query
+    - sql-mysql.execute
+    - sql-mysql.transaction
+    - sql-mysql.schema
+    - sql-mysql.tables
+    - sql-mysql.explain
+    - sql-mariadb.query
+    - sql-mariadb.execute
+    - sql-mariadb.transaction
+    - sql-mariadb.schema
+    - sql-mariadb.tables
+    - sql-mariadb.explain
+
+config:
+  backend:
+    type: string
+    required: true
+    description: Default SQL adapter
+  default_limit:
+    type: integer
+    required: false
+    description: Default row limit for queries
