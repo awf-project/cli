@@ -286,6 +286,12 @@ components:
   plugin-eval-cmd:
     in: plugins/eval/cmd
 
+  plugin-webhook:
+    in: plugins/webhook
+
+  plugin-webhook-cmd:
+    in: plugins/webhook/cmd
+
   plugin-notifier:
     in: plugins/notifier
 
@@ -623,6 +629,20 @@ deps:
     mayDependOn:
       - pkg-plugin-sdk
       - plugin-eval
+    canUse:
+      - go-stdlib
+
+  plugin-webhook:
+    mayDependOn:
+      - pkg-plugin-sdk
+      - pkg-httpx
+    canUse:
+      - go-stdlib
+
+  plugin-webhook-cmd:
+    mayDependOn:
+      - pkg-plugin-sdk
+      - plugin-webhook
     canUse:
       - go-stdlib
 

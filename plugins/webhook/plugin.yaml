@@ -1,0 +1,17 @@
+name: webhook
+version: 1.0.0
+description: Webhook verification, parsing and registration operations for permanent awf serve endpoints
+awf_version: ">=0.7.0"
+author: AWF Project
+license: MIT
+capabilities:
+  - operations
+config:
+  secret:
+    type: string
+    required: false
+    description: Default secret for verifying delivery signatures. GitHub registration uses only an explicitly supplied register.secret.
+  awf_base_url:
+    type: string
+    required: false
+    description: Public base URL of the awf serve instance used to build callback URLs
