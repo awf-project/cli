@@ -536,7 +536,7 @@ func TestMain(m *testing.M) {
 			delegationFixtureRoleObserver,
 			delegationFixtureRoleSchema:
 			plugin = newDelegationFixturePlugin(role)
-		case delegationFixtureRoleTrackerFake:
+		case delegationFixtureRoleTrackerFake, "filesystem-local", "filesystem-s3", "filesystem-gcs", "filesystem-azure":
 			plugin = newDelegationFixturePlugin(role)
 		case delegationFixtureRoleSlack:
 			plugin = &observedSlackPlugin{Plugin: notifierslack.NewPlugin(slackForwardingDoer{}, nil)}
@@ -950,6 +950,11 @@ func (p *delegationFixturePlugin) Operations() []string {
 		AtUnixNano: time.Now().UnixNano(),
 	})
 	switch p.role {
+	case "filesystem-local", "filesystem-s3", "filesystem-gcs", "filesystem-azure":
+		if p.config["omit_presign"] == true {
+			return []string{"write", "read", "delete", "list", "copy"}
+		}
+		return []string{"write", "read", "delete", "list", "presign", "copy"}
 	case delegationFixtureRoleTrackerFake:
 		return []string{"get_issue", "create_issue", "update_issue", "transition", "add_comment", "search"}
 	case delegationFixtureRoleCaller:
@@ -1005,6 +1010,8 @@ func (p *delegationFixturePlugin) HandleOperation(
 	inputs map[string]any,
 ) (*sdk.OperationResult, error) {
 	switch {
+	case strings.HasPrefix(string(p.role), "filesystem-"):
+		return p.executeFilesystem(name, inputs)
 	case p.role == delegationFixtureRoleTrackerFake && (name == "update_issue" || name == "transition" || name == "add_comment"):
 		if err := p.record(delegationEventExecute, name, inputs); err != nil {
 			return nil, err
@@ -2975,7 +2982,7 @@ states:
 `, operation, inputs)
 }
 
-func loadSlackWorkflowResponse(t *testing.T, storagePath string) map[string]any {
+func loadSingleDelegationExecution(t *testing.T, storagePath string) *workflow.ExecutionContext {
 	t.Helper()
 	stateStore := store.NewJSONStore(filepath.Join(storagePath, "states"))
 	ids, err := stateStore.List(t.Context())
@@ -2984,7 +2991,12 @@ func loadSlackWorkflowResponse(t *testing.T, storagePath string) map[string]any 
 	execution, err := stateStore.Load(t.Context(), ids[0])
 	require.NoError(t, err)
 	require.NotNil(t, execution)
-	return execution.States["invoke"].Response
+	return execution
+}
+
+func loadSlackWorkflowResponse(t *testing.T, storagePath string) map[string]any {
+	t.Helper()
+	return loadSingleDelegationExecution(t, storagePath).States["invoke"].Response
 }
 
 func assertSlackPluginLifecycle(t *testing.T, records []delegationFixtureRecord, operation string) {
@@ -3199,13 +3211,7 @@ states:
 
 func loadDiscordWorkflowResponse(t *testing.T, storagePath string) map[string]any {
 	t.Helper()
-	stateStore := store.NewJSONStore(filepath.Join(storagePath, "states"))
-	ids, err := stateStore.List(t.Context())
-	require.NoError(t, err)
-	require.Len(t, ids, 1)
-	execution, err := stateStore.Load(t.Context(), ids[0])
-	require.NoError(t, err)
-	return execution.States["invoke"].Response
+	return loadSingleDelegationExecution(t, storagePath).States["invoke"].Response
 }
 
 func assertDiscordPluginLifecycle(t *testing.T, records []delegationFixtureRecord, operation string) {
@@ -3473,4 +3479,287 @@ func TestWorkflowCreatesDiscordThread(t *testing.T) {
 	assert.Equal(t, map[string]any{"thread_id": "T-CREATED"}, loadDiscordWorkflowResponse(t, storagePath))
 	assertDiscordPluginLifecycle(t, result.Records, "thread_create")
 	assertDiscordConfidential(t, fixture, result, storagePath, "discord-thread-name-canary")
+}
+
+const filesystemPrivate = "private-storage-marker"
+
+func (p *delegationFixturePlugin) executeFilesystem(name string, inputs map[string]any) (*sdk.OperationResult, error) {
+	if err := p.record(delegationEventExecute, name, inputs); err != nil {
+		return nil, err
+	}
+	data := map[string]any{"internal": filesystemPrivate}
+	switch name {
+	case "write":
+		data["uri"] = "s3://logs/daily.txt"
+		if inputs["source"] != nil {
+			data["uri"] = "gs://archive/upload"
+		}
+		data["size"], data["etag"] = 5, "v1"
+	case "presign":
+		data["url"], data["expires_at"] = "https://storage.invalid/daily", "2030-01-01T00:00:00Z"
+	case "read":
+		data["size"] = 5
+		if destination, ok := inputs["destination"]; ok {
+			data["path"] = destination
+		} else {
+			data["content"] = "hello"
+		}
+	case "list":
+		data["entries"] = []any{map[string]any{"uri": "azblob://logs/a", "size": 5, "metadata": map[string]any{"token": filesystemPrivate}}}
+	case "copy":
+		if inputs["destination_uri"] == "gs://archive/unsupported" {
+			return sdk.NewErrorResult("unsupported pair: " + filesystemPrivate), nil
+		}
+		data["ok"], data["destination_uri"] = true, inputs["destination_uri"]
+	case "delete":
+		data["ok"] = true
+	default:
+		return sdk.NewErrorResult("unknown storage operation"), nil
+	}
+	return sdk.NewSuccessResult(filesystemPrivate, data), nil
+}
+
+func buildFilesystemPlugin(t *testing.T) string {
+	t.Helper()
+	binary := filepath.Join(t.TempDir(), "awf-plugin-filesystem")
+	build := exec.CommandContext(t.Context(), "go", "build", "-o", binary, "./plugins/filesystem")
+	build.Dir = filepath.Join("..", "..")
+	output, err := build.CombinedOutput()
+	require.NoError(t, err, string(output))
+	return binary
+}
+
+type filesystemCall struct {
+	target string
+	inputs map[string]any
+}
+
+func runFilesystemWorkflow(t *testing.T, binary, states string, s3 *delegationPluginState) (delegationCommandResult, []filesystemCall) {
+	t.Helper()
+	manifests := []delegationManifest{
+		{role: "filesystem", binaryPath: binary, manifestPath: filepath.Join("..", "..", "plugins", "filesystem", "plugin.yaml")},
+		{role: delegationFixtureRoleCaller},
+	}
+	plugins := map[delegationFixtureRole]delegationPluginState{
+		"filesystem": {Enabled: true, Config: map[string]any{"backend": "local", "root": "/srv/reports"}},
+	}
+	for _, role := range []delegationFixtureRole{"filesystem-local", "filesystem-gcs", "filesystem-azure"} {
+		manifests = append(manifests, delegationManifest{role: role})
+		plugins[role] = delegationPluginState{Enabled: true}
+	}
+	if s3 != nil {
+		manifests = append(manifests, delegationManifest{role: "filesystem-s3"})
+		plugins["filesystem-s3"] = *s3
+	}
+	fixture := prepareDelegationFixture(t, manifests)
+	const name = "portable-storage"
+	fixture.writeWorkflow(name, `name: portable-storage
+version: "1.0.0"
+states:
+`+states+`
+  done:
+    type: terminal
+    status: success
+`)
+	storage := fixture.newStorage(name)
+	fixture.writePluginState(storage, plugins)
+	result := fixture.execute(t.Context(), storage, name, nil)
+	saved := loadSingleDelegationExecution(t, storage)
+	if result.Err == nil {
+		assert.Equal(t, workflow.StatusCompleted, saved.Status)
+	} else {
+		assert.Equal(t, workflow.StatusFailed, saved.Status)
+	}
+	assert.NotContains(t, fmt.Sprint(saved.States), filesystemPrivate)
+	var calls []filesystemCall
+	for i := range result.Records {
+		r := &result.Records[i]
+		if r.Event == delegationEventExecute {
+			calls = append(calls, filesystemCall{string(r.Role) + "." + r.Operation, r.Inputs})
+		}
+	}
+	audit, err := os.ReadFile(fixture.paths.AuditLog)
+	require.NoError(t, err)
+	assert.NotContains(t, string(audit), filesystemPrivate)
+	assert.NotContains(t, fmt.Sprint(result.Err, result.Stdout, result.Stderr), filesystemPrivate)
+	return result, calls
+}
+
+func TestWorkflowFilesystemRoutesPortableOperations(t *testing.T) {
+	binary := buildFilesystemPlugin(t)
+	t.Run("chained operations", func(t *testing.T) {
+		result, calls := runFilesystemWorkflow(t, binary, `  initial: write
+  write:
+    type: operation
+    operation: filesystem.write
+    inputs: {backend: s3, path: logs/daily.txt, content: hello}
+    on_success: sign
+  sign:
+    type: operation
+    operation: filesystem.presign
+    inputs: {uri: "{{states.write.Response.uri}}"}
+    on_success: upload
+  upload:
+    type: operation
+    operation: filesystem.write
+    inputs: {uri: "gs://archive/upload", source: upload.txt}
+    on_success: inline
+  inline:
+    type: operation
+    operation: filesystem.read
+    inputs: {uri: "file:///srv/reports/a%20b"}
+    on_success: download
+  download:
+    type: operation
+    operation: filesystem.read
+    inputs: {uri: "gs://logs/a%2Fb", destination: saved}
+    on_success: list
+  list:
+    type: operation
+    operation: filesystem.list
+    inputs: {uri: "azblob://logs"}
+    on_success: copy
+  copy:
+    type: operation
+    operation: filesystem.copy
+    inputs: {source_uri: "s3://logs/a", destination_uri: "gs://archive/a", metadata: {kind: report}}
+    on_success: consume
+  consume:
+    type: operation
+    operation: caller.capture
+    inputs:
+      uri: "{{states.write.Response.uri}}"
+      size: "{{states.write.Response.size}}"
+      etag: "{{states.write.Response.etag}}"
+      url: "{{states.sign.Response.url}}"
+      expiry: "{{states.sign.Response.expires_at}}"
+      uploaded: "{{states.upload.Response.uri}}"
+      inline: "{{states.inline.Response}}"
+      content: "{{states.inline.Response.content}}"
+      download: "{{states.download.Response}}"
+      path: "{{states.download.Response.path}}"
+      entries: "{{states.list.Response.entries}}"
+      copied: "{{states.copy.Response.ok}}"
+      destination: "{{states.copy.Response.destination_uri}}"
+    on_success: done
+`, &delegationPluginState{Enabled: true})
+		require.NoError(t, result.Err, result.Stdout+result.Stderr)
+		assert.Equal(t, []filesystemCall{
+			{"filesystem-s3.write", map[string]any{"path": "logs/daily.txt", "content": "hello"}},
+			{"filesystem-s3.presign", map[string]any{"uri": "s3://logs/daily.txt"}},
+			{"filesystem-gcs.write", map[string]any{"uri": "gs://archive/upload", "source": "/srv/reports/upload.txt"}},
+			{"filesystem-local.read", map[string]any{"uri": "file:///srv/reports/a%20b"}},
+			{"filesystem-gcs.read", map[string]any{"uri": "gs://logs/a%2Fb", "destination": "/srv/reports/saved"}},
+			{"filesystem-azure.list", map[string]any{"uri": "azblob://logs"}},
+			{"filesystem-gcs.copy", map[string]any{"source_uri": "s3://logs/a", "destination_uri": "gs://archive/a", "metadata": map[string]any{"kind": "report"}}},
+		}, calls)
+		capture := requireDelegationRecord(t, result.Records, func(r delegationFixtureRecord) bool {
+			return r.Role == delegationFixtureRoleCaller && r.Event == delegationEventCapture
+		})
+		assert.Equal(t, map[string]any{
+			"uri": "s3://logs/daily.txt", "size": "5", "etag": "v1", "url": "https://storage.invalid/daily", "expiry": "2030-01-01T00:00:00Z",
+			"uploaded": "gs://archive/upload",
+			"inline":   "map[content:hello output:filesystem operation completed size:5]",
+			"content":  "hello",
+			"download": "map[output:filesystem operation completed path:/srv/reports/saved size:5]",
+			"path":     "/srv/reports/saved",
+			"entries":  "[map[size:5 uri:azblob://logs/a]]", "copied": "true", "destination": "gs://archive/a",
+		}, capture.Inputs)
+	})
+	for _, tc := range []struct {
+		name, location, target string
+		inputs                 map[string]any
+	}{
+		{"default path", `{path: daily/a}`, "filesystem-local.delete", map[string]any{"path": "/srv/reports/daily/a"}},
+		{"explicit override", `{backend: s3, path: daily/a}`, "filesystem-s3.delete", map[string]any{"path": "daily/a"}},
+		{"file URI", `{uri: "file:///srv/reports/daily/a"}`, "filesystem-local.delete", map[string]any{"uri": "file:///srv/reports/daily/a"}},
+		{"s3 URI", `{uri: "s3://logs/a"}`, "filesystem-s3.delete", map[string]any{"uri": "s3://logs/a"}},
+		{"gs URI", `{uri: "gs://logs/a"}`, "filesystem-gcs.delete", map[string]any{"uri": "gs://logs/a"}},
+		{"azblob URI", `{uri: "azblob://logs/a"}`, "filesystem-azure.delete", map[string]any{"uri": "azblob://logs/a"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result, calls := runFilesystemWorkflow(t, binary, `  initial: delete
+  delete:
+    type: operation
+    operation: filesystem.delete
+    inputs: `+tc.location+`
+    on_success: consume
+  consume:
+    type: operation
+    operation: caller.capture
+    inputs:
+      deleted: "{{states.delete.Response.ok}}"
+    on_success: done
+`, &delegationPluginState{Enabled: true})
+			require.NoError(t, result.Err, result.Stdout+result.Stderr)
+			assert.Equal(t, []filesystemCall{{tc.target, tc.inputs}}, calls)
+			capture := requireDelegationRecord(t, result.Records, func(r delegationFixtureRecord) bool {
+				return r.Role == delegationFixtureRoleCaller && r.Event == delegationEventCapture
+			})
+			assert.Equal(t, map[string]any{"deleted": "true"}, capture.Inputs)
+		})
+	}
+}
+
+func TestWorkflowFilesystemRejectsInvalidRequests(t *testing.T) {
+	binary := buildFilesystemPlugin(t)
+	for _, tc := range []struct {
+		name, verb, inputs, reason string
+	}{
+		{"competing locators", "read", `{uri: "s3://logs/a", path: daily/a}`, "expected exactly one uri or path"},
+		{"backend conflict", "read", `{backend: azure, uri: "gs://logs/a"}`, "backend conflicts with URI scheme"},
+		{"invalid write", "write", `{path: daily/a, source: upload.txt, content: hello}`, "write requires exactly one of source or content"},
+		{"root escape", "read", `{path: ../outside}`, "invalid local path"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkFilesystemFailure(t, binary, tc.verb, tc.inputs, &delegationPluginState{Enabled: true}, "filesystem request: invalid input: "+tc.reason, nil)
+		})
+	}
+}
+
+func TestWorkflowFilesystemReportsAdapterFailures(t *testing.T) {
+	binary := buildFilesystemPlugin(t)
+	const unavailable = "filesystem adapter unavailable for filesystem-s3"
+	for _, tc := range []struct {
+		name string
+		s3   *delegationPluginState
+		want string
+	}{
+		{"missing", nil, unavailable},
+		{"disabled", &delegationPluginState{Enabled: false}, unavailable},
+		{"presign not advertised", &delegationPluginState{Enabled: true, Config: map[string]any{"omit_presign": true}}, "filesystem presign unsupported"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkFilesystemFailure(t, binary, "presign", `{uri: "s3://logs/a"}`, tc.s3, tc.want, nil)
+		})
+	}
+	t.Run("rejected cross-backend copy", func(t *testing.T) {
+		checkFilesystemFailure(t, binary, "copy", `{source_uri: "s3://logs/a", destination_uri: "gs://archive/unsupported"}`, &delegationPluginState{Enabled: true}, "filesystem adapter reported failure", []filesystemCall{
+			{"filesystem-gcs.copy", map[string]any{"source_uri": "s3://logs/a", "destination_uri": "gs://archive/unsupported"}},
+		})
+	})
+}
+
+func checkFilesystemFailure(t *testing.T, binary, verb, inputs string, s3 *delegationPluginState, want string, expected []filesystemCall) {
+	t.Helper()
+	result, calls := runFilesystemWorkflow(t, binary, fmt.Sprintf(`  initial: request
+  request:
+    type: operation
+    operation: filesystem.%s
+    inputs: %s
+    on_success: consume
+  consume:
+    type: operation
+    operation: caller.capture
+    inputs: {unexpected: success}
+    on_success: done
+`, verb, inputs), s3)
+	require.Error(t, result.Err)
+	diagnostic := result.Err.Error() + result.Stdout + result.Stderr
+	assert.Contains(t, diagnostic, want)
+	if want != "filesystem presign unsupported" {
+		assert.NotContains(t, diagnostic, "filesystem presign unsupported")
+	}
+	assert.Equal(t, expected, calls)
+	assert.Zero(t, countDelegationRecords(result.Records, func(r delegationFixtureRecord) bool { return r.Event == delegationEventCapture }))
 }

@@ -286,6 +286,9 @@ components:
   plugin-eval-cmd:
     in: plugins/eval/cmd
 
+  plugin-filesystem:
+    in: plugins/filesystem
+
   plugin-notifier:
     in: plugins/notifier
 
@@ -300,6 +303,9 @@ components:
 
   plugin-notifier-discord-cmd:
     in: plugins/notifier-discord/cmd
+
+  plugin-filesystem-contract:
+    in: plugins/filesystem/contract
 
   plugin-notifier-contract:
     in: plugins/notifier/contract
@@ -626,6 +632,13 @@ deps:
     canUse:
       - go-stdlib
 
+  plugin-filesystem:
+    mayDependOn:
+      - pkg-plugin-sdk
+      - plugin-filesystem-contract
+    canUse:
+      - go-stdlib
+
   plugin-notifier:
     mayDependOn:
       - pkg-plugin-sdk
@@ -662,6 +675,10 @@ deps:
     mayDependOn:
       - pkg-plugin-sdk
       - plugin-notifier-discord
+    canUse:
+      - go-stdlib
+
+  plugin-filesystem-contract:
     canUse:
       - go-stdlib
 

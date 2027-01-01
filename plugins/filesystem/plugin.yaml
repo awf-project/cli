@@ -1,0 +1,42 @@
+name: filesystem
+version: 1.0.0
+description: Route portable filesystem operations to storage adapters
+awf_version: ">=0.13.0"
+capabilities:
+  - operations
+  - delegation
+config:
+  backend:
+    type: string
+    required: true
+    description: Default backend for bare paths
+  root:
+    type: string
+    required: false
+    description: Absolute lexical root for local references
+delegation:
+  allow:
+    - filesystem-local.write
+    - filesystem-local.read
+    - filesystem-local.delete
+    - filesystem-local.list
+    - filesystem-local.presign
+    - filesystem-local.copy
+    - filesystem-s3.write
+    - filesystem-s3.read
+    - filesystem-s3.delete
+    - filesystem-s3.list
+    - filesystem-s3.presign
+    - filesystem-s3.copy
+    - filesystem-gcs.write
+    - filesystem-gcs.read
+    - filesystem-gcs.delete
+    - filesystem-gcs.list
+    - filesystem-gcs.presign
+    - filesystem-gcs.copy
+    - filesystem-azure.write
+    - filesystem-azure.read
+    - filesystem-azure.delete
+    - filesystem-azure.list
+    - filesystem-azure.presign
+    - filesystem-azure.copy
