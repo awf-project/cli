@@ -389,3 +389,21 @@ func TestTruncateArg_UnicodeMultibyte_CountsByRune(t *testing.T) {
 	assert.Equal(t, 38, len([]rune(result)))
 	assert.True(t, strings.HasSuffix(result, "…"))
 }
+
+func init() { //nolint:gochecknoinits // registers provider conformance case before tests run
+	registerProviderConformance("claude", providerConformanceCase{
+		fixture: providerConformanceFixture{
+			output: `{"type":"assistant","message":{"content":[{"type":"text","text":"display text"}]}}` + "\n" +
+				`{"type":"result","subtype":"success","result":"{\"ok\":true}","session_id":"session-claude","usage":{"input_tokens":12,"output_tokens":8},"total_cost_usd":0.25}`,
+			sessionID:   "session-claude",
+			wantText:    `{"ok":true}`,
+			wantDisplay: "display text",
+			wantTokens:  20,
+			wantCost:    0.25,
+			validModel:  "sonnet",
+		},
+		build: func(_ *testing.T, _ string, h *conformanceHarness) conformanceProvider {
+			return NewClaudeProviderWithOptions(WithClaudeExecutor(h.exec))
+		},
+	})
+}

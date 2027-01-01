@@ -73,6 +73,10 @@ func (p *CopilotProvider) Execute(ctx context.Context, prompt string, options ma
 		result.Output = extracted
 		p.base.recountAgentTokenUsage(result, extracted)
 	}
+	userFormat, _ := getStringOption(options, "output_format")
+	if userFormat == "json" || userFormat == "stream-json" {
+		result.Response = tryParseJSONResponse(result.Output)
+	}
 	return result, err
 }
 
